@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Sitrails · AI provenance</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Sitrails home"><span class="brand-mark">s</span>Sitrails<span class="version">0.1</span></a>
+    <div class="sidebar-label">YOUR WORKSTATION</div>
+    <button id="nav-trails" class="nav active" type="button">⌁ <span>Trails</span></button>
+    <button id="nav-monitoring" class="nav" type="button" disabled>◷ <span>Monitoring</span></button>
+    <div class="sidebar-bottom">
+      <span class="local-dot"></span> Local-first. Yours only.
+      <p>No accounts. No telemetry.</p>
+    </div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <span>Workspace <span class="slash">/</span> <strong>Activity</strong></span>
+      <span id="content-mode" class="mini-label"></span>
+      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="monitoring">Monitoring</option></select>
+      <button id="settings-open" class="button secondary" type="button">Settings</button>
+      <details class="recording-panel">
+        <summary><span id="recording-dot" class="dot offline"></span><span id="recording">Connecting</span><span class="chevron">⌄</span></summary>
+        <div class="recording-details">
+          <h3>Recording transparency</h3>
+          <div id="transparency">Connecting to local recorder…</div>
+        </div>
+      </details>
+    </header>
+    <section class="page-heading">
+      <div><div class="eyebrow">FOLLOW THE EVIDENCE</div><h1>Your AI, in the open.</h1><p>Explore what happened. See where it came from.</p></div>
+      <button id="refresh" class="button secondary">↻ Refresh</button>
+    </section>
+    <div id="error" role="alert" hidden></div>
+    <div id="coverage-gap" class="coverage-gap" role="status" hidden></div>
+    <section class="metrics" aria-label="Activity summary">
+      <div><span>Matching Trails</span><strong id="trail-total">—</strong></div>
+      <div><span id="activity-label">Proxy requests in flight</span><strong id="active-total">—</strong></div>
+      <div><span>Capture source</span><strong id="capture-source" class="metric-label">Connecting</strong></div>
+      <div><span>Evidence, not speculation</span><strong id="evidence-mode" class="metric-label">Observed + reported</strong></div>
+    </section>
+    <form id="search-form" class="search">
+      <label for="query" class="search-symbol">⌕</label>
+      <input id="query" name="q" aria-label="Search Trails" placeholder='Search evidence… model:local-model status:error' autocomplete="off" maxlength="1000">
+      <button class="button" type="submit">Search</button>
+    </form>
+    <section class="trail-controls" aria-label="Organize Trails">
+      <label>Source<select id="source-filter" aria-label="Filter by source"><option value="">All sources</option></select></label>
+      <label>Status<select id="status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="active">Active</option><option value="ok">Completed</option><option value="error">Errors</option><option value="cancelled">Cancelled</option></select></label>
+      <label>Trail type<select id="type-filter" aria-label="Filter by Trail type"><option value="">All Trails</option><option value="activity">Conversations &amp; calls</option><option value="memory">Memory snapshots</option><option value="issues">Capture issues</option></select></label>
+      <label>Sort<select id="sort-trails" aria-label="Sort Trails"><option value="recent:desc">Recently active</option><option value="started:desc">Newest started</option><option value="started:asc">Oldest started</option><option value="name:asc">Name · A–Z</option><option value="name:desc">Name · Z–A</option><option value="events:desc">Most evidence</option><option value="duration:desc">Longest activity window</option></select></label>
+      <button id="reset-filters" class="button secondary" type="button">Reset</button>
+    </section>
+    <details class="advanced-filters"><summary>More filters</summary><div class="advanced-controls"><label>Model<select id="model-filter" aria-label="Filter by model"><option value="">All models</option></select></label><label>Agent<select id="agent-filter" aria-label="Filter by agent"><option value="">All agents</option></select></label></div></details>
+    <p id="facet-notice" class="search-help" hidden>Dropdowns show up to 200 choices. Use an exact search filter for other values.</p>
+    <p class="search-help">Search names or evidence. Exact filters: <code>source:</code> <code>model:</code> <code>agent:</code> <code>tool:</code> <code>status:</code> <code>after:</code> <code>before:</code> · Dates in UTC</p>
+    <form id="window-form" class="window-controls">
+      <label>Relative window<input id="relative-window" aria-label="Relative time window" placeholder="All time, or -15m / -24h / -5d" maxlength="20"></label>
+      <label>From<input id="window-start" aria-label="Time window start" type="datetime-local"></label>
+      <label>To<input id="window-end" aria-label="Time window end" type="datetime-local"></label>
+      <button class="button secondary" type="submit">Apply time window</button>
+      <div class="window-presets"><button type="button" data-window="-15m">15m</button><button type="button" data-window="-24h">24h</button><button type="button" data-window="-5d">5d</button><button type="button" data-window="-36w">36w</button><button type="button" data-window="-1y">1y</button><button type="button" data-window="">All</button></div>
+      <span id="time-window-label" class="selection-note">All recorded times</span>
+    </form>
+    <nav class="mobile-panels" aria-label="Workspace panel"><button id="mobile-trails" type="button">Trails</button><button id="mobile-focus" type="button">Activity</button><button id="mobile-inspector" type="button">Inspector</button></nav>
+    <section class="workspace">
+      <div class="trail-column">
+        <div class="section-title"><h2>Trails</h2><span id="list-count"></span></div>
+        <div id="trails" aria-live="polite"></div>
+        <div class="pagination"><button id="previous" class="button secondary" disabled>← Previous</button><button id="next" class="button secondary" disabled>Next →</button></div>
+      </div>
+      <section class="detail-column" aria-label="Selected Trail">
+        <div id="empty-detail" class="empty-state"><div class="empty-icon">⌁</div><h2>Every step has a story.</h2><p id="capture-help">Select a Trail to follow its evidence.</p><code id="base-url"></code><p class="muted">No sample activity is mixed with your real recordings.</p></div>
+        <div id="trail-detail" hidden>
+          <button id="back-trail" class="button secondary back-trail" hidden>← Previous Trail</button>
+          <div class="detail-header"><div><div class="eyebrow">TRAIL EVIDENCE</div><h2 id="detail-title"></h2><code id="detail-id"></code></div><a id="export" class="button secondary">↓ Export</a></div>
+          <div id="name-origin" class="name-origin"></div>
+          <p id="selection-note" class="name-origin" hidden>The selected Trail is not on this filtered page. Your filters are unchanged.</p>
+          <div id="detail-summary" class="detail-summary"></div>
+          <div class="tabs" role="tablist" aria-label="Trail view"><button id="timeline-tab" role="tab" aria-selected="true" aria-controls="timeline">Timeline</button><button id="graph-tab" role="tab" aria-selected="false" aria-controls="graph">Relationships</button></div>
+          <form id="event-search" class="focus-controls">
+            <input id="event-query" aria-label="Search events in this Trail" placeholder="Find a tool, file, error, or phrase…" maxlength="500">
+            <select id="event-lane" aria-label="Event activity filter"><option value="">All activity</option><option value="input">Inputs</option><option value="model">Models / agents</option><option value="tool">Tools</option><option value="memory">Memory / artifacts</option><option value="other">Other</option></select>
+            <select id="event-status" aria-label="Event status filter"><option value="">All statuses</option><option value="error">Errors</option><option value="ok">OK</option><option value="active">Active</option><option value="cancelled">Cancelled</option></select>
+            <button class="button secondary" type="submit">Find</button>
+          </form>
+          <div class="turn-controls"><button id="turn-page-previous" class="button secondary" type="button">← Turns</button><select id="turn-select" aria-label="Focus on a turn"><option value="">All turns</option></select><button id="turn-page-next" class="button secondary" type="button">Turns →</button><label><input id="show-details" type="checkbox"> Recording details</label></div>
+          <p id="focus-description" class="trail-guide">Select a turn, search within this Trail, or jump directly to an event.</p>
+          <div id="timeline" role="tabpanel" aria-labelledby="timeline-tab"></div>
+          <div id="graph" role="tabpanel" aria-labelledby="graph-tab" hidden></div>
+          <div class="event-pagination">
+            <div><button id="event-first" class="button secondary" type="button">First</button><button id="event-previous" class="button secondary" type="button">←</button><span id="event-range"></span><button id="event-next" class="button secondary" type="button">→</button><button id="event-last" class="button secondary" type="button">Latest</button></div>
+            <form id="event-jump-form"><label>Jump to event <input id="event-jump" type="number" min="1" aria-label="Jump to event number"></label><button class="button secondary" type="submit">Go</button></form>
+            <form id="event-time-form"><label>Jump to time <input id="event-time" type="datetime-local" aria-label="Jump to event time"></label><button class="button secondary" type="submit">Go</button></form>
+          </div>
+        </div>
+      </section>
+      <aside id="inspector" class="inspector" aria-label="Event inspector">
+        <div class="section-title"><h2>Event inspector</h2><span class="mini-label">EVIDENCE</span></div>
+        <div id="inspector-content" class="muted inspector-placeholder">Select an event to inspect the source, payload, and provenance.</div>
+      </aside>
+    </section>
+    <section id="monitoring-section" aria-label="Usage monitoring" hidden>
+      <div class="monitor-heading"><div><div class="eyebrow">MODEL ACTIVITY AND RESOURCE USE</div><h2>Usage monitoring</h2><p>Recorded usage, transparent coverage, estimated—not billed—costs.</p></div><button id="pricing-open" class="button secondary" type="button">Pricing &amp; overrides</button></div>
+      <div class="monitor-controls"><label>Capture source<select id="monitor-source"><option value="">All sources</option></select></label><label>Trend buckets<select id="monitor-bucket"><option value="auto">Automatic</option><option value="hour">Hourly</option><option value="day">Daily</option><option value="week">Weekly</option><option value="month">Monthly</option></select></label><label>Chart measure<select id="monitor-measure"><option value="responses">Recorded responses</option><option value="tokens">Reported tokens</option><option value="cost">Estimated USD</option></select></label><button id="monitor-refresh" class="button secondary" type="button">Refresh</button></div>
+      <div id="monitor-error" role="alert" hidden></div>
+      <div class="monitor-metrics"><div><span>Recorded responses</span><strong id="monitor-responses">—</strong><small id="monitor-model-count"></small></div><div><span>Reported tokens</span><strong id="monitor-tokens">—</strong><small id="monitor-token-split"></small></div><div><span>Estimated cost · USD</span><strong id="monitor-cost">—</strong><small id="monitor-priced"></small></div><div><span>Token coverage</span><strong id="monitor-coverage">—</strong><small id="monitor-missing"></small></div></div>
+      <p id="monitor-notice" class="monitor-notice"></p>
+      <div class="monitor-charts"><figure class="chart-panel"><figcaption><h3 id="monitor-trend-title">Activity over time</h3><span id="monitor-bucket-label"></span></figcaption><div id="monitor-trend"></div></figure><figure class="chart-panel"><figcaption><h3>Model usage breakdown</h3><span id="monitor-mix-label"></span></figcaption><div class="donut-layout"><div id="monitor-donut"></div><div id="monitor-legend"></div></div></figure></div>
+      <section class="monitor-table-panel"><div class="monitor-table-heading"><h3>Models and usage evidence</h3><span id="monitor-rate-date"></span></div><div class="monitor-table-scroll"><table id="monitor-models"><thead><tr><th>Model / provider</th><th>Responses</th><th>Input</th><th>Output</th><th>Total</th><th>Est. USD</th><th>Coverage / rate basis</th></tr></thead><tbody></tbody></table></div></section>
+      <p id="monitor-subscription" class="monitor-notice"></p>
+    </section>
+    <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · No hidden reasoning capture</footer>
+  </main>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <div class="settings-heading"><h2 id="settings-title">Settings</h2><button id="settings-close" type="button" class="button secondary">Close</button></div>
+      <fieldset><legend>Navigation and display</legend>
+        <label>Auto-refresh<select id="setting-refresh"><option value="0">Paused</option><option value="5">Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="30">Every 30 seconds</option></select></label>
+        <label>Events per page<select id="setting-page-size"><option value="25">25</option><option value="50">50</option><option value="100">100</option></select></label>
+        <label>Time zone<select id="setting-timezone"><option value="local">Local time</option><option value="utc">UTC</option></select></label>
+        <label>Default view<select id="setting-view"><option value="timeline">Timeline</option><option value="graph">Activity columns</option></select></label>
+        <label>Default relative window<input id="setting-window" placeholder="All time, or -24h" maxlength="20"></label>
+        <label><input id="setting-details" type="checkbox"> Show recording details by default</label>
+      </fieldset>
+      <fieldset><legend>Recording</legend>
+        <label><input id="setting-payloads" type="checkbox"> Persist redacted payloads</label>
+        <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
+        <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>
+        <label><input id="setting-lmstudio" type="checkbox"> Observe LM Studio diagnostics / endpoint availability</label>
+        <p>Disabling recording does not delete existing evidence. Startup privacy restrictions cannot be overridden here. Model proxy routing, paths, ports, and size limits are configured at startup.</p>
+        <p id="settings-fixed"></p>
+      </fieldset>
+      <div id="settings-error" role="alert" hidden></div>
+      <button id="settings-save" class="button" type="submit">Save settings</button>
+    </form>
+  </dialog>
+  <dialog id="pricing-dialog" aria-labelledby="pricing-title">
+    <div class="settings-heading"><h2 id="pricing-title">Pricing and local overrides</h2><button id="pricing-close" class="button secondary" type="button">Close</button></div>
+    <p id="pricing-scope" class="monitor-notice"></p><div id="pricing-sources"></div>
+    <details><summary>Verified provider rate snapshot · USD per million tokens</summary><div id="pricing-catalog" class="pricing-catalog"></div></details>
+    <h3>Local rate overrides</h3><p class="monitor-notice">Exact model names only. A provider-specific override wins over “All providers”. Zero is an explicit free rate; blank or missing rates are not free. Estimates are not an invoice.</p>
+    <form id="price-entry" class="price-entry"><label>Provider<select id="price-provider"><option value="*">All providers (explicit override)</option><option value="openai">OpenAI API</option><option value="anthropic">Anthropic API</option><option value="google">Google API</option><option value="copilot">Copilot</option><option value="local">Local model</option><option value="unknown">Unknown provider</option></select></label><label>Exact model<input id="price-model" maxlength="200" required></label><label>Input / 1M<input id="price-input" type="number" min="0" step="any" required></label><label>Output / 1M<input id="price-output" type="number" min="0" step="any" required></label><label>Cached input / 1M (optional)<input id="price-cached" type="number" min="0" step="any"></label><button class="button secondary" type="submit">Add / replace rate</button></form>
+    <div id="price-overrides"></div><div id="pricing-error" role="alert" hidden></div><button id="pricing-save" class="button" type="button">Save local overrides</button>
+  </dialog>
+</body>
+</html>

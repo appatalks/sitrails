@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from sitrails.adapters import OpenAIAdapter, normalize_sse
+from sitrails.config import Settings
+from sitrails.models import Actor, Event, Evidence, Relationship, Source
+from sitrails.redaction import parse_json, sanitize
+from sitrails.storage import Store
+
+
+def event(trail=None, **kwargs):
+    return Event(
+        trail_id=trail or uuid4(),
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=kwargs.pop("actor", Actor(type="system", name="Fixture")),
+        kind="fixture.event",
+        subject=kwargs.pop("subject", "Test evidence"),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "file:///tmp/test",
+        "http://example.com/v1",
+        "https://user:pass@example.com",
+        "https://example.com/?key=secret",
+        "http://localhost/../admin",
+        "http://localhost/%2e%2e/admin",
+        "http://localhost\\evil",
+        "http://localhost:99999",
+        "https://example.com/#fragment",
+    ],
+)
+def test_invalid_upstream(value):
+    with pytest.raises(ValueError):
+        Settings(upstream=value)
+
+
+def test_config_defaults_and_endpoints(monkeypatch):
+    assert Settings().endpoint("/v1/models") == "http://127.0.0.1:1234/v1/models"
+    assert Settings(upstream="https://example.com").endpoint("/v1/models").endswith("/v1/models")
+    monkeypatch.setenv("SITRAILS_CAPTURE_CONTENT", "maybe")
+    with pytest.raises(ValueError):
+        Settings.from_env()
+    for kwargs in ({"port": 0}, {"max_body_bytes": 1}, {"timeout_seconds": float("nan")}):
+        with pytest.raises(ValueError):
+            Settings(**kwargs)
+    with pytest.raises(ValueError, match="own port"):
+        Settings(upstream="http://localhost:7400/v1")
+    with pytest.raises(ValueError, match="dedicated"):
+        Settings(home=Settings().home.parent)
+
+
+def test_redaction_structured_strings_and_reasoning():
+    canaries = [
+        "synthetic-password",
+        "synthetic-oauth",
+        "synthetic-cookie",
+        "sk-syntheticCredential123456789",
+        "jwt-signature",
+        "synthetic-private",
+    ]
+    data = {
+        "password": canaries[0],
+        "nested": [{"accessToken": canaries[1], "Cookie": canaries[2]}],
+        "content": f"Hello {canaries[3]}\nOPENAI_API_KEY='synthetic-assignment'",
+        "arguments": json.dumps({"password": "synthetic-tool-password", "path": "README.md"}),
+        "reasoning_content": "do not store this",
+        "key": "-----BEGIN RSA PRIVATE KEY-----\nsynthetic-private\n-----END RSA PRIVATE KEY-----",
+        "auth": "Authorization: Bearer synthetic-header",
+        "jwt": "eyJhbGciOiJub25lIn0.eyJ0ZXN0IjoxfQ.jwt-signature",
+        "safe": "Use 12 tokens and create a tool.",
+    }
+    clean = sanitize(data)
+    result = json.dumps(clean.value)
+    for canary in [
+        *canaries,
+        "synthetic-assignment",
+        "synthetic-tool-password",
+        "do not store this",
+        "synthetic-header",
+    ]:
+        assert canary not in result
+    assert "README.md" in result and "Use 12 tokens" in result
+    assert clean.counts["reasoning_omitted"] == 1
+    assert clean.counts["sensitive_field"] == 4
+    assert "private_key" in clean.counts
+
+
+def test_strict_json_and_evidence():
+    with pytest.raises(ValueError):
+        parse_json('{"value":NaN}')
+    with pytest.raises(ValidationError):
+        Evidence(type="inferred")
+    assert Evidence(type="inferred", confidence=0.4, rationale="Same filename").confidence == 0.4
+    with pytest.raises(ValidationError):
+        event(timestamp="2026-10-04T10:00:00")
+    with pytest.raises(ValidationError):
+        Relationship(
+            source_event_id=uuid4(),
+            target_event_id=uuid4(),
+            evidence=Evidence(confidence=float("nan")),
+            kind="references",
+        )
+
+
+def test_migrations_persistence_permissions_and_restart(settings):
+    store = Store(settings.home)
+    saved = store.append(event(), {"password": "synthetic-db-secret", "safe": "hello"})
+    reopened = Store(settings.home)
+    exported = reopened.export(saved.trail_id)
+    assert exported["format"] == "sitrails.trail"
+    assert exported["schema_version"] == 1
+    assert "synthetic-db-secret" not in json.dumps(exported)
+    assert saved.redactions["sensitive_field"] == 1
+    if os.name != "nt":
+        assert settings.home.stat().st_mode & 0o777 == 0o700
+        assert store.db.stat().st_mode & 0o777 == 0o600
+        assert (store.objects.path / saved.payload_ref).stat().st_mode & 0o777 == 0o600
+    with store.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        db.execute("PRAGMA user_version=5")
+    with pytest.raises(ValueError, match="newer"):
+        Store(settings.home)
+
+
+def test_relationships_cross_trails_and_rollback(settings):
+    store = Store(settings.home)
+    first = store.append(event(), {"safe": "origin"})
+    second = event()
+    edge = Relationship(
+        source_event_id=second.event_id,
+        target_event_id=first.event_id,
+        kind="derived_from",
+        evidence=Evidence(type="reported", rationale="Adapter supplied lineage"),
+    )
+    store.append(second, {"safe": "derived"}, [edge])
+    assert store.relationships(first.trail_id)[0]["kind"] == "derived_from"
+    assert store.export(second.trail_id)["relationships"][0]["target_event_id"] == str(
+        first.event_id
+    )
+    broken = event()
+    with pytest.raises(sqlite3.IntegrityError):
+        store.append(
+            broken,
+            None,
+            [
+                Relationship(
+                    source_event_id=broken.event_id, target_event_id=uuid4(), kind="references"
+                )
+            ],
+        )
+    assert store.trail(broken.trail_id) is None
+
+
+def test_object_integrity_traversal_and_missing_payload(settings):
+    store = Store(settings.home)
+    saved = store.append(event(), {"safe": "evidence"})
+    path = store.objects.path / saved.payload_ref
+    path.write_text('{"modified":true}')
+    with pytest.raises(ValueError, match="integrity"):
+        store.objects.get(saved.payload_ref)
+    with pytest.raises(ValueError):
+        store.objects.get("../sitrails.db")
+    assert store.export(saved.trail_id)["unavailable_payloads"] == [saved.payload_ref]
+    path.unlink()
+    assert store.export(saved.trail_id)["events"][0]["subject"] == "Test evidence"
+    if os.name != "nt":
+        outside = settings.home / "outside.json"
+        outside.write_text('{"safe":"elsewhere"}')
+        path.symlink_to(outside)
+        with pytest.raises(OSError, match="Symlinked"):
+            store.objects.get(saved.payload_ref)
+
+
+def test_symlinks_and_lock(settings, tmp_path):
+    if os.name == "nt":
+        pytest.skip("Symlink creation requires Windows privileges")
+    external = tmp_path / "elsewhere"
+    external.mkdir()
+    settings.home.symlink_to(external, target_is_directory=True)
+    with pytest.raises(OSError):
+        Store(settings.home)
+    settings.home.unlink()
+    store = Store(settings.home)
+    store.acquire()
+    other = Store(settings.home)
+    with pytest.raises(OSError, match="Another recorder"):
+        other.acquire()
+    store.release()
+    other.acquire()
+    other.release()
+
+
+def test_concurrent_object_deduplication(settings):
+    store = Store(settings.home)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        refs = list(
+            pool.map(
+                lambda _: store.append(event(), {"safe": "same payload"}).payload_ref, range(24)
+            )
+        )
+    assert len(set(refs)) == 1
+    assert store.objects.get(refs[0]) == {"safe": "same payload"}
+    assert not list(store.objects.path.glob(".write-*"))
+
+
+def test_concurrent_trail_lifecycle_and_recovery(settings):
+    store = Store(settings.home)
+    adapter = OpenAIAdapter(settings.upstream)
+    trail = uuid4()
+    one = adapter.request(trail, {"model": "one"}, "/v1/chat/completions", "agent", None)
+    two = adapter.request(trail, {"model": "two"}, "/v1/chat/completions", "agent", None)
+    store.begin(one, None)
+    store.begin(two, None)
+    events, edges = adapter.response(one, None, {}, "error", 10)
+    store.finish(events, edges, "error")
+    assert store.trail(trail)["status"] == "active"
+    events, edges = adapter.response(two, None, {}, "ok", 20)
+    store.finish(events, edges, "ok", 5)
+    assert store.trail(trail)["status"] == "error"
+    assert store.trail(trail)["request_count"] == 2
+    assert store.trail(trail)["tokens"] == 5
+    store.begin(one.model_copy(update={"event_id": uuid4()}), None)
+    store.recover()
+    assert store.trail(trail)["active_count"] == 0
+    assert store.events(trail)["items"][-1]["kind"] == "capture.interrupted"
+
+
+def test_search_exact_and_safe(settings):
+    store = Store(settings.home)
+    adapter = OpenAIAdapter(settings.upstream)
+    one = adapter.request(uuid4(), {"model": "model-one"}, "/v1/completions", "agent-one", None)
+    store.append(one, {"content": "architecture 100% complete"})
+    assert store.trails('model:model-one agent:agent-one "100%"')["total"] == 1
+    assert store.trails("model:one")["total"] == 0
+    assert store.trails("after:2000-01-01 before:2100-01-01")["total"] == 1
+    for query in ["bad:x", "status:missing", "after:not-date", "model:", '"unclosed']:
+        with pytest.raises(ValueError):
+            store.trails(query)
+    assert store.trails("' OR 1=1 --'")["total"] == 0
+
+
+def test_stream_normalization_fragmented_tool_arguments():
+    from conftest import sse
+
+    stream = b"".join(
+        [
+            sse(
+                {
+                    "id": "a",
+                    "model": "local",
+                    "choices": [
+                        {"index": 0, "delta": {"role": "assistant", "content": "sk-synthetic"}}
+                    ],
+                }
+            ),
+            sse(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "content": "Credential123456789",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call1",
+                                        "type": "function",
+                                        "function": {"name": "read_", "arguments": '{"pass'},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                }
+            ),
+            sse(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {
+                                            "name": "file",
+                                            "arguments": 'word":"synthetic-tool-secret"}',
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ),
+            sse({"choices": [], "usage": {"total_tokens": 12}}),
+            b"data: [DONE]\n\n",
+        ]
+    )
+    result = normalize_sse(stream)
+    assert not result.failed
+    clean = sanitize(result.payload)
+    text = json.dumps(clean.value)
+    assert "sk-syntheticCredential123456789" not in text
+    assert "synthetic-tool-secret" not in text
+    assert '"name": "read_file"' in text
+    assert normalize_sse(stream.replace(b"\n", b"\r\n")).payload == result.payload
+    assert normalize_sse(stream[:-14]).omission == "incomplete"
+    assert normalize_sse(b"data: nope\n\ndata: [DONE]\n\n").omission == "invalid_json"
+    assert normalize_sse(b'data: {"error":{"message":"failed"}}\n\n').failed
+
+
+def test_normalization_trace_context(settings):
+    adapter = OpenAIAdapter(settings.upstream)
+    trace = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    request = adapter.request(uuid4(), {"model": "local"}, "/v1/completions", "test", trace)
+    assert request.trace_id == "a" * 32
+    assert request.parent_span_id == "b" * 16
+    with pytest.raises(ValueError):
+        adapter.request(
+            uuid4(),
+            {"model": "local"},
+            "/v1/completions",
+            "test",
+            trace.replace("a" * 32, "0" * 32),
+        )
+
+
+def test_migration_failure_is_atomic(settings, monkeypatch):
+    import sitrails.storage as storage
+
+    class BrokenMigration:
+        def joinpath(self, path):
+            return self
+
+        def read_text(self):
+            return "CREATE TABLE partial(id INTEGER); INVALID SQL;"
+
+    monkeypatch.setattr(storage, "files", lambda package: BrokenMigration())
+    with pytest.raises(sqlite3.OperationalError):
+        Store(settings.home)
+    with sqlite3.connect(settings.home / "sitrails.db") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='partial'").fetchone() is None
+
+
+def test_envelope_metadata_is_sanitized(settings):
+    store = Store(settings.home)
+    saved = store.append(
+        event(
+            subject="password=synthetic-subject-secret",
+            attributes={"api_key": "synthetic-attribute-secret"},
+            actor=Actor(type="agent", name="Bearer synthetic-agent-secret"),
+        )
+    )
+    text = json.dumps(store.export(saved.trail_id))
+    for secret in (
+        "synthetic-subject-secret",
+        "synthetic-attribute-secret",
+        "synthetic-agent-secret",
+    ):
+        assert secret not in text

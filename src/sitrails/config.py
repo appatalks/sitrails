@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import ipaddress
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+
+def upstream_url(value: str) -> str:
+    url = urlsplit(value)
+    try:
+        port = url.port
+    except ValueError as exc:
+        raise ValueError("Upstream has an invalid port") from exc
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or len(value) > 1000
+        or "\\" in value
+        or any(ord(c) < 33 for c in value)
+        or any(part in {".", ".."} for part in unquote(url.path).split("/"))
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError("Upstream must be an HTTP(S) base URL without credentials or traversal")
+    if url.scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(url.hostname).is_loopback
+        except ValueError:
+            loopback = url.hostname == "localhost"
+        if not loopback:
+            raise ValueError("Remote upstreams require HTTPS; HTTP is loopback-only")
+    return value.rstrip("/")
+
+
+@dataclass(frozen=True)
+class Settings:
+    home: Path = Path.home() / ".sitrails"
+    upstream: str = "http://127.0.0.1:1234/v1"
+    port: int = 7400
+    max_body_bytes: int = 2 * 1024 * 1024
+    timeout_seconds: float = 120
+    max_concurrent: int = 16
+    capture_content: bool = True
+    proxy_enabled: bool = False
+    copilot_sessions: Path | None = None
+    copilot_auto_discover: bool = True
+    eva_enabled: bool = True
+    eva_db: Path = Path.home() / ".eva/memory.db"
+    lmstudio_enabled: bool = True
+    lmstudio_port: int = 1234
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "upstream", upstream_url(self.upstream))
+        if not 1 <= self.port <= 65535:
+            raise ValueError("Port must be between 1 and 65535")
+        if not 1 <= self.lmstudio_port <= 65535 or self.lmstudio_port == self.port:
+            raise ValueError("LM Studio port must be valid and different from the recorder port")
+        if not 1024 <= self.max_body_bytes <= 64 * 1024 * 1024:
+            raise ValueError("Body limit must be between 1 KiB and 64 MiB")
+        if not 1 <= self.timeout_seconds <= 3600:
+            raise ValueError("Timeout must be between 1 and 3600 seconds")
+        if not 1 <= self.max_concurrent <= 256:
+            raise ValueError("Concurrency must be between 1 and 256")
+        home = self.home.resolve()
+        if home == Path(home.anchor) or home == Path.home():
+            raise ValueError("Use a dedicated data directory, not a filesystem root or home")
+        url = urlsplit(self.upstream)
+        if url.hostname in {"localhost", "127.0.0.1"} and url.port == self.port:
+            raise ValueError("Upstream cannot point back to the recorder's own port")
+        if self.copilot_sessions is not None:
+            from sitrails.collector import validate_directory
+
+            directory = validate_directory(self.copilot_sessions)
+            if directory == self.home.resolve() or self.home.resolve().is_relative_to(directory):
+                raise ValueError("Recorder storage must be outside the collected directory")
+            object.__setattr__(self, "copilot_sessions", directory)
+        if (
+            not self.proxy_enabled
+            and self.copilot_sessions is None
+            and not self.copilot_auto_discover
+            and not self.eva_enabled
+            and not self.lmstudio_enabled
+        ):
+            raise ValueError(
+                "Recorder requires automatic discovery, a session directory, or a proxy"
+            )
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        capture = os.getenv("SITRAILS_CAPTURE_CONTENT", "true").lower()
+        if capture not in {"true", "false"}:
+            raise ValueError("SITRAILS_CAPTURE_CONTENT must be true or false")
+        proxy = os.getenv(
+            "SITRAILS_PROXY_ENABLED",
+            "true" if os.getenv("SITRAILS_UPSTREAM") else "false",
+        ).lower()
+        if proxy not in {"true", "false"}:
+            raise ValueError("SITRAILS_PROXY_ENABLED must be true or false")
+        discovery = os.getenv("SITRAILS_COPILOT_AUTO_DISCOVER", "true").lower()
+        if discovery not in {"true", "false"}:
+            raise ValueError("SITRAILS_COPILOT_AUTO_DISCOVER must be true or false")
+        eva = os.getenv("SITRAILS_CAPTURE_EVA", "true").lower()
+        lmstudio = os.getenv("SITRAILS_CAPTURE_LMSTUDIO", "true").lower()
+        if eva not in {"true", "false"} or lmstudio not in {"true", "false"}:
+            raise ValueError(
+                "SITRAILS_CAPTURE_EVA and SITRAILS_CAPTURE_LMSTUDIO must be true or false"
+            )
+        try:
+            port = int(os.getenv("SITRAILS_PORT", "7400"))
+            body_limit = int(os.getenv("SITRAILS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
+            timeout = float(os.getenv("SITRAILS_TIMEOUT_SECONDS", "120"))
+            concurrent = int(os.getenv("SITRAILS_MAX_CONCURRENT", "16"))
+            lmstudio_port = int(os.getenv("SITRAILS_LMSTUDIO_PORT", "1234"))
+        except ValueError:
+            raise ValueError("Invalid numeric Sitrails environment setting") from None
+        return cls(
+            home=Path(os.getenv("SITRAILS_HOME", str(Path.home() / ".sitrails"))).expanduser(),
+            upstream=os.getenv("SITRAILS_UPSTREAM", "http://127.0.0.1:1234/v1"),
+            port=port,
+            max_body_bytes=body_limit,
+            timeout_seconds=timeout,
+            max_concurrent=concurrent,
+            capture_content=capture == "true",
+            proxy_enabled=proxy == "true",
+            copilot_auto_discover=discovery == "true",
+            eva_enabled=eva == "true",
+            eva_db=Path(
+                os.getenv(
+                    "SITRAILS_EVA_DB",
+                    os.getenv("EVA_MEMORY_DB", str(Path.home() / ".eva/memory.db")),
+                )
+            ).expanduser(),
+            lmstudio_enabled=lmstudio == "true",
+            lmstudio_port=lmstudio_port,
+            copilot_sessions=Path(os.environ["SITRAILS_COPILOT_SESSIONS"]).expanduser()
+            if os.getenv("SITRAILS_COPILOT_SESSIONS")
+            else None,
+        )
+
+    def endpoint(self, path: str) -> str:
+        base = self.upstream
+        if base.endswith("/v1"):
+            base = base[:-3]
+        return base + path

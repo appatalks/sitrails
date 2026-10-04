@@ -1,0 +1,569 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from functools import partial
+from importlib.resources import files
+from typing import Annotated
+from uuid import UUID
+
+import anyio
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from pydantic import JsonValue, ValidationError
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from sitrails import __version__
+from sitrails.collector import AutomaticCopilotCollector, CopilotCollector
+from sitrails.config import Settings
+from sitrails.eva import EvaCollector
+from sitrails.lmstudio import LMStudioCollector
+from sitrails.models import (
+    EventQuery,
+    MonitoringQuery,
+    PricingOverrides,
+    TrailQuery,
+    UserPreferences,
+)
+from sitrails.monitoring import Monitoring
+from sitrails.proxy import Recorder
+from sitrails.redaction import parse_json
+from sitrails.storage import Store
+
+
+class LocalBoundary:
+    def __init__(self, app: ASGIApp, port: int):
+        self.app = app
+        self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        host = headers.get("host", "")
+        origin = headers.get("origin")
+        if host not in self.allowed:
+            await JSONResponse({"detail": "Only the configured loopback host is allowed"}, 403)(
+                scope, receive, send
+            )
+            return
+        if (origin is not None and origin != f"http://{host}") or headers.get(
+            "sec-fetch-site"
+        ) == "cross-site":
+            await JSONResponse({"detail": "Cross-origin access is not allowed"}, 403)(
+                scope, receive, send
+            )
+            return
+
+        async def secured_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers["x-content-type-options"] = "nosniff"
+                response_headers["referrer-policy"] = "no-referrer"
+                response_headers["content-security-policy"] = (
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; "
+                    "base-uri 'none'; form-action 'none'"
+                )
+                if scope["path"].startswith("/api/"):
+                    response_headers["cache-control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, secured_send)
+
+
+def create_app(
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    store = Store(settings.home)
+    monitoring = Monitoring(store)
+    defaults = UserPreferences(
+        capture_content=settings.capture_content,
+        copilot_enabled=settings.copilot_auto_discover or settings.copilot_sessions is not None,
+        eva_enabled=settings.eva_enabled,
+        lmstudio_enabled=settings.lmstudio_enabled,
+    )
+    saved = store.preferences()
+    preferences = UserPreferences.model_validate(saved) if saved is not None else defaults
+    capabilities = {
+        "capture_content": settings.capture_content,
+        "copilot_enabled": defaults.copilot_enabled,
+        "eva_enabled": settings.eva_enabled,
+        "lmstudio_enabled": settings.lmstudio_enabled,
+    }
+    preferences = preferences.model_copy(
+        update={
+            key: getattr(preferences, key) and available for key, available in capabilities.items()
+        }
+    )
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(settings.timeout_seconds),
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
+        limits=httpx.Limits(
+            max_connections=settings.max_concurrent,
+            max_keepalive_connections=settings.max_concurrent,
+        ),
+    )
+    recorder = Recorder(
+        replace(settings, capture_content=preferences.capture_content), store, client
+    )
+    collector: CopilotCollector | AutomaticCopilotCollector | None = None
+    if preferences.copilot_enabled and settings.copilot_sessions is not None:
+        collector = CopilotCollector(
+            settings.copilot_sessions,
+            store,
+            preferences.capture_content,
+            settings.max_body_bytes,
+        )
+    elif preferences.copilot_enabled and settings.copilot_auto_discover:
+        collector = AutomaticCopilotCollector(
+            store, preferences.capture_content, settings.max_body_bytes
+        )
+    collector_lock = anyio.Lock()
+    eva = (
+        EvaCollector(
+            settings.eva_db,
+            store,
+            preferences.capture_content,
+            settings.max_body_bytes,
+        )
+        if preferences.eva_enabled
+        else None
+    )
+    lmstudio = (
+        LMStudioCollector(
+            store,
+            client,
+            settings.lmstudio_port,
+            preferences.capture_content,
+            settings.max_body_bytes,
+        )
+        if preferences.lmstudio_enabled
+        else None
+    )
+
+    async def scan() -> None:
+        async with collector_lock:
+            if collector is not None:
+                await anyio.to_thread.run_sync(collector.scan)
+            if eva is not None:
+                await anyio.to_thread.run_sync(eva.scan)
+            if lmstudio is not None:
+                await lmstudio.tick()
+
+    async def watch(stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2)
+            except TimeoutError:
+                await scan()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        store.acquire()
+        stop = asyncio.Event()
+        watcher: asyncio.Task[None] | None = None
+        try:
+            await anyio.to_thread.run_sync(store.recover)
+            await scan()
+            watcher = asyncio.create_task(watch(stop))
+            yield
+        finally:
+            stop.set()
+            try:
+                if watcher is not None:
+                    await watcher
+            finally:
+                try:
+                    if lmstudio is not None:
+                        await lmstudio.close()
+                finally:
+                    if eva is not None:
+                        eva.close()
+                    await client.aclose()
+                    store.release()
+
+    app = FastAPI(
+        title="Sitrails local API",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.store = store
+    app.state.recorder = recorder
+    app.state.collector = collector
+    app.state.eva = eva
+    app.state.lmstudio = lmstudio
+
+    app.add_middleware(LocalBoundary, port=settings.port)
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_error(request: Request, exc: sqlite3.Error) -> Response:
+        logging.getLogger("sitrails").error("Database operation failed (%s)", type(exc).__name__)
+        return JSONResponse({"detail": "Database operation failed; check recorder storage"}, 503)
+
+    @app.get("/api/status")
+    async def status() -> dict[str, JsonValue]:
+        degraded = (
+            (settings.proxy_enabled and recorder.degraded)
+            or (collector is not None and collector.state.status == "degraded")
+            or (eva is not None and eva.status == "degraded")
+            or (lmstudio is not None and lmstudio.status == "degraded")
+        )
+        observing: list[JsonValue] = []
+        if settings.proxy_enabled:
+            observing.extend(["Model requests and responses", "Tool-call declarations"])
+        if collector is not None:
+            observing.append("Copilot persisted messages and tool reports (read-only)")
+        if eva is not None and eva.status == "watching":
+            observing.append("EVA saved conversations, memory snapshots and source lineage")
+        if lmstudio is not None and lmstudio.status in {"subscribed", "degraded"}:
+            observing.append("LM Studio formatted model input and completed output")
+        enabled = (
+            settings.proxy_enabled
+            or collector is not None
+            or eva is not None
+            or lmstudio is not None
+        )
+        return {
+            "version": __version__,
+            "recording": enabled and not degraded,
+            "paused": not enabled,
+            "degraded": degraded,
+            "proxy_enabled": settings.proxy_enabled,
+            "copilot": collector.disclosure() if collector else {"enabled": False},
+            "eva": eva.disclosure() if eva else {"enabled": False},
+            "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
+            "active_requests": recorder.active,
+            "active_sessions": await anyio.to_thread.run_sync(store.active_session_count),
+            "upstream": settings.upstream,
+            "capture_content": preferences.capture_content,
+            "max_body_bytes": settings.max_body_bytes,
+            "observing": observing,
+            "not_observing": [
+                "Independent MCP / filesystem / shell observation",
+                "Arbitrary encrypted AI traffic or system-level interception",
+                "EVA memory retrieval influence unless explicitly recorded by its source",
+            ],
+            "not_persisted": ["HTTP credentials and cookies", "Hidden reasoning fields"],
+            "privacy_notice": "Redaction is best-effort. Recorded content may remain sensitive.",
+        }
+
+    def settings_response() -> dict[str, JsonValue]:
+        return {
+            "preferences": preferences.model_dump(mode="json"),
+            "capabilities": {key: value for key, value in capabilities.items()},
+            "fixed": {
+                "proxy_enabled": settings.proxy_enabled,
+                "upstream": settings.upstream,
+                "port": settings.port,
+                "max_body_bytes": settings.max_body_bytes,
+            },
+            "notice": (
+                "Disabling capture does not delete stored evidence. "
+                "CLI privacy restrictions take precedence."
+            ),
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, JsonValue]:
+        return settings_response()
+
+    @app.get("/api/monitoring")
+    async def monitoring_report(
+        options: Annotated[MonitoringQuery, Depends()],
+    ) -> dict[str, JsonValue]:
+        try:
+            return await anyio.to_thread.run_sync(partial(monitoring.report, options))
+        except ValueError as exc:
+            raise HTTPException(
+                413 if "exceed" in str(exc) or "Too many" in str(exc) else 400, str(exc)
+            ) from None
+
+    @app.get("/api/pricing")
+    async def get_pricing() -> dict[str, JsonValue]:
+        return await anyio.to_thread.run_sync(monitoring.pricing)
+
+    @app.put("/api/pricing")
+    async def update_pricing(request: Request) -> dict[str, JsonValue]:
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 65536:
+                raise HTTPException(413, "Pricing configuration exceeds 64 KiB")
+        try:
+            value = PricingOverrides.model_validate(parse_json(bytes(raw)))
+            await anyio.to_thread.run_sync(partial(monitoring.save_pricing, value))
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(
+                422,
+                "Invalid pricing overrides; use unique model/provider pairs "
+                "and nonnegative USD rates",
+            ) from None
+        return await anyio.to_thread.run_sync(monitoring.pricing)
+
+    @app.put("/api/settings")
+    async def update_settings(request: Request) -> dict[str, JsonValue]:
+        nonlocal preferences, collector, eva, lmstudio
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 8192:
+                raise HTTPException(413, "Settings request exceeds 8 KiB")
+        try:
+            desired = UserPreferences.model_validate(parse_json(bytes(body)))
+        except (ValidationError, ValueError, UnicodeError, RecursionError):
+            raise HTTPException(
+                422, "Invalid settings; use the supported values shown in Settings"
+            ) from None
+        for key, available in capabilities.items():
+            if getattr(desired, key) and not available:
+                raise HTTPException(
+                    409, "This option was disabled at startup; restart without the CLI restriction"
+                )
+        async with collector_lock:
+            recording_change = any(
+                getattr(desired, key) != getattr(preferences, key) for key in capabilities
+            )
+            if recording_change and recorder.active:
+                raise HTTPException(
+                    409, "Wait for active proxy requests to finish before changing capture"
+                )
+            new_collector: CopilotCollector | AutomaticCopilotCollector | None = None
+            try:
+                if recording_change and desired.copilot_enabled:
+                    new_collector = (
+                        CopilotCollector(
+                            settings.copilot_sessions,
+                            store,
+                            desired.capture_content,
+                            settings.max_body_bytes,
+                        )
+                        if settings.copilot_sessions is not None
+                        else AutomaticCopilotCollector(
+                            store,
+                            desired.capture_content,
+                            settings.max_body_bytes,
+                        )
+                    )
+            except (OSError, ValueError):
+                raise HTTPException(
+                    409, "Capture source is unavailable; settings were not saved"
+                ) from None
+            recorder.configuration_transition = recording_change
+            try:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        store.save_preferences,
+                        desired.model_dump(mode="json"),
+                    )
+                )
+                if recording_change:
+                    if lmstudio is not None:
+                        await lmstudio.close()
+                    if eva is not None:
+                        eva.close()
+                    collector = new_collector
+                    eva = (
+                        EvaCollector(
+                            settings.eva_db,
+                            store,
+                            desired.capture_content,
+                            settings.max_body_bytes,
+                        )
+                        if desired.eva_enabled
+                        else None
+                    )
+                    lmstudio = (
+                        LMStudioCollector(
+                            store,
+                            client,
+                            settings.lmstudio_port,
+                            desired.capture_content,
+                            settings.max_body_bytes,
+                        )
+                        if desired.lmstudio_enabled
+                        else None
+                    )
+                    recorder.settings = replace(settings, capture_content=desired.capture_content)
+                    app.state.collector = collector
+                    app.state.eva = eva
+                    app.state.lmstudio = lmstudio
+                preferences = desired
+            finally:
+                recorder.configuration_transition = False
+        return settings_response()
+
+    @app.get("/api/trails")
+    async def trails(
+        options: Annotated[TrailQuery, Depends()],
+        q: str = Query(default="", max_length=1000),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, JsonValue]:
+        try:
+            return await anyio.to_thread.run_sync(partial(store.trails, q, limit, offset, options))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/trails/facets")
+    async def trail_facets() -> dict[str, JsonValue]:
+        return await anyio.to_thread.run_sync(store.facets)
+
+    async def require_trail(trail_id: UUID) -> dict[str, JsonValue]:
+        result = await anyio.to_thread.run_sync(partial(store.trail, trail_id))
+        if result is None:
+            raise HTTPException(404, "Trail not found")
+        return result
+
+    @app.get("/api/trails/{trail_id}")
+    async def trail(trail_id: UUID) -> dict[str, JsonValue]:
+        return await require_trail(trail_id)
+
+    @app.get("/api/trails/{trail_id}/events")
+    async def events(
+        trail_id: UUID,
+        options: Annotated[EventQuery, Depends()],
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, JsonValue]:
+        await require_trail(trail_id)
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(store.events, trail_id, limit, offset, options)
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/trails/{trail_id}/turns")
+    async def turns(
+        trail_id: UUID,
+        options: Annotated[EventQuery, Depends()],
+        limit: int = Query(default=100, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, JsonValue]:
+        await require_trail(trail_id)
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(store.turns, trail_id, options, limit, offset)
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/trails/{trail_id}/relationships")
+    async def relationships(
+        trail_id: UUID,
+        ids: str | None = Query(default=None, max_length=4000),
+    ) -> list[JsonValue]:
+        await require_trail(trail_id)
+        try:
+            event_ids = [UUID(value) for value in ids.split(",")] if ids else None
+            if event_ids is not None and len(event_ids) > 100:
+                raise ValueError("Relationship focus is limited to 100 events")
+            return await anyio.to_thread.run_sync(partial(store.relationships, trail_id, event_ids))
+        except ValueError as exc:
+            raise HTTPException(400 if ids else 413, str(exc)) from None
+
+    @app.get("/api/trails/{trail_id}/export")
+    async def export(trail_id: UUID) -> Response:
+        try:
+            result = await anyio.to_thread.run_sync(partial(store.export, trail_id))
+        except LookupError:
+            raise HTTPException(404, "Trail not found") from None
+        except ValueError as exc:
+            raise HTTPException(413, str(exc)) from None
+        return JSONResponse(
+            result,
+            headers={
+                "content-disposition": f'attachment; filename="sitrails-{trail_id}.json"',
+            },
+        )
+
+    @app.get("/api/objects/{digest}")
+    async def object_payload(digest: str) -> Response:
+        try:
+            result = await anyio.to_thread.run_sync(partial(store.objects.get, digest))
+        except (ValueError, OSError):
+            raise HTTPException(404, "Payload unavailable or failed integrity validation") from None
+        return JSONResponse(result)
+
+    @app.get("/api/events/{event_id}/payload")
+    async def event_payload(event_id: UUID) -> dict[str, JsonValue]:
+        try:
+            return await anyio.to_thread.run_sync(partial(store.event_payload, event_id))
+        except LookupError:
+            raise HTTPException(404, "Event not found") from None
+
+    @app.get("/api/events/{event_id}")
+    async def event_by_id(event_id: UUID) -> JsonValue:
+        try:
+            return await anyio.to_thread.run_sync(partial(store.event, event_id))
+        except LookupError:
+            raise HTTPException(404, "Event not found") from None
+
+    if settings.proxy_enabled:
+        for path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
+            app.add_api_route(path, recorder.proxy, methods=["POST"])
+
+    @app.post("/api/collectors/copilot/scan")
+    async def scan_copilot() -> dict[str, JsonValue]:
+        if collector is None:
+            raise HTTPException(409, "Copilot collector is not configured")
+        await scan()
+        return collector.disclosure()
+
+    @app.get("/v1/models")
+    async def models(request: Request) -> Response:
+        if not settings.proxy_enabled:
+            raise HTTPException(404, "Model proxy is disabled in passive-only mode")
+        headers = {"accept-encoding": "identity"}
+        for name in ("authorization", "api-key", "x-api-key"):
+            if name in request.headers:
+                headers[name] = request.headers[name]
+        try:
+            async with client.stream(
+                "GET", settings.endpoint("/v1/models"), headers=headers
+            ) as result:
+                body = bytearray()
+                async for chunk in result.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > settings.max_body_bytes:
+                        raise HTTPException(502, "Upstream model list exceeds body limit")
+                return Response(
+                    bytes(body),
+                    result.status_code,
+                    headers={
+                        "content-type": result.headers.get("content-type", "application/json")
+                    },
+                )
+        except httpx.TimeoutException:
+            raise HTTPException(504, "Model listing timed out") from None
+        except httpx.HTTPError:
+            raise HTTPException(502, "Unable to list upstream models") from None
+
+    assets = files("sitrails").joinpath("web")
+
+    @app.get("/")
+    async def index() -> Response:
+        return FileResponse(str(assets.joinpath("index.html")), media_type="text/html")
+
+    @app.get("/assets/{name}")
+    async def asset(name: str) -> Response:
+        if name not in {"app.js", "style.css", "monitoring.js"}:
+            raise HTTPException(404, "Asset not found")
+        return FileResponse(str(assets.joinpath(name)))
+
+    return app

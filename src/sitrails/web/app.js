@@ -1,0 +1,432 @@
+import {createMonitoring} from "./monitoring.js";
+const $ = (id) => document.getElementById(id);
+const SOURCE_NAMES = {copilot_session: "Copilot", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
+const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
+const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown"]);
+const state = {
+  offset: 0, total: 0, query: "", trail: null, events: [], eventTotal: 0, eventOffset: 0,
+  edges: [], selected: null, view: "timeline", history: [], groups: [], groupOffset: 0,
+  groupTotal: 0, turn: "", listGeneration: 0, focusGeneration: 0, trailGeneration: 0,
+  inspectGeneration: 0, contextAllTime: false, timer: null, settings: null, signature: "",
+  section: "trails",
+};
+function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+function error(message) { $("error").textContent = message; $("error").hidden = !message; }
+async function api(path, options = {}) {
+  const response = await fetch(path, {cache: "no-store", ...options});
+  const body = await response.json();
+  if (!response.ok) {
+    const detail = Array.isArray(body.detail) ? body.detail.map((issue) => issue.msg).join("; ") : body.detail;
+    throw new Error(detail || `Request failed (${response.status})`);
+  }
+  return body;
+}
+function prefs() { return state.settings.preferences; }
+function dateOptions(extra) { return {...extra, ...(prefs().timezone === "utc" ? {timeZone: "UTC"} : {})}; }
+function stamp(value) { return new Date(value).toLocaleString(undefined, dateOptions({month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})); }
+function clock(value) { return new Date(value).toLocaleTimeString(undefined, dateOptions({hour: "2-digit", minute: "2-digit", second: "2-digit"})); }
+const badge = (status) => node("span", status, `badge ${status}`);
+function lane(event) {
+  if (["user.message", "eva.turn.user", "model.request"].includes(event.kind)) return "input";
+  if (event.kind.startsWith("tool.")) return "tool";
+  if (/^(eva\.memory|memory|artifact|file)\./.test(event.kind)) return "memory";
+  if (/^(model|assistant)\./.test(event.kind) || event.kind === "eva.turn.assistant") return "model";
+  return "other";
+}
+function mobilePanel(name) {
+  document.body.dataset.panel = name;
+  for (const panel of ["trails", "focus", "inspector"]) $(`mobile-${panel}`).setAttribute("aria-pressed", String(panel === name));
+}
+function inputTime(value) {
+  if (!value) return "";
+  const date = new Date(value + (prefs().timezone === "utc" ? "Z" : ""));
+  if (Number.isNaN(date.getTime())) throw new Error("Choose a valid date and time");
+  return date.toISOString();
+}
+function displayTimeInput(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return new Date(date.getTime() - (prefs().timezone === "local" ? date.getTimezoneOffset() * 60000 : 0)).toISOString().slice(0, 16);
+}
+function windowParams(context = false) {
+  if (context && state.contextAllTime) return {after: "", before: ""};
+  const relative = $("relative-window").value.trim();
+  if (relative) return {after: relative, before: "now"};
+  return {after: inputTime($("window-start").value), before: inputTime($("window-end").value)};
+}
+function eventParams(extra = {}) {
+  return {
+    q: $("event-query").value.trim(), lane: $("event-lane").value,
+    status: $("event-status").value, include_details: String($("show-details").checked),
+    order: "time", ...windowParams(true), ...extra,
+  };
+}
+const monitoring = createMonitoring({api, node, windowParams, showTrails(model) {
+  const select = $("model-filter");
+  if (![...select.options].some((option) => option.value === model)) {const option = node("option", model); option.value = model; select.append(option);}
+  select.value = model; state.offset = 0; switchSection("trails").catch((error) => windowError(error));
+}});
+function windowError(failure) { error(failure.message); }
+async function switchSection(section) {
+  state.section = section; document.body.dataset.section = section;
+  $("section-select").value = section;
+  $("nav-trails").classList.toggle("active", section === "trails"); $("nav-monitoring").classList.toggle("active", section === "monitoring");
+  $("monitoring-section").hidden = section !== "monitoring";
+  if (section === "monitoring") await monitoring.refresh(); else await refreshTrails();
+}
+async function refreshStatus() {
+  const status = await api("/api/status");
+  const active = [];
+  if (status.proxy_enabled) active.push("Model proxy");
+  if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");
+  if (status.eva?.status === "watching") active.push("EVA");
+  if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
+  $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
+  $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
+  $("content-mode").textContent = status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
+  $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
+  $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
+  $("capture-source").textContent = active.join(" + ") || "Waiting / paused";
+  $("evidence-mode").textContent = status.proxy_enabled ? "Observed + reported" : "Session-reported";
+  $("base-url").hidden = !status.proxy_enabled;
+  $("base-url").textContent = `${location.origin}/v1`;
+  $("capture-help").textContent = "Continue using your AI clients normally. Select a Trail, focus on a turn, and inspect the evidence.";
+  const panel = $("transparency");
+  panel.replaceChildren(node("p", status.capture_content ? `Redacted payloads enabled · ${Math.round(status.max_body_bytes / 1024)} KiB cap` : "Body capture disabled. Metadata only."));
+  if (status.proxy_enabled) panel.append(node("p", `Proxy upstream: ${status.upstream}`));
+  if (status.copilot?.enabled) {
+    const collector = status.copilot;
+    panel.append(node("h3", collector.mode === "automatic" ? "Automatic Copilot discovery" : "Read-only Copilot collector"),
+      node("p", `${collector.status} · ${collector.files} files · ${collector.imported_events} new events`),
+      node("p", collector.mode === "automatic" ? "No source selection. No routing changes. Existing eligible history is included." : "No routing changes. The configured source is read-only; saved history is included."));
+    if (collector.mode === "automatic") {
+      collector.sources.forEach((source) => panel.append(node("p", `${source.directory} · ${source.status}`)));
+      const roots = node("details"); roots.append(node("summary", "Discovery locations"));
+      collector.search_roots.forEach((root) => roots.append(node("p", root))); panel.append(roots);
+    } else panel.append(node("p", collector.directory));
+    collector.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+  }
+  if (status.eva?.enabled) {
+    panel.append(node("h3", "EVA · read-only"), node("p", `${status.eva.status} · ${status.eva.database}`), node("p", status.eva.scope), node("p", status.eva.history));
+    status.eva.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+  }
+  const gaps = status.lmstudio?.enabled ? status.lmstudio.detected_endpoints.filter((endpoint) => !endpoint.capturing) : [];
+  if (status.lmstudio?.enabled) {
+    panel.append(node("h3", "LM Studio diagnostics"), node("p", `${status.lmstudio.status} · ${status.lmstudio.imported_events} records · ${status.lmstudio.dropped_records} gaps`), node("p", status.lmstudio.limitations));
+    status.lmstudio.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+  }
+  $("coverage-gap").hidden = !gaps.length;
+  $("coverage-gap").textContent = gaps.map((endpoint) => `${endpoint.endpoint} — traffic is NOT captured (${endpoint.status}).`).join(" ");
+  for (const [title, list] of [["Observing", status.observing], ["Not observing", status.not_observing], ["Not persisted", status.not_persisted]]) {
+    panel.append(node("strong", title));
+    const ul = node("ul", undefined, "disclosure-list"); list.forEach((item) => ul.append(node("li", item))); panel.append(ul);
+  }
+  panel.append(node("p", status.privacy_notice));
+}
+async function refreshFacets() {
+  const data = await api("/api/trails/facets");
+  monitoring.setSources(data.sources);
+  if (document.activeElement?.tagName === "SELECT") return;
+  for (const [id, key, label] of [["source-filter", "sources", "All sources"], ["model-filter", "models", "All models"], ["agent-filter", "agents", "All agents"]]) {
+    const select = $(id), chosen = select.value, values = [...data[key]];
+    if (chosen && !values.includes(chosen)) values.push(chosen);
+    const first = node("option", label); first.value = ""; select.replaceChildren(first);
+    for (const value of values) {const option = node("option", key === "sources" ? SOURCE_NAMES[value] || value : value); option.value = value; select.append(option);}
+    select.value = chosen;
+  }
+  $("facet-notice").hidden = !data.truncated;
+}
+async function refreshTrails() {
+  const generation = ++state.listGeneration;
+  const [sort, order] = $("sort-trails").value.split(":");
+  const query = new URLSearchParams({q: state.query, limit: 25, offset: state.offset, sort, order,
+    source: $("source-filter").value, status: $("status-filter").value, trail_type: $("type-filter").value,
+    model: $("model-filter").value, agent: $("agent-filter").value, ...windowParams()});
+  const data = await api(`/api/trails?${query}`);
+  if (generation !== state.listGeneration) return;
+  state.total = data.total;
+  $("trail-total").textContent = data.total;
+  $("list-count").textContent = `${data.total ? state.offset + 1 : 0}–${state.offset + data.items.length} / ${data.total}`;
+  $("previous").disabled = state.offset === 0; $("next").disabled = state.offset + 25 >= data.total;
+  $("selection-note").hidden = !state.trail || data.items.some((trail) => trail.trail_id === state.trail.trail_id);
+  const list = $("trails"), scroll = list.scrollTop;
+  list.replaceChildren();
+  if (!data.items.length) list.append(node("div", "No matching Trails. Reset filters or adjust the time window.", "empty-list"));
+  for (const trail of data.items) {
+    const card = node("button", undefined, `trail-card${state.trail?.trail_id === trail.trail_id ? " selected" : ""}`);
+    card.setAttribute("aria-label", `Inspect Trail: ${trail.display_name}`);
+    const top = node("div", undefined, "trail-card-top"), title = node("span", trail.display_name, "trail-title");
+    title.title = trail.display_name; top.append(title, badge(trail.status));
+    const source = (trail.source_types || "").split(",").map((kind) => SOURCE_NAMES[kind] || kind).join(" + ");
+    const meta = node("div", undefined, "trail-meta"); meta.append(node("span", stamp(trail.last_activity)), node("span", `${trail.event_count} records`));
+    card.append(top, node("div", `${source} · ${trail.trail_type}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
+    card.addEventListener("click", () => selectTrail(trail.trail_id).catch((e) => error(e.message)));
+    list.append(card);
+  }
+  list.scrollTop = scroll;
+}
+async function selectTrail(id, remember = true) {
+  const generation = ++state.trailGeneration;
+  const trail = await api(`/api/trails/${id}`);
+  if (generation !== state.trailGeneration) return;
+  if (remember && state.trail && state.trail.trail_id !== id) state.history.push({id: state.trail.trail_id, turn: state.turn, offset: state.eventOffset});
+  const changed = state.trail?.trail_id !== id;
+  state.trail = trail;
+  if (changed) {
+    state.selected = null; state.eventOffset = 0; state.turn = ""; state.groupOffset = 0; state.contextAllTime = false; state.signature = "";
+    $("event-query").value = ""; $("event-lane").value = ""; $("event-status").value = "";
+    $("inspector-content").className = "muted inspector-placeholder";
+    $("inspector-content").textContent = "Select an event or activity card to inspect it.";
+  }
+  renderTrail();
+  await loadFocus();
+  await refreshTrails();
+  mobilePanel("focus");
+}
+function renderTrail() {
+  const trail = state.trail;
+  $("empty-detail").hidden = true; $("trail-detail").hidden = false;
+  $("detail-title").textContent = trail.display_name; $("detail-id").textContent = trail.trail_id;
+  $("back-trail").hidden = !state.history.length;
+  $("export").href = `/api/trails/${trail.trail_id}/export`;
+  $("export").setAttribute("download", `sitrails-${trail.trail_id}.json`);
+  const origin = $("name-origin"); origin.replaceChildren();
+  if (trail.title_event_id) {
+    const button = node("button", trail.title_kind === "memory" ? "Name from recorded memory" : "Name from the first recorded input");
+    button.addEventListener("click", () => openEvent(trail.title_event_id).catch((e) => error(e.message))); origin.append(button);
+  }
+  origin.append(node("span", ` · ${trail.model}`));
+  $("detail-summary").replaceChildren(badge(trail.status), node("span", `${trail.request_count} requests`), node("span", `${trail.event_count} evidence records`), node("span", trail.tokens === null ? "Usage unavailable" : `${trail.tokens} reported tokens`));
+}
+function renderTurns() {
+  const select = $("turn-select"), chosen = state.turn;
+  select.replaceChildren(node("option", "All turns")); select.firstChild.value = "";
+  state.groups.forEach((group, index) => {
+    const label = `${group.turn_key === "sequence:0" ? "Prelude" : `Turn ${state.groupOffset + index + 1}`} · ${clock(group.started_at)} · ${group.event_count} records`;
+    const option = node("option", label); option.value = group.turn_key; select.append(option);
+  });
+  if (chosen && !state.groups.some((group) => group.turn_key === chosen)) {
+    const option = node("option", "Selected turn (outside this turn page)"); option.value = chosen; select.append(option);
+  }
+  select.value = chosen;
+  $("turn-page-previous").disabled = state.groupOffset === 0;
+  $("turn-page-next").disabled = state.groupOffset + 100 >= state.groupTotal;
+}
+async function loadFocus(extra = {}) {
+  if (!state.trail) return;
+  const generation = ++state.focusGeneration, id = state.trail.trail_id;
+  const options = eventParams();
+  const groups = await api(`/api/trails/${id}/turns?${new URLSearchParams({...options, limit: 100, offset: state.groupOffset})}`);
+  if (generation !== state.focusGeneration) return;
+  state.groups = groups.items; state.groupTotal = groups.total;
+  if (state.view === "graph" && !state.turn && state.groups.length) state.turn = state.groups[0].turn_key;
+  renderTurns();
+  const query = new URLSearchParams({...options, turn: state.turn, limit: prefs().event_page_size, offset: state.eventOffset, ...extra});
+  const page = await api(`/api/trails/${id}/events?${query}`);
+  if (generation !== state.focusGeneration) return;
+  state.events = page.items; state.eventTotal = page.total; state.eventOffset = page.offset;
+  state.edges = page.items.length ? await api(`/api/trails/${id}/relationships?ids=${page.items.map((event) => event.event_id).join(",")}`) : [];
+  if (generation !== state.focusGeneration) return;
+  $("focus-description").textContent = state.contextAllTime ? "Context view: all times. Trail-list time filters are unchanged." : state.turn ? (state.turn.startsWith("sequence:") ? "Chronological display grouping — not proof of causation." : "Aligned by a source-reported request / turn identity.") : "Bounded chronological page. Choose a turn, activity type, error, or time to focus.";
+  if (extra.locate && page.located_index === null) $("focus-description").textContent = "The linked event is outside these focus filters. Use Locate in the inspector to open its full context.";
+  renderEvents();
+}
+function highlight() {
+  const related = new Set(state.edges.filter((edge) => edge.source_event_id === state.selected || edge.target_event_id === state.selected).flatMap((edge) => [edge.source_event_id, edge.target_event_id]));
+  document.querySelectorAll("[data-event-id]").forEach((element) => {
+    element.classList.toggle("selected", element.dataset.eventId === state.selected);
+    element.classList.toggle("related", related.has(element.dataset.eventId) && element.dataset.eventId !== state.selected);
+  });
+}
+function renderEvents() {
+  const signature = JSON.stringify([state.view, state.eventOffset, state.events.map((event) => event.event_id)]);
+  if (signature !== state.signature) {
+    state.signature = signature;
+    const timeline = $("timeline"); timeline.replaceChildren();
+    if (!state.events.length) timeline.append(node("p", "No events match this focus. Change the search, turn, activity type, or time window.", "notice"));
+    state.events.forEach((event, index) => {
+      const step = node("div", undefined, "event-step");
+      const button = node("button", undefined, "event-button"); button.dataset.eventId = event.event_id;
+      button.append(node("span", event.subject, "event-title"));
+      const info = node("span", undefined, "event-info");
+      info.append(node("span", clock(event.timestamp)), node("span", LANES[lane(event)]), node("span", event.evidence.type, "evidence"));
+      if (event.status === "error") info.append(badge("error"));
+      button.append(info); button.addEventListener("click", () => inspect(event).catch((e) => error(e.message)));
+      step.append(node("span", String(state.eventOffset + index + 1), "step-number"), node("span", lane(event) === "tool" ? "↗" : "·", `step-icon ${event.status}`), button);
+      timeline.append(step);
+    });
+    renderGraph();
+  }
+  $("timeline").hidden = state.view !== "timeline"; $("graph").hidden = state.view !== "graph";
+  for (const view of ["timeline", "graph"]) $(`${view}-tab`).setAttribute("aria-selected", String(state.view === view));
+  const start = state.eventTotal ? state.eventOffset + 1 : 0;
+  $("event-range").textContent = `${start}–${state.eventOffset + state.events.length} / ${state.eventTotal}`;
+  $("event-first").disabled = $("event-previous").disabled = state.eventOffset === 0;
+  $("event-next").disabled = $("event-last").disabled = state.eventOffset + prefs().event_page_size >= state.eventTotal;
+  $("event-jump").max = Math.max(1, state.eventTotal);
+  highlight();
+}
+function renderGraph() {
+  const graph = $("graph"); graph.replaceChildren();
+  const board = node("div", undefined, "activity-board");
+  for (const [key, label] of [["input", "Inputs"], ["model", "Model / agent"], ["tool", "Tools"], ["memory", "Memory / artifacts / other"]]) {
+    const column = node("section", undefined, "activity-column");
+    const events = state.events.filter((event) => lane(event) === key || (key === "memory" && lane(event) === "other"));
+    column.append(node("h3", `${label} · ${events.length}`));
+    const stack = node("div", undefined, "activity-stack");
+    if (!events.length) stack.append(node("p", "No event in this filtered page", "lane-empty"));
+    events.forEach((event) => {
+      const card = node("button", undefined, `graph-node ${event.status}`); card.dataset.eventId = event.event_id;
+      card.setAttribute("aria-label", event.subject);
+      card.append(node("strong", event.subject), node("span", `${clock(event.timestamp)} · ${event.evidence.type}`), node("code", event.kind));
+      card.addEventListener("click", () => inspect(event).catch((e) => error(e.message))); stack.append(card);
+    });
+    column.append(stack); board.append(column);
+  }
+  graph.append(board);
+}
+async function openEvent(id) {
+  const event = await api(`/api/events/${id}`);
+  if (event.trail_id !== state.trail?.trail_id) await selectTrail(event.trail_id);
+  await inspect(event);
+}
+async function locateEvent(event) {
+  state.contextAllTime = true; state.turn = ""; state.groupOffset = 0; state.eventOffset = 0;
+  $("event-query").value = ""; $("event-lane").value = ""; $("event-status").value = "";
+  if (DETAIL_KINDS.has(event.kind)) $("show-details").checked = true;
+  await loadFocus({locate: event.event_id}); mobilePanel("focus");
+  document.querySelector(`[data-event-id="${event.event_id}"]`)?.scrollIntoView({block: "nearest"});
+}
+async function inspect(event) {
+  const generation = ++state.inspectGeneration;
+  state.selected = event.event_id; highlight(); mobilePanel("inspector");
+  const panel = $("inspector-content"); panel.className = "inspector-body"; panel.replaceChildren(node("h3", event.subject), badge(event.status));
+  const locate = node("button", "Locate this step", "button secondary");
+  locate.addEventListener("click", () => locateEvent(event).catch((e) => error(e.message))); panel.append(locate);
+  const fields = {Kind: event.kind, Source: event.source.name, Actor: event.actor.name, Time: `${stamp(event.timestamp)} (${prefs().timezone})`, Evidence: `${event.evidence.type} · ${Math.round(event.evidence.confidence * 100)}%`, "Source location": event.source.instance};
+  const dl = node("dl"); Object.entries(fields).forEach(([key, value]) => dl.append(node("dt", key), node("dd", value))); panel.append(dl);
+  if (Object.keys(event.redactions).length) panel.append(node("div", `Filtered before storage: ${Object.entries(event.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"));
+  panel.append(node("h3", "Follow evidence"));
+  const links = node("div", undefined, "evidence-links"); panel.append(links);
+  const edges = await api(`/api/trails/${event.trail_id}/relationships?ids=${event.event_id}`);
+  if (generation !== state.inspectGeneration) return;
+  if (!edges.length) links.append(node("p", "No recorded relationship", "muted"));
+  for (const edge of edges) {
+    const outgoing = edge.source_event_id === event.event_id, otherId = outgoing ? edge.target_event_id : edge.source_event_id;
+    const other = state.events.find((item) => item.event_id === otherId);
+    const labels = {derived_from: ["See origin", "See derived evidence"], caused_by: ["See preceding request", "See resulting activity"], references: ["See related evidence", "See related evidence"], followed_by: ["See adjacent step", "See adjacent step"]};
+    const label = labels[edge.kind]?.[outgoing ? 0 : 1] || edge.kind.replaceAll("_", " ");
+    const button = node("button", `${label} · ${other?.subject || "Open linked event"}`, "button secondary");
+    button.title = `${edge.kind} · ${edge.evidence.type}`; button.addEventListener("click", () => openEvent(otherId).catch((e) => error(e.message))); links.append(button);
+  }
+  const metadata = node("details"); metadata.append(node("summary", "Source IDs and metadata"), node("pre", JSON.stringify({event_id: event.event_id, trace_id: event.trace_id, parent_span_id: event.parent_span_id, attributes: event.attributes}, null, 2))); panel.append(metadata);
+  panel.append(node("h3", "Sanitized payload"));
+  const body = node("pre", "Loading evidence…"); panel.append(body);
+  try {
+    const evidence = event.payload_ref ? {payload_ref: event.payload_ref} : await api(`/api/events/${event.event_id}/payload`);
+    if (generation !== state.inspectGeneration) return;
+    if (evidence.recovered) panel.insertBefore(node("p", "Payload recovered from source evidence; original metadata is preserved.", "notice"), body);
+    if (evidence.redactions && Object.keys(evidence.redactions).length) panel.insertBefore(node("div", `Filtered before storage: ${Object.entries(evidence.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"), body);
+    if (!evidence.payload_ref) body.textContent = `No body stored (${event.attributes.capture || "not supplied by source"}).`;
+    else {const payload = await api(`/api/objects/${evidence.payload_ref}`); if (generation === state.inspectGeneration) body.textContent = JSON.stringify(payload, null, 2);}
+  } catch (e) {if (generation === state.inspectGeneration) body.textContent = `Evidence unavailable: ${e.message}`;}
+}
+function scheduleRefresh() {
+  if (state.timer) clearInterval(state.timer);
+  state.timer = prefs().refresh_seconds ? setInterval(() => {
+    if (!document.hidden && !$("settings-dialog").open) refresh().catch((e) => error(e.message));
+  }, prefs().refresh_seconds * 1000) : null;
+}
+async function refresh() {
+  if (state.section === "monitoring") {
+    await Promise.all([refreshStatus(), refreshFacets(), monitoring.refresh()]); return;
+  }
+  await Promise.all([refreshStatus(), refreshTrails(), refreshFacets()]);
+  if (state.trail) {
+    state.trail = await api(`/api/trails/${state.trail.trail_id}`); renderTrail(); await loadFocus();
+  }
+  error("");
+}
+async function applyWindow() {
+  state.offset = 0; state.eventOffset = 0; state.turn = ""; state.groupOffset = 0; state.contextAllTime = false; state.signature = "";
+  const bounds = windowParams();
+  $("time-window-label").textContent = $("relative-window").value.trim() ? `Rolling ${$("relative-window").value.trim()} · ${prefs().timezone} display` : bounds.after || bounds.before ? `Custom window · ${prefs().timezone} display` : `All recorded times · ${prefs().timezone} display`;
+  if (state.section === "monitoring") await monitoring.refresh();
+  else {await refreshTrails(); if (state.trail) await loadFocus();}
+  error("");
+}
+async function showSettings() {
+  state.settings = await api("/api/settings");
+  const preferences = prefs();
+  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+    $(id).checked = preferences[key]; $(id).disabled = !state.settings.capabilities[key];
+  }
+  $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
+  $("setting-timezone").value = preferences.timezone; $("setting-view").value = preferences.default_view;
+  $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
+  $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"}`;
+  $("settings-error").hidden = true; $("settings-dialog").showModal();
+}
+function bind(id, action) { $(id).addEventListener("click", () => Promise.resolve().then(action).catch((e) => error(e.message))); }
+$("search-form").addEventListener("submit", (event) => {event.preventDefault(); state.query = $("query").value; state.offset = 0; refreshTrails().then(() => error("")).catch((e) => error(e.message));});
+for (const id of ["source-filter", "status-filter", "type-filter", "sort-trails", "model-filter", "agent-filter"]) $(id).addEventListener("change", () => {state.offset = 0; refreshTrails().catch((e) => error(e.message));});
+bind("previous", () => {state.offset = Math.max(0, state.offset - 25); return refreshTrails();});
+bind("next", () => {state.offset += 25; return refreshTrails();});
+bind("refresh", refresh);
+bind("reset-filters", async () => {
+  state.query = ""; $("query").value = ""; for (const id of ["source-filter", "status-filter", "type-filter", "model-filter", "agent-filter"]) $(id).value = "";
+  $("sort-trails").value = "recent:desc"; $("relative-window").value = ""; $("window-start").value = ""; $("window-end").value = ""; await applyWindow();
+});
+$("window-form").addEventListener("submit", (event) => {event.preventDefault(); applyWindow().catch((e) => error(e.message));});
+document.querySelectorAll("[data-window]").forEach((button) => button.addEventListener("click", () => {$("relative-window").value = button.dataset.window; $("window-start").value = ""; $("window-end").value = ""; applyWindow().catch((e) => error(e.message));}));
+for (const id of ["window-start", "window-end"]) $(id).addEventListener("input", () => {$("relative-window").value = "";});
+$("relative-window").addEventListener("input", () => {$("window-start").value = ""; $("window-end").value = "";});
+$("event-search").addEventListener("submit", (event) => {event.preventDefault(); state.eventOffset = 0; state.turn = ""; state.groupOffset = 0; loadFocus().catch((e) => error(e.message));});
+for (const id of ["event-lane", "event-status", "show-details"]) $(id).addEventListener("change", () => {state.eventOffset = 0; state.signature = ""; loadFocus().catch((e) => error(e.message));});
+$("turn-select").addEventListener("change", () => {state.turn = $("turn-select").value; state.eventOffset = 0; loadFocus().catch((e) => error(e.message));});
+for (const [id, direction] of [["turn-page-previous", -1], ["turn-page-next", 1]]) bind(id, () => {state.groupOffset = Math.max(0, state.groupOffset + direction * 100); state.turn = ""; state.eventOffset = 0; return loadFocus();});
+for (const [id, offset] of [["event-first", () => 0], ["event-previous", () => Math.max(0, state.eventOffset - prefs().event_page_size)], ["event-next", () => state.eventOffset + prefs().event_page_size], ["event-last", () => Math.floor(Math.max(0, state.eventTotal - 1) / prefs().event_page_size) * prefs().event_page_size]]) bind(id, () => {state.eventOffset = offset(); return loadFocus();});
+$("event-jump-form").addEventListener("submit", (event) => {event.preventDefault(); const number = Number($("event-jump").value); if (!Number.isInteger(number) || number < 1 || number > state.eventTotal) return error("Choose an event number in the current result range"); state.eventOffset = Math.floor((number - 1) / prefs().event_page_size) * prefs().event_page_size; loadFocus().catch((e) => error(e.message));});
+$("event-time-form").addEventListener("submit", (event) => {event.preventDefault(); try {const at = inputTime($("event-time").value); if (!at) return error("Choose a time to jump to"); loadFocus({at}).catch((e) => error(e.message));} catch (e) {error(e.message);}});
+for (const view of ["timeline", "graph"]) bind(`${view}-tab`, () => {state.view = view; state.signature = ""; state.eventOffset = 0; return loadFocus();});
+bind("back-trail", async () => {const previous = state.history.pop(); if (previous) {await selectTrail(previous.id, false); state.turn = previous.turn; state.eventOffset = previous.offset; await loadFocus();}});
+for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
+bind("settings-open", showSettings); bind("settings-close", () => $("settings-dialog").close());
+bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
+$("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
+$("settings-form").addEventListener("submit", async (event) => {
+  event.preventDefault(); $("settings-save").disabled = true;
+  const preferences = {
+    capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
+    eva_enabled: $("setting-eva").checked, lmstudio_enabled: $("setting-lmstudio").checked,
+    refresh_seconds: Number($("setting-refresh").value), event_page_size: Number($("setting-page-size").value),
+    timezone: $("setting-timezone").value, default_view: $("setting-view").value,
+    default_window: $("setting-window").value.trim(), show_details: $("setting-details").checked,
+  };
+  try {
+    const previousWindow = prefs().default_window;
+    const previousZone = prefs().timezone;
+    const preservedTimes = ["window-start", "window-end", "event-time"].map((id) => [id, inputTime($(id).value)]);
+    state.settings = await api("/api/settings", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify(preferences)});
+    state.eventOffset = 0; state.view = prefs().default_view; state.signature = "";
+    $("show-details").checked = prefs().show_details; scheduleRefresh(); $("settings-dialog").close();
+    if (previousZone !== prefs().timezone) preservedTimes.forEach(([id, value]) => {$(id).value = displayTimeInput(value);});
+    if (previousWindow !== prefs().default_window) {
+      $("relative-window").value = prefs().default_window; $("window-start").value = ""; $("window-end").value = "";
+      state.offset = 0; state.turn = ""; state.groupOffset = 0; state.contextAllTime = false;
+    }
+    await refresh();
+  } catch (e) {$("settings-error").textContent = e.message; $("settings-error").hidden = false;}
+  finally {$("settings-save").disabled = false;}
+});
+try {
+  state.settings = await api("/api/settings"); state.view = prefs().default_view;
+  $("relative-window").value = prefs().default_window; $("show-details").checked = prefs().show_details;
+  mobilePanel("trails"); await refresh(); scheduleRefresh();
+  $("nav-monitoring").disabled = false; $("section-select").disabled = false;
+} catch (e) {error(e.message);}

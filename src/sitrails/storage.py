@@ -1,0 +1,983 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import sqlite3
+import sys
+import tempfile
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
+from typing import BinaryIO
+from uuid import UUID, uuid5
+
+from pydantic import JsonValue
+
+from sitrails.models import (
+    Actor,
+    Event,
+    EventQuery,
+    Evidence,
+    Relationship,
+    Source,
+    Status,
+    TrailImport,
+    TrailQuery,
+    now,
+)
+from sitrails.redaction import parse_json, sanitize
+from sitrails.timewindow import time_bound, time_window
+
+SCHEMA_VERSION = 4
+logger = logging.getLogger("sitrails")
+TRAIL_TYPE = """CASE
+ WHEN EXISTS(SELECT 1 FROM events k WHERE k.trail_id=t.trail_id AND k.kind='eva.memory.snapshot')
+ THEN 'memory'
+ WHEN EXISTS(SELECT 1 FROM events k WHERE k.trail_id=t.trail_id AND k.kind='capture.gap')
+ THEN 'issues' ELSE 'activity' END"""
+
+DIGEST = re.compile(r"^[0-9a-f]{64}$")
+SUMMARY = """
+SELECT t.*, coalesce(t.title,t.agent || ' Trail ' || substr(t.trail_id,1,8)) display_name,
+ {TRAIL_TYPE} trail_type,
+ max(0,(julianday(coalesce(t.ended_at,t.last_activity))-julianday(t.started_at))*86400000)
+ activity_duration_ms,
+ (SELECT count(*) FROM events e WHERE e.trail_id=t.trail_id) event_count,
+ (SELECT count(*) FROM events e
+  WHERE e.trail_id=t.trail_id
+    AND e.kind IN ('tool.declared','tool.reported','tool.completed')) tool_count,
+ (SELECT group_concat(DISTINCT json_extract(e.envelope,'$.source.type'))
+  FROM events e WHERE e.trail_id=t.trail_id) source_types
+FROM trails t
+""".replace("{TRAIL_TYPE}", TRAIL_TYPE)
+DETAIL_KINDS = (
+    "'capture.payload','capture.coverage','assistant.turn_start','assistant.turn_end',"
+    "'session.start','session.resume','session.idle','session.shutdown',"
+    "'usage.response','usage.reported','usage.checkpoint'"
+)
+EVENT_LANE = """CASE
+ WHEN kind IN ('user.message','eva.turn.user','model.request') THEN 'input'
+ WHEN kind LIKE 'tool.%' THEN 'tool'
+ WHEN kind LIKE 'eva.memory.%' OR kind LIKE 'memory.%' OR kind LIKE 'artifact.%'
+ OR kind LIKE 'file.%' THEN 'memory'
+ WHEN kind LIKE 'model.%' OR kind LIKE 'assistant.%' OR kind='eva.turn.assistant' THEN 'model'
+ ELSE 'other' END"""
+EVENT_GROUPS = """
+WITH base AS (
+ SELECT e.*, {LANE} lane,
+ sum(CASE WHEN kind IN ('user.message','eva.turn.user','model.request') THEN 1 ELSE 0 END)
+ OVER(ORDER BY timestamp,seq) input_group
+ FROM events e WHERE trail_id=?
+), grouped AS (
+ SELECT base.*,
+ CASE
+ WHEN coalesce(json_extract(envelope,'$.attributes.request_id'),'')!=''
+ THEN 'request:' || json_extract(envelope,'$.attributes.request_id')
+ WHEN json_extract(envelope,'$.source.type')='eva_sqlite'
+ AND coalesce(json_extract(envelope,'$.attributes.turn_id'),'')!=''
+ THEN 'turn:' || json_extract(envelope,'$.attributes.turn_id')
+ WHEN json_extract(envelope,'$.source.type')='openai_proxy' AND kind='model.request'
+ THEN 'request:' || event_id
+ WHEN json_extract(envelope,'$.source.type')='openai_proxy' AND kind LIKE 'model.%'
+ THEN coalesce((SELECT 'request:' || target_event_id FROM relationships
+ WHERE source_event_id=base.event_id AND json_extract(envelope,'$.kind')='caused_by' LIMIT 1),
+ 'sequence:' || input_group)
+ WHEN json_extract(envelope,'$.source.type')='openai_proxy' AND kind='tool.declared'
+ THEN coalesce((SELECT 'request:' || cause.target_event_id FROM relationships declaration
+ JOIN relationships cause ON cause.source_event_id=declaration.target_event_id
+ WHERE declaration.source_event_id=base.event_id
+ AND json_extract(declaration.envelope,'$.kind')='references'
+ AND json_extract(cause.envelope,'$.kind')='caused_by' LIMIT 1), 'sequence:' || input_group)
+ ELSE 'sequence:' || input_group END turn_key
+ FROM base
+), keyed AS (
+ SELECT grouped.*,
+ coalesce((SELECT parent.turn_key FROM grouped parent
+ WHERE parent.event_id=json_extract(grouped.envelope,'$.attributes.enriches_event_id')),
+ turn_key) display_turn
+ FROM grouped
+)
+""".replace("{LANE}", EVENT_LANE)
+
+
+def canonical(value: JsonValue) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+    ).encode()
+
+
+def private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError("Symlinked data directories are not permitted")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.chmod(0o700)
+
+
+def secure_file(path: Path) -> int:
+    if path.is_symlink():
+        raise OSError("Symlinked storage files are not permitted")
+    return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+
+class ObjectStore:
+    def __init__(self, path: Path):
+        private_dir(path)
+        self.path = path
+
+    def put(self, sanitized_value: JsonValue) -> str:
+        data = canonical(sanitized_value)
+        digest = hashlib.sha256(data).hexdigest()
+        path = self.path / digest
+        if path.is_symlink():
+            raise OSError("Symlinked objects are not permitted")
+        fd, name = tempfile.mkstemp(dir=self.path, prefix=".write-")
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                self.get(digest)
+        finally:
+            temporary.unlink()
+        return digest
+
+    def get(self, digest: str) -> JsonValue:
+        if not DIGEST.fullmatch(digest):
+            raise ValueError("Invalid object digest")
+        path = self.path / digest
+        if path.is_symlink():
+            raise OSError("Symlinked objects are not permitted")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Object integrity check failed")
+        return parse_json(data)
+
+
+class Store:
+    def __init__(self, home: Path):
+        if home.resolve() in {Path(home.resolve().anchor), Path.home().resolve()}:
+            raise ValueError("Recorder storage requires a dedicated directory")
+        private_dir(home)
+        self.home = home
+        self.db = home / "sitrails.db"
+        fd = secure_file(self.db)
+        os.close(fd)
+        self.db.chmod(0o600)
+        for suffix in ("-wal", "-shm"):
+            if Path(str(self.db) + suffix).is_symlink():
+                raise OSError("Symlinked SQLite sidecars are not permitted")
+        self.objects = ObjectStore(home / "objects")
+        self._lock: BinaryIO | None = None
+        self.migrate()
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.db, timeout=5)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=5000")
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def migrate(self) -> None:
+        with self.connection() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError("Database schema is newer than this Sitrails version")
+            db.execute("PRAGMA journal_mode=WAL")
+            for target in range(version + 1, SCHEMA_VERSION + 1):
+                sql = files("sitrails").joinpath(f"migrations/{target:03}.sql").read_text()
+                if target == 3:
+                    db.executescript("BEGIN IMMEDIATE;\n" + sql)
+                    self._backfill_titles(db)
+                    db.execute("PRAGMA user_version=3")
+                    db.commit()
+                else:
+                    db.executescript(
+                        "BEGIN IMMEDIATE;\n" + sql + f"\nPRAGMA user_version={target};\nCOMMIT;"
+                    )
+
+    def _backfill_titles(self, db: sqlite3.Connection) -> None:
+        rows = db.execute(
+            "SELECT e.envelope FROM events e WHERE "
+            "e.kind IN ('user.message','eva.turn.user','eva.memory.snapshot') OR "
+            "(e.kind='model.request' AND json_extract(e.envelope,'$.source.type')='openai_proxy') "
+            "OR (e.kind='capture.payload' AND EXISTS(SELECT 1 FROM events original "
+            "WHERE original.event_id=json_extract(e.envelope,'$.attributes.enriches_event_id') "
+            "AND original.kind IN ('user.message','eva.turn.user','model.request'))) "
+            "ORDER BY e.timestamp,e.seq"
+        )
+        for row in rows:
+            event = Event.model_validate_json(row[0])
+            if event.payload_ref is None:
+                continue
+            try:
+                payload = self.objects.get(event.payload_ref)
+            except (OSError, ValueError) as exc:
+                logger.warning("Trail naming payload unavailable (%s)", type(exc).__name__)
+                continue
+            self._update_title(db, event, payload)
+
+    def _update_title(
+        self,
+        db: sqlite3.Connection,
+        event: Event,
+        payload: JsonValue,
+    ) -> None:
+        origin = event
+        if event.kind == "capture.payload":
+            ref = event.attributes.get("enriches_event_id")
+            if not isinstance(ref, str):
+                return
+            row = db.execute("SELECT envelope FROM events WHERE event_id=?", (ref,)).fetchone()
+            if row is None:
+                return
+            origin = Event.model_validate_json(row[0])
+        candidate = input_title(origin, payload)
+        if candidate is None:
+            return
+        title, kind = candidate
+        stamp = origin.timestamp.isoformat()
+        db.execute(
+            "UPDATE trails SET title=?,title_event_id=?,title_timestamp=?,title_kind=? "
+            "WHERE trail_id=? AND (title IS NULL OR "
+            "(title_kind='memory' AND ?='user_input') OR "
+            "(title_kind=? AND title_timestamp>?))",
+            (title, str(event.event_id), stamp, kind, str(event.trail_id), kind, kind, stamp),
+        )
+
+    def acquire(self) -> None:
+        fd = secure_file(self.home / "recorder.lock")
+        handle = os.fdopen(fd, "r+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.write(b"0")
+                handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise OSError("Another recorder is using this data directory") from None
+        self._lock = handle
+
+    def release(self) -> None:
+        if self._lock:
+            self._lock.close()
+            self._lock = None
+
+    def recover(self) -> None:
+        with self.connection() as db:
+            active = db.execute("SELECT trail_id FROM trails WHERE active_count>0").fetchall()
+            for row in active:
+                event = Event(
+                    trail_id=UUID(row["trail_id"]),
+                    source=Source(type="recorder", name="Sitrails", instance="local"),
+                    actor=Actor(type="system", name="Sitrails"),
+                    kind="capture.interrupted",
+                    subject="Recorder restarted with unfinished requests",
+                    status="error",
+                )
+                clean = self._prepare(event, None)
+                self._insert(db, clean)
+            db.execute(
+                "UPDATE trails SET active_count=0,status='error',error_count=error_count+1,"
+                "ended_at=?,last_activity=? WHERE active_count>0",
+                (now().isoformat(), now().isoformat()),
+            )
+
+    def _prepare(self, event: Event, payload: JsonValue) -> Event:
+        envelope = sanitize(event.model_dump(mode="json"))
+        clean = Event.model_validate(envelope.value)
+        counts = Counter(clean.redactions)
+        counts.update(envelope.counts)
+        ref = None
+        if payload is not None:
+            body = sanitize(payload)
+            counts.update(body.counts)
+            ref = self.objects.put(body.value)
+        return clean.model_copy(update={"payload_ref": ref, "redactions": dict(counts)})
+
+    def _insert(self, db: sqlite3.Connection, event: Event) -> None:
+        document = event.model_dump_json()
+        search = document
+        payload: JsonValue = None
+        if event.payload_ref:
+            payload = self.objects.get(event.payload_ref)
+            search += canonical(payload).decode()[:65536]
+        db.execute(
+            "INSERT INTO events(event_id,trail_id,timestamp,kind,status,envelope,search_text) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                str(event.event_id),
+                str(event.trail_id),
+                event.timestamp.isoformat(),
+                event.kind,
+                event.status,
+                document,
+                search,
+            ),
+        )
+        self._update_title(db, event, payload)
+
+    def _trail(self, db: sqlite3.Connection, event: Event) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO trails(trail_id,started_at,last_activity,status,model,agent) "
+            "VALUES (?,?,?,'ok',?,?)",
+            (
+                str(event.trail_id),
+                event.timestamp.isoformat(),
+                event.timestamp.isoformat(),
+                str(event.attributes.get("model", "unknown")),
+                str(event.attributes.get("agent", "Unidentified client")),
+            ),
+        )
+
+    def _relationships(self, db: sqlite3.Connection, relations: list[Relationship]) -> None:
+        for relationship in relations:
+            clean = Relationship.model_validate(
+                sanitize(relationship.model_dump(mode="json")).value
+            )
+            db.execute(
+                "INSERT INTO relationships VALUES (?,?,?,?)",
+                (
+                    str(clean.relationship_id),
+                    str(clean.source_event_id),
+                    str(clean.target_event_id),
+                    clean.model_dump_json(),
+                ),
+            )
+
+    def append(
+        self,
+        event: Event,
+        payload: JsonValue = None,
+        relations: list[Relationship] | None = None,
+    ) -> Event:
+        clean = self._prepare(event, payload)
+        with self.connection() as db:
+            self._trail(db, clean)
+            self._insert(db, clean)
+            self._relationships(db, relations or [])
+            db.execute(
+                "UPDATE trails SET last_activity=? WHERE trail_id=?",
+                (clean.timestamp.isoformat(), str(clean.trail_id)),
+            )
+        return clean
+
+    def import_session(self, batch: TrailImport) -> int:
+        if len(batch.events) > 10000:
+            raise ValueError("Session import exceeds the 10000-event limit")
+        if not batch.events:
+            return 0
+        if any(event.trail_id != batch.trail_id for event, _ in batch.events):
+            raise ValueError("Imported events must belong to their session Trail")
+        inserted = 0
+        with self.connection() as db:
+            existing = db.execute(
+                "SELECT event_id,envelope FROM events WHERE trail_id=?", (str(batch.trail_id),)
+            ).fetchall()
+            known = {row[0] for row in existing}
+            envelopes = {row[0]: Event.model_validate_json(row[1]) for row in existing}
+            clean = [
+                self._prepare(event, payload)
+                for event, payload in batch.events
+                if str(event.event_id) not in known
+            ]
+            enrichments: list[Relationship] = []
+            for event, payload in batch.events:
+                original = envelopes.get(str(event.event_id))
+                if original is None or original.payload_ref is not None or payload is None:
+                    continue
+                prepared = self._prepare(event, payload)
+                enrichment_id = uuid5(event.event_id, f"payload:{prepared.payload_ref}")
+                if str(enrichment_id) in known:
+                    continue
+                enrichment = prepared.model_copy(
+                    update={
+                        "event_id": enrichment_id,
+                        "kind": "capture.payload",
+                        "subject": f"Payload recovered: {event.subject}"[:1000],
+                        "attributes": {
+                            **prepared.attributes,
+                            "enriches_event_id": str(event.event_id),
+                        },
+                    }
+                )
+                clean.append(enrichment)
+                enrichments.append(
+                    Relationship(
+                        relationship_id=uuid5(enrichment_id, "derived_from"),
+                        source_event_id=enrichment_id,
+                        target_event_id=event.event_id,
+                        kind="derived_from",
+                        evidence=Evidence(
+                            type="correlated",
+                            confidence=1,
+                            rationale=(
+                                "Payload recovered from the same persisted source "
+                                "event identity; original evidence preserved"
+                            ),
+                        ),
+                    )
+                )
+            first = clean[0] if clean else envelopes[str(batch.events[0][0].event_id)]
+            self._trail(db, first)
+            row = db.execute(
+                "SELECT capture_mode FROM trails WHERE trail_id=?", (str(batch.trail_id),)
+            ).fetchone()
+            if existing and row["capture_mode"] != "session":
+                raise ValueError("Cannot import a session into a proxy Trail")
+            for event in clean:
+                if str(event.event_id) in known:
+                    continue
+                self._insert(db, event)
+                known.add(str(event.event_id))
+                inserted += 1
+            for edge in [*batch.relationships, *enrichments]:
+                for endpoint in (edge.source_event_id, edge.target_event_id):
+                    if (
+                        str(endpoint) not in known
+                        and not db.execute(
+                            "SELECT 1 FROM events WHERE event_id=?", (str(endpoint),)
+                        ).fetchone()
+                    ):
+                        raise ValueError("Imported relationship references an absent session event")
+                exists = db.execute(
+                    "SELECT 1 FROM relationships WHERE relationship_id=?",
+                    (str(edge.relationship_id),),
+                ).fetchone()
+                if not exists:
+                    self._relationships(db, [edge])
+            model = sanitize(batch.model).value
+            db.execute(
+                "UPDATE trails SET capture_mode='session',started_at=min(started_at,?),"
+                "last_activity=?,ended_at=?,status=?,request_count=?,model=?,agent=?,tokens=?,"
+                "error_count=?,cancelled_count=? WHERE trail_id=? AND last_activity<=?",
+                (
+                    batch.started_at.isoformat(),
+                    batch.last_activity.isoformat(),
+                    None if batch.status == "active" else batch.last_activity.isoformat(),
+                    batch.status,
+                    batch.request_count,
+                    model,
+                    first.attributes.get("agent", "Unidentified client"),
+                    batch.tokens,
+                    sum(event.status == "error" for event, _ in batch.events),
+                    sum(event.status == "cancelled" for event, _ in batch.events),
+                    str(batch.trail_id),
+                    batch.last_activity.isoformat(),
+                ),
+            )
+        return inserted
+
+    def event_payload(self, event_id: UUID) -> dict[str, JsonValue]:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT envelope FROM events WHERE event_id=?", (str(event_id),)
+            ).fetchone()
+            if row is None:
+                raise LookupError("Event not found")
+            original = Event.model_validate_json(row[0])
+            selected = original
+            if original.payload_ref is None:
+                richer = db.execute(
+                    "SELECT envelope FROM events WHERE kind='capture.payload' "
+                    "AND json_extract(envelope,'$.attributes.enriches_event_id')=? "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (str(event_id),),
+                ).fetchone()
+                if (
+                    richer is None
+                    and original.source.type == "copilot_session"
+                    and (isinstance(original.attributes.get("request_id"), str))
+                ):
+                    richer = db.execute(
+                        "SELECT envelope FROM events WHERE trail_id=? AND kind=? AND "
+                        "json_extract(envelope,'$.payload_ref') IS NOT NULL AND "
+                        "json_extract(envelope,'$.attributes.request_id')=? AND "
+                        "coalesce(json_extract(envelope,'$.attributes.tool_call_id'),'')=? "
+                        "ORDER BY seq DESC LIMIT 1",
+                        (
+                            str(original.trail_id),
+                            original.kind,
+                            original.attributes["request_id"],
+                            original.attributes.get("tool_call_id", ""),
+                        ),
+                    ).fetchone()
+                if richer:
+                    selected = Event.model_validate_json(richer[0])
+        return {
+            "event_id": str(event_id),
+            "evidence_event_id": str(selected.event_id),
+            "payload_ref": selected.payload_ref,
+            "redactions": {key: count for key, count in selected.redactions.items()},
+            "recovered": selected.event_id != original.event_id,
+        }
+
+    def event(self, event_id: UUID) -> JsonValue:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT envelope FROM events WHERE event_id=?", (str(event_id),)
+            ).fetchone()
+        if row is None:
+            raise LookupError("Event not found")
+        return parse_json(row[0])
+
+    def begin(self, event: Event, payload: JsonValue) -> None:
+        clean = self._prepare(event, payload)
+        with self.connection() as db:
+            self._trail(db, clean)
+            self._insert(db, clean)
+            db.execute(
+                "UPDATE trails SET active_count=active_count+1,request_count=request_count+1,"
+                "status='active',ended_at=NULL,last_activity=? WHERE trail_id=?",
+                (clean.timestamp.isoformat(), str(clean.trail_id)),
+            )
+
+    def finish(
+        self,
+        events: list[tuple[Event, JsonValue]],
+        relations: list[Relationship],
+        status: Status,
+        tokens: int | None = None,
+    ) -> None:
+        clean = [self._prepare(event, payload) for event, payload in events]
+        if not clean:
+            raise ValueError("Finishing a request requires a terminal event")
+        trail = str(clean[0].trail_id)
+        if any(str(event.trail_id) != trail for event in clean):
+            raise ValueError("Terminal events must belong to the same Trail")
+        stamp = clean[0].timestamp.isoformat()
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT active_count FROM trails WHERE trail_id=?", (trail,)
+            ).fetchone()
+            if row is None or row["active_count"] < 1:
+                raise ValueError("Cannot finish a request that is not active")
+            for event in clean:
+                self._insert(db, event)
+            self._relationships(db, relations)
+            db.execute(
+                "UPDATE trails SET active_count=active_count-1,last_activity=?,"
+                "error_count=error_count+?,cancelled_count=cancelled_count+?,"
+                "tokens=CASE WHEN ? IS NULL THEN tokens ELSE coalesce(tokens,0)+? END "
+                "WHERE trail_id=?",
+                (stamp, int(status == "error"), int(status == "cancelled"), tokens, tokens, trail),
+            )
+            db.execute(
+                "UPDATE trails SET status=CASE WHEN active_count>0 THEN 'active' "
+                "WHEN error_count>0 THEN 'error' "
+                "WHEN cancelled_count>0 THEN 'cancelled' ELSE 'ok' END,"
+                "ended_at=CASE WHEN active_count=0 THEN ? ELSE NULL END WHERE trail_id=?",
+                (stamp, trail),
+            )
+
+    def trails(
+        self,
+        query: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        options: TrailQuery | None = None,
+    ) -> dict[str, JsonValue]:
+        options = options or TrailQuery()
+        clauses, params = search_query(query)
+        for field, value in (
+            ("source.type", options.source),
+            ("attributes.model", options.model),
+            ("attributes.agent", options.agent),
+        ):
+            if value:
+                clauses.append(
+                    "EXISTS(SELECT 1 FROM events e WHERE e.trail_id=t.trail_id AND "
+                    f"json_extract(e.envelope,'$.{field}')=?)"
+                )
+                params.append(value)
+        if options.status:
+            clauses.append("t.status=?")
+            params.append(options.status)
+        if options.trail_type:
+            clauses.append(f"({TRAIL_TYPE})=?")
+            params.append(options.trail_type)
+        start, end = time_window(options.after, options.before)
+        bounds: list[str] = []
+        if start:
+            bounds.append("w.timestamp>=?")
+            params.append(start)
+        if end:
+            bounds.append("w.timestamp<?")
+            params.append(end)
+        if bounds:
+            clauses.append(
+                "EXISTS(SELECT 1 FROM events w WHERE w.trail_id=t.trail_id AND "
+                + " AND ".join(bounds)
+                + ")"
+            )
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        order_by = {
+            "recent": "t.last_activity",
+            "started": "t.started_at",
+            "name": "display_name COLLATE NOCASE",
+            "events": "event_count",
+            "duration": "activity_duration_ms",
+        }[options.sort]
+        with self.connection() as db:
+            total = db.execute("SELECT count(*) FROM trails t" + where, params).fetchone()[0]
+            rows = db.execute(
+                SUMMARY + where + f" ORDER BY {order_by} {options.order.upper()},t.trail_id "
+                "LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total}
+
+    def facets(self) -> dict[str, JsonValue]:
+        result: dict[str, JsonValue] = {}
+        truncated = False
+        with self.connection() as db:
+            for name, path in (
+                ("sources", "source.type"),
+                ("models", "attributes.model"),
+                ("agents", "attributes.agent"),
+            ):
+                rows = db.execute(
+                    f"SELECT DISTINCT json_extract(envelope,'$.{path}') value FROM events "
+                    f"WHERE typeof(json_extract(envelope,'$.{path}'))='text' AND "
+                    f"json_extract(envelope,'$.{path}')!='' ORDER BY value COLLATE NOCASE LIMIT 201"
+                ).fetchall()
+                result[name] = [row[0] for row in rows[:200]]
+                truncated |= len(rows) > 200
+        result["truncated"] = truncated
+        return result
+
+    def trail(self, trail_id: UUID) -> dict[str, JsonValue] | None:
+        with self.connection() as db:
+            row = db.execute(SUMMARY + " WHERE t.trail_id=?", (str(trail_id),)).fetchone()
+        return dict(row) if row else None
+
+    def active_session_count(self) -> int:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT count(*) FROM trails WHERE capture_mode='session' AND status='active'"
+            ).fetchone()
+        return int(row[0])
+
+    def preferences(self, key: str = "user-settings") -> JsonValue:
+        with self.connection() as db:
+            row = db.execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
+        return parse_json(row[0]) if row else None
+
+    def save_preferences(self, value: JsonValue, key: str = "user-settings") -> None:
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO preferences(key,value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, canonical(value).decode()),
+            )
+
+    def events(
+        self,
+        trail_id: UUID,
+        limit: int = 100,
+        offset: int = 0,
+        options: EventQuery | None = None,
+    ) -> dict[str, JsonValue]:
+        options = options or EventQuery()
+        clauses, params = event_conditions(options)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        order = "timestamp,seq" if options.order == "time" else "seq"
+        with self.connection() as db:
+            total = db.execute(
+                EVENT_GROUPS + "SELECT count(*) FROM keyed" + where, [str(trail_id), *params]
+            ).fetchone()[0]
+            located: int | None = None
+            if options.locate is not None:
+                if options.at:
+                    raise ValueError("Choose an event ID or time jump, not both")
+                found = db.execute(
+                    EVENT_GROUPS
+                    + "SELECT timestamp,seq FROM keyed"
+                    + where
+                    + (" AND " if where else " WHERE ")
+                    + "event_id=?",
+                    [str(trail_id), *params, str(options.locate)],
+                ).fetchone()
+                if found:
+                    condition = (
+                        "(timestamp<? OR (timestamp=? AND seq<?))"
+                        if options.order == "time"
+                        else "seq<?"
+                    )
+                    values = (
+                        [found[0], found[0], found[1]] if options.order == "time" else [found[1]]
+                    )
+                    located = db.execute(
+                        EVENT_GROUPS
+                        + "SELECT count(*) FROM keyed"
+                        + where
+                        + (" AND " if where else " WHERE ")
+                        + condition,
+                        [str(trail_id), *params, *values],
+                    ).fetchone()[0]
+                    offset = (located // limit) * limit
+            if options.at:
+                target = time_bound(options.at)
+                assert target is not None
+                rank_where = where + (" AND " if where else " WHERE ") + "timestamp<?"
+                rank = db.execute(
+                    EVENT_GROUPS + "SELECT count(*) FROM keyed" + rank_where,
+                    [str(trail_id), *params, target.isoformat()],
+                ).fetchone()[0]
+                offset = (min(rank, max(0, total - 1)) // limit) * limit
+            rows = db.execute(
+                EVENT_GROUPS
+                + "SELECT envelope FROM keyed"
+                + where
+                + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                [str(trail_id), *params, limit, offset],
+            )
+            items = [parse_json(row[0]) for row in rows]
+        return {
+            "items": items,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "located_index": located,
+        }
+
+    def turns(
+        self,
+        trail_id: UUID,
+        options: EventQuery | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, JsonValue]:
+        options = options or EventQuery(order="time", include_details=False)
+        clauses, params = event_conditions(options.model_copy(update={"turn": "", "at": ""}))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self.connection() as db:
+            total = db.execute(
+                EVENT_GROUPS + "SELECT count(DISTINCT display_turn) FROM keyed" + where,
+                [str(trail_id), *params],
+            ).fetchone()[0]
+            rows = db.execute(
+                EVENT_GROUPS + "SELECT display_turn turn_key,min(timestamp) started_at,"
+                "max(timestamp) ended_at,count(*) event_count,"
+                "sum(lane='input') input_count,sum(lane='model') model_count,"
+                "sum(lane='tool') tool_count,sum(lane='memory') memory_count "
+                "FROM keyed" + where + " GROUP BY display_turn ORDER BY started_at,turn_key "
+                "LIMIT ? OFFSET ?",
+                [str(trail_id), *params, limit, offset],
+            ).fetchall()
+        return {"items": [dict(row) for row in rows], "total": total, "offset": offset}
+
+    def relationships(self, trail_id: UUID, event_ids: list[UUID] | None = None) -> list[JsonValue]:
+        params = [str(trail_id), str(trail_id)]
+        focused = ""
+        if event_ids is not None:
+            if not event_ids:
+                return []
+            if len(event_ids) > 100:
+                raise ValueError("Relationship focus is limited to 100 events")
+            placeholders = ",".join("?" for _ in event_ids)
+            focused = (
+                f" AND (r.source_event_id IN ({placeholders}) "
+                f"OR r.target_event_id IN ({placeholders}))"
+            )
+            params.extend([str(item) for item in event_ids] * 2)
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT r.envelope FROM relationships r "
+                "JOIN events s ON s.event_id=r.source_event_id "
+                "JOIN events d ON d.event_id=r.target_event_id "
+                "WHERE (s.trail_id=? OR d.trail_id=?)"
+                + focused
+                + " ORDER BY r.relationship_id LIMIT 10001",
+                params,
+            )
+            result = [parse_json(row[0]) for row in rows]
+            if len(result) > 10000:
+                raise ValueError("Relationship retrieval limit is 10000; split very large Trails")
+            return result
+
+    def export(self, trail_id: UUID) -> dict[str, JsonValue]:
+        trail = self.trail(trail_id)
+        if trail is None:
+            raise LookupError("Trail not found")
+        if int(str(trail["event_count"])) > 10000:
+            raise ValueError("Export limit is 10000 events; use paginated event retrieval")
+        events = self.events(trail_id, 10000)["items"]
+        assert isinstance(events, list)
+        payloads: dict[str, JsonValue] = {}
+        unavailable: list[JsonValue] = []
+        size = 0
+        for item in events:
+            assert isinstance(item, dict)
+            ref = item.get("payload_ref")
+            if isinstance(ref, str) and ref not in payloads:
+                try:
+                    payloads[ref] = self.objects.get(ref)
+                except (OSError, ValueError):
+                    unavailable.append(ref)
+                    continue
+                size += len(canonical(payloads[ref]))
+                if size > 32 * 1024 * 1024:
+                    raise ValueError(
+                        "Export payload limit is 32 MiB; use paginated event retrieval"
+                    )
+        return {
+            "format": "sitrails.trail",
+            "schema_version": 1,
+            "trail": trail,
+            "events": events,
+            "relationships": self.relationships(trail_id),
+            "payloads": payloads,
+            "unavailable_payloads": unavailable,
+        }
+
+
+def search_query(query: str) -> tuple[list[str], list[str]]:
+    if len(query) > 1000:
+        raise ValueError("Search is limited to 1000 characters")
+    clauses: list[str] = []
+    params: list[str] = []
+    for token in shlex.split(query):
+        if ":" not in token:
+            clauses.append(
+                "(t.title LIKE ? ESCAPE '\\' OR EXISTS("
+                "SELECT 1 FROM events e WHERE e.trail_id=t.trail_id "
+                "AND e.search_text LIKE ? ESCAPE '\\'))"
+            )
+            escaped = (
+                "%" + token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            )
+            params.extend([escaped, escaped])
+            continue
+        key, value = token.split(":", 1)
+        if not value:
+            raise ValueError("Search filters require a value")
+        if key in {"model", "agent", "tool", "source"}:
+            path = "source.type" if key == "source" else f"attributes.{key}"
+            clauses.append(
+                "EXISTS(SELECT 1 FROM events e WHERE e.trail_id=t.trail_id AND "
+                f"json_extract(e.envelope,'$.{path}')=?)"
+            )
+            params.append(value)
+        elif key == "type":
+            if value not in {"activity", "memory", "issues"}:
+                raise ValueError("Invalid Trail type filter")
+            clauses.append(f"({TRAIL_TYPE})=?")
+            params.append(value)
+        elif key == "status":
+            if value not in {"active", "ok", "error", "cancelled"}:
+                raise ValueError("Invalid status filter")
+            clauses.append("t.status=?")
+            params.append(value)
+        elif key in {"after", "before"}:
+            date = time_bound(value)
+            assert date is not None
+            clauses.append("t.last_activity" + (">=?" if key == "after" else "<?"))
+            params.append(date.isoformat())
+        else:
+            raise ValueError(f"Unsupported search filter: {key}")
+    return clauses, params
+
+
+def event_conditions(options: EventQuery) -> tuple[list[str], list[str]]:
+    clauses: list[str] = []
+    params: list[str] = []
+    if not options.include_details:
+        clauses.append(f"kind NOT IN ({DETAIL_KINDS})")
+    if options.q:
+        clauses.append("search_text LIKE ? ESCAPE '\\'")
+        params.append(
+            "%" + options.q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        )
+    if options.lane:
+        clauses.append("lane=?")
+        params.append(options.lane)
+    if options.status:
+        clauses.append("status=?")
+        params.append(options.status)
+    if options.turn:
+        clauses.append("display_turn=?")
+        params.append(options.turn)
+    start, end = time_window(options.after, options.before)
+    if start:
+        clauses.append("timestamp>=?")
+        params.append(start)
+    if end:
+        clauses.append("timestamp<?")
+        params.append(end)
+    return clauses, params
+
+
+def first_line(text: str) -> str | None:
+    text = re.sub(r"^\s*<current_datetime>.*?</current_datetime>\s*", "", text, flags=re.S)
+    for line in text.splitlines():
+        line = re.sub(r"^#{1,6}\s+", "", line.strip())
+        line = re.sub(r"[\x00-\x1f\x7f]", "", line)
+        if line:
+            return line[:119] + "\u2026" if len(line) > 120 else line
+    return None
+
+
+def text_content(value: JsonValue) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                text = part["text"]
+                assert isinstance(text, str)
+                parts.append(text)
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def input_title(event: Event, payload: JsonValue) -> tuple[str, str] | None:
+    if not isinstance(payload, dict):
+        return None
+    content: str | None = None
+    kind = "user_input"
+    if event.kind in {"user.message", "eva.turn.user"}:
+        content = text_content(payload.get("content"))
+    elif event.kind == "model.request" and event.source.type == "openai_proxy":
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
+                if isinstance(message, dict) and message.get("role") == "user":
+                    content = text_content(message.get("content"))
+                    if content and first_line(content):
+                        break
+        if content is None:
+            content = text_content(payload.get("prompt", payload.get("input")))
+    elif event.kind == "eva.memory.snapshot":
+        content = text_content(payload.get("value"))
+        kind = "memory"
+    title = first_line(content) if content is not None else None
+    if title:
+        return (
+            (first_line("Memory: " + title) or title, kind) if kind == "memory" else (title, kind)
+        )
+    return None

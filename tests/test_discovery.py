@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import replace
+from uuid import uuid4
+
+import httpx
+import pytest
+from test_copilot import native_document, sdk_records, write_log
+
+from sitrails.app import create_app
+from sitrails.collector import AutomaticCopilotCollector, discover_directories
+from sitrails.config import Settings
+from sitrails.storage import Store
+
+
+@pytest.fixture
+def discovery_home(tmp_path, monkeypatch):
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.setattr("sitrails.collector.Path.home", lambda: home)
+    monkeypatch.setattr("sitrails.collector.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    return home
+
+
+def sdk_directory(home, name):
+    source = home / ".copilot/session-state" / name
+    source.mkdir(parents=True)
+    write_log(source / "events.jsonl", sdk_records())
+    return source
+
+
+def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_home):
+    sdk = sdk_directory(discovery_home, "recent-sdk")
+    native = discovery_home / ".config/Code - Insiders/User/workspaceStorage/workspace/chatSessions"
+    native.mkdir(parents=True)
+    active = native / f"{uuid4()}.jsonl"
+    archived = native / f"{uuid4()}.jsonl"
+    write_log(active, [{"kind": 0, "v": native_document()}])
+    archived.write_text("Malformed historical content must not even be parsed\n")
+    old = time.time() - 600
+    os.utime(archived, (old, old))
+    old_sdk = sdk_directory(discovery_home, "archived-sdk")
+    os.utime(old_sdk / "events.jsonl", (old, old))
+    originals = {path: path.read_bytes() for path in [active, archived, sdk / "events.jsonl"]}
+    stamps = {path: path.stat().st_mtime_ns for path in originals}
+    store = Store(settings.home)
+    collector = AutomaticCopilotCollector(store, False, settings.max_body_bytes)
+    collector.scan()
+    assert collector.state.status == "watching"
+    assert collector.state.files == 2
+    assert store.trails()["total"] == 2
+    assert collector.directories_found == 3
+    disclosure = collector.disclosure()
+    assert disclosure["mode"] == "automatic"
+    assert len(disclosure["sources"]) == 2
+    assert disclosure["recent_seconds"] == 300
+    assert all(
+        path.read_bytes() == content and path.stat().st_mtime_ns == stamps[path]
+        for path, content in originals.items()
+    )
+    imported = collector.state.imported_events
+    collector.scan()
+    assert collector.state.imported_events == imported
+    assert not list(store.objects.path.iterdir())
+
+
+def test_discovery_finds_sources_created_after_startup(settings, discovery_home):
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    collector.scan()
+    assert collector.state.status == "searching"
+    assert not collector.disclosure()["sources"]
+    source = sdk_directory(discovery_home, "new-session")
+    collector.scan()
+    assert collector.state.status == "watching"
+    assert collector.store.trails()["total"] == 1
+    assert collector.disclosure()["sources"][0]["directory"] == str(source)
+    (source / "events.jsonl").unlink()
+    source.rmdir()
+    collector.scan()
+    assert collector.state.status == "searching"
+    assert collector.store.trails()["total"] == 1
+
+
+def test_old_session_is_picked_up_when_it_changes(settings, discovery_home):
+    source = sdk_directory(discovery_home, "old-session")
+    old = time.time() - 600
+    os.utime(source / "events.jsonl", (old, old))
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    collector.scan()
+    assert collector.state.files == 0
+    write_log(source / "events.jsonl", sdk_records())
+    collector.scan()
+    assert collector.state.files == 1 and collector.store.trails()["total"] == 1
+
+
+def test_discovery_errors_do_not_block_healthy_roots(settings, discovery_home, monkeypatch):
+    sdk_directory(discovery_home, "healthy-sdk")
+    real_discover = discover_directories
+
+    def discovery(roots):
+        if roots[0].name == "workspaceStorage":
+            raise PermissionError("synthetic-private-path")
+        return real_discover(roots)
+
+    monkeypatch.setattr("sitrails.collector.discover_directories", discovery)
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    collector.scan()
+    assert collector.state.status == "degraded"
+    assert collector.store.trails()["total"] == 1
+    assert "synthetic-private-path" not in json.dumps(collector.disclosure())
+    monkeypatch.setattr("sitrails.collector.discover_directories", real_discover)
+    collector.scan()
+    assert collector.state.status == "watching"
+
+
+async def test_automatic_passive_api_with_no_source_selection(settings, discovery_home):
+    source = sdk_directory(discovery_home, "auto-session")
+
+    def upstream(request):
+        raise AssertionError("Automatic passive capture must not send model traffic")
+
+    app = create_app(
+        replace(
+            settings,
+            proxy_enabled=False,
+            copilot_auto_discover=True,
+            capture_content=False,
+        ),
+        httpx.MockTransport(upstream),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+        ) as client:
+            status = (await client.get("/api/status")).json()
+            assert not status["proxy_enabled"] and status["copilot"]["mode"] == "automatic"
+            assert status["copilot"]["status"] == "watching"
+            assert status["copilot"]["sources"][0]["directory"] == str(source)
+            assert (await client.get("/api/trails")).json()["total"] == 1
+            assert (await client.get("/v1/models")).status_code == 404
+            scan = (await client.post("/api/collectors/copilot/scan")).json()
+            assert scan["imported_events"] == status["copilot"]["imported_events"]
+
+
+def test_new_default_and_explicit_proxy_environment(monkeypatch, settings):
+    for key in (
+        "SITRAILS_UPSTREAM",
+        "SITRAILS_PROXY_ENABLED",
+        "SITRAILS_COPILOT_SESSIONS",
+        "SITRAILS_COPILOT_AUTO_DISCOVER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    default = Settings.from_env()
+    assert default.copilot_auto_discover and not default.proxy_enabled
+    assert default.copilot_sessions is None
+    monkeypatch.setenv("SITRAILS_UPSTREAM", "http://127.0.0.1:8080/v1")
+    assert Settings.from_env().proxy_enabled
+    monkeypatch.setenv("SITRAILS_PROXY_ENABLED", "false")
+    assert not Settings.from_env().proxy_enabled
+    monkeypatch.setenv("SITRAILS_COPILOT_AUTO_DISCOVER", "invalid")
+    with pytest.raises(ValueError, match="AUTO_DISCOVER"):
+        Settings.from_env()
+
+
+def test_explicit_source_overrides_automatic_discovery(settings, discovery_home):
+    one = sdk_directory(discovery_home, "one")
+    sdk_directory(discovery_home, "two")
+    app = create_app(replace(settings, copilot_auto_discover=True, copilot_sessions=one))
+    assert app.state.collector.directory == one
+    assert app.state.collector.disclosure()["mode"] == "explicit"
+
+
+def test_default_cli_start_needs_no_source_argument(settings, discovery_home, monkeypatch, capsys):
+    from sitrails.cli import main
+
+    monkeypatch.setenv("SITRAILS_HOME", str(settings.home))
+    for key in (
+        "SITRAILS_UPSTREAM",
+        "SITRAILS_PROXY_ENABLED",
+        "SITRAILS_COPILOT_SESSIONS",
+        "SITRAILS_COPILOT_AUTO_DISCOVER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("sys.argv", ["sitrails", "start", "--metadata-only"])
+    apps = []
+    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda app, **kwargs: apps.append(app))
+    main()
+    assert isinstance(apps[0].state.collector, AutomaticCopilotCollector)
+    assert not apps[0].state.recorder.settings.proxy_enabled
+    output = capsys.readouterr().out
+    assert "Automatically discovering active Copilot sessions" in output
+
+
+def test_explicit_proxy_cli_preserves_proxy_only_workflow(
+    settings,
+    discovery_home,
+    monkeypatch,
+    capsys,
+):
+    from sitrails.cli import main
+
+    monkeypatch.setenv("SITRAILS_HOME", str(settings.home))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "sitrails",
+            "start",
+            "--upstream",
+            "http://127.0.0.1:8080/v1",
+            "--no-discovery",
+        ],
+    )
+    apps = []
+    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda app, **kwargs: apps.append(app))
+    main()
+    assert apps[0].state.collector is None
+    assert apps[0].state.recorder.settings.proxy_enabled
+    assert apps[0].state.recorder.settings.upstream == "http://127.0.0.1:8080/v1"
+
+
+def test_default_doctor_does_not_require_upstream(settings, discovery_home, monkeypatch, capsys):
+    from sitrails.cli import doctor
+
+    monkeypatch.setattr(
+        "sitrails.cli.httpx.Client", lambda **kwargs: pytest.fail("Unexpected model I/O")
+    )
+    assert doctor(replace(settings, proxy_enabled=False, copilot_auto_discover=True))
+    assert "automatic discovery" in capsys.readouterr().out

@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from sitrails.app import create_app
+from sitrails.config import Settings
+
+
+def pytest_addoption(parser):
+    parser.addoption("--browser-tests", action="store_true", default=False)
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        home=tmp_path / "data",
+        proxy_enabled=True,
+        copilot_auto_discover=False,
+        eva_enabled=False,
+        lmstudio_enabled=False,
+    )
+
+
+@pytest_asyncio.fixture
+async def client(settings):
+    async def upstream(request):
+        body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-fixture",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello."}}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+            },
+        )
+
+    app = create_app(settings, httpx.MockTransport(upstream))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+        ) as client:
+            yield client, app
+
+
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def sse(data):
+    return ("data: " + json.dumps(data) + "\n\n").encode()

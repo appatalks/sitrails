@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sqlite3
+import sys
+import webbrowser
+from dataclasses import replace
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+import uvicorn
+
+from sitrails.config import Settings
+from sitrails.storage import SCHEMA_VERSION
+
+
+def doctor(settings: Settings) -> bool:
+    healthy = True
+    if not settings.home.exists():
+        print("Storage: not created yet (start creates it privately)")
+    else:
+        private = settings.home.stat().st_mode & 0o077 == 0
+        print("Storage: private" if private else "Storage: WARNING - group/world permissions")
+        healthy &= private
+        db_path = settings.home / "sitrails.db"
+        if db_path.exists():
+            try:
+                db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    integrity = db.execute("PRAGMA quick_check").fetchone()[0]
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    valid = integrity == "ok" and version == SCHEMA_VERSION
+                    print(
+                        f"Database: healthy (schema {SCHEMA_VERSION})"
+                        if valid
+                        else "Database: check failed"
+                    )
+                    healthy &= valid
+                finally:
+                    db.close()
+            except sqlite3.Error:
+                print("Database: unreadable")
+                healthy = False
+    if settings.copilot_sessions is not None:
+        print(f"Copilot: read-only source configured at {settings.copilot_sessions}")
+    elif settings.copilot_auto_discover:
+        from sitrails.collector import discover_directories
+
+        print(f"Copilot: automatic discovery; {len(discover_directories())} candidate directories")
+    if settings.eva_enabled:
+        print(
+            "EVA: ordinary memory database found"
+            if settings.eva_db.is_file()
+            else "EVA: no ordinary memory database found yet"
+        )
+    if settings.lmstudio_enabled:
+        import shutil
+
+        print(
+            "LM Studio: lms CLI available"
+            if shutil.which("lms")
+            else "LM Studio: lms CLI unavailable; diagnostic capture needs it"
+        )
+    if not settings.proxy_enabled:
+        print("Upstream: not required (passive-only mode)")
+        return healthy
+    try:
+        with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
+            response = client.get(settings.endpoint("/v1/models"))
+            print(f"Upstream: HTTP {response.status_code}")
+            healthy &= response.is_success
+    except httpx.HTTPError:
+        print("Upstream: unreachable; start the model server or check SITRAILS_UPSTREAM")
+        healthy = False
+    return healthy
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sitrails - local-first AI provenance")
+    parser.add_argument("--port", type=int, help="Local service port (default 7400)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("start", help="Run the local recorder; Ctrl-C to stop")
+    start.add_argument("--upstream", help="OpenAI-compatible upstream base URL")
+    start.add_argument("--home", type=Path, help="Private recorder data directory")
+    start.add_argument(
+        "--copilot-sessions",
+        type=Path,
+        help="Watch one VS Code chatSessions or Copilot SDK session directory",
+    )
+    start.add_argument("--passive-only", action="store_true", help="Disable the model proxy")
+    start.add_argument("--metadata-only", action="store_true", help="Do not persist body content")
+    start.add_argument("--no-eva", action="store_true", help="Disable ordinary EVA store capture")
+    start.add_argument(
+        "--no-lmstudio",
+        action="store_true",
+        help="Disable LM Studio diagnostics and local endpoint discovery",
+    )
+    start.add_argument(
+        "--no-discovery", action="store_true", help="Disable automatic Copilot discovery"
+    )
+    commands.add_parser(
+        "copilot-paths", help="List candidate session directories, without importing"
+    )
+    commands.add_parser("status", help="Show recording state")
+    commands.add_parser("open", help="Open the local GUI")
+    commands.add_parser("doctor", help="Check storage and upstream reachability")
+    trails = commands.add_parser("trails", help="List recent Trails")
+    trails.add_argument("--query", default="")
+    trails.add_argument("--limit", type=int, default=50)
+    trails.add_argument("--offset", type=int, default=0)
+    trails.add_argument(
+        "--sort", choices=["recent", "started", "name", "events", "duration"], default="recent"
+    )
+    trails.add_argument("--order", choices=["asc", "desc"], default="desc")
+    trails.add_argument("--source", default="")
+    trails.add_argument("--status", choices=["active", "ok", "error", "cancelled"], default="")
+    trails.add_argument(
+        "--type", dest="trail_type", choices=["activity", "memory", "issues"], default=""
+    )
+    trails.add_argument("--model", default="")
+    trails.add_argument("--agent", default="")
+    trails.add_argument("--after", default="", help="ISO timestamp or range, e.g. --after=-15m")
+    trails.add_argument("--before", default="", help="ISO timestamp, now, or relative range")
+    for name in ("inspect", "export"):
+        command = commands.add_parser(name, help=f"{name.capitalize()} a Trail as JSON")
+        command.add_argument("trail_id", type=UUID)
+        if name == "inspect":
+            command.add_argument("--limit", type=int, default=100)
+            command.add_argument("--offset", type=int, default=0)
+    args = parser.parse_args()
+    try:
+        if args.command == "copilot-paths":
+            from sitrails.collector import discover_directories
+
+            paths = discover_directories()
+            for directory in paths:
+                print(directory)
+            if not paths:
+                print(
+                    "No session directories found. Provide a custom path with --copilot-sessions."
+                )
+            return
+        settings = Settings.from_env()
+        if args.port is not None:
+            settings = replace(settings, port=args.port)
+        if args.command == "start":
+            settings = replace(
+                settings,
+                upstream=args.upstream or settings.upstream,
+                home=args.home.expanduser() if args.home else settings.home,
+                copilot_sessions=args.copilot_sessions.expanduser()
+                if args.copilot_sessions
+                else settings.copilot_sessions,
+                proxy_enabled=False
+                if args.passive_only
+                else (True if args.upstream else settings.proxy_enabled),
+                copilot_auto_discover=False
+                if args.no_discovery
+                else settings.copilot_auto_discover,
+                capture_content=False if args.metadata_only else settings.capture_content,
+                eva_enabled=False if args.no_eva else settings.eva_enabled,
+                lmstudio_enabled=False if args.no_lmstudio else settings.lmstudio_enabled,
+            )
+            from sitrails.app import create_app
+
+            logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+            logging.getLogger("sitrails").setLevel(logging.INFO)
+            print(f"Sitrails: http://127.0.0.1:{settings.port} (Ctrl-C to stop)", flush=True)
+            if settings.copilot_sessions is not None:
+                print(
+                    "Read-only Copilot collection enabled; client routing is unchanged.", flush=True
+                )
+            elif settings.copilot_auto_discover:
+                print(
+                    "Automatically discovering active Copilot sessions; "
+                    "client routing is unchanged.",
+                    flush=True,
+                )
+            print(
+                "Body capture enabled (redacted, best-effort)."
+                if settings.capture_content
+                else "Metadata-only capture; conversation and tool bodies are not persisted.",
+                flush=True,
+            )
+            uvicorn.run(
+                create_app(settings),
+                host="127.0.0.1",
+                port=settings.port,
+                access_log=False,
+                proxy_headers=False,
+                limit_concurrency=settings.max_concurrent * 4,
+            )
+            return
+        base = f"http://127.0.0.1:{settings.port}"
+        if args.command == "open":
+            if not webbrowser.open(base):
+                print(f"Open {base} in your browser")
+            return
+        if args.command == "doctor":
+            sys.exit(0 if doctor(settings) else 1)
+        params: dict[str, str] = {}
+        if args.command == "status":
+            path = "/api/status"
+        elif args.command == "trails":
+            path = "/api/trails"
+            params["q"] = args.query
+            params.update(limit=str(args.limit), offset=str(args.offset))
+            params.update(
+                {
+                    field: str(getattr(args, field))
+                    for field in (
+                        "sort",
+                        "order",
+                        "source",
+                        "status",
+                        "trail_type",
+                        "model",
+                        "agent",
+                        "after",
+                        "before",
+                    )
+                }
+            )
+        else:
+            path = f"/api/trails/{args.trail_id}"
+            if args.command == "export":
+                path += "/export"
+            else:
+                path += "/events"
+                params.update(limit=str(args.limit), offset=str(args.offset))
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            response = client.get(base + path, params=params)
+            if response.is_error:
+                print(
+                    f"Sitrails: {response.status_code} {response.json().get('detail')}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(json.dumps(response.json(), indent=2, ensure_ascii=True))
+    except ValueError as exc:
+        print(f"Sitrails: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"Sitrails: configuration or storage failure ({type(exc).__name__})", file=sys.stderr)
+        sys.exit(1)
+    except httpx.HTTPError:
+        print("Sitrails is unreachable. Run 'sitrails start' first.", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,637 @@
+from __future__ import annotations
+
+import math
+import os
+import stat
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from pydantic import JsonValue
+
+from sitrails.capture import (
+    CaptureFormatError as SessionFormatError,
+)
+from sitrails.capture import (
+    bounded_payload,
+    identified,
+    object_value,
+    relation,
+    string_value,
+    timestamp,
+)
+from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status, TrailImport
+from sitrails.redaction import parse_json
+
+MAX_SESSION_BYTES = 32 * 1024 * 1024
+MAX_EVENTS = 10000
+MAX_FILES = 1000
+AGENT = "VS Code / Copilot"
+
+
+def read_session(path: Path) -> bytes:
+    if path.is_symlink():
+        raise SessionFormatError("Symlinked session files are not collected")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise SessionFormatError("Session source must be a regular file")
+        raw = handle.read(MAX_SESSION_BYTES + 1)
+    if len(raw) > MAX_SESSION_BYTES:
+        raise SessionFormatError("Session file exceeds the 32 MiB read limit")
+    if not raw:
+        raise SessionFormatError("Session file is empty or being rewritten")
+    return raw
+
+
+def log_entries(raw: bytes) -> tuple[list[dict[str, JsonValue]], bool]:
+    lines = raw.splitlines()
+    partial = not raw.endswith(b"\n")
+    if partial:
+        lines.pop()
+    if len(lines) > 100000:
+        raise SessionFormatError("Session log exceeds the operation limit")
+    entries: list[dict[str, JsonValue]] = []
+    try:
+        for line in lines:
+            if line.strip():
+                entries.append(object_value(parse_json(line)))
+    except (ValueError, UnicodeError, RecursionError):
+        raise SessionFormatError("Malformed complete JSONL record") from None
+    if not entries:
+        raise SessionFormatError("No complete session records yet")
+    return entries, partial
+
+
+def member(value: JsonValue, key: JsonValue) -> JsonValue:
+    if isinstance(value, dict) and isinstance(key, str) and key in value:
+        return value[key]
+    if isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+        return value[key]
+    raise SessionFormatError("Mutation path does not match the session document")
+
+
+def reconstruct(entries: list[dict[str, JsonValue]]) -> dict[str, JsonValue]:
+    state: dict[str, JsonValue] | None = None
+    for entry in entries:
+        kind = entry.get("kind")
+        if type(kind) is not int or kind not in {0, 1, 2, 3}:
+            raise SessionFormatError("Unsupported VS Code mutation operation")
+        if kind == 0:
+            state = object_value(entry.get("v"))
+            continue
+        if state is None:
+            raise SessionFormatError("Mutation log is missing its initial document")
+        path = entry.get("k")
+        if not isinstance(path, list) or not path or len(path) > 64:
+            raise SessionFormatError("Invalid mutation path")
+        parent: JsonValue = state
+        for key in path[:-1]:
+            parent = member(parent, key)
+        key = path[-1]
+        if isinstance(parent, dict) and isinstance(key, str):
+            existing = parent.get(key)
+        elif isinstance(parent, list) and type(key) is int and 0 <= key < len(parent):
+            existing = parent[key]
+        else:
+            raise SessionFormatError("Invalid mutation destination")
+        if kind == 2:
+            if existing is None:
+                existing = []
+            if not isinstance(existing, list):
+                raise SessionFormatError("Array mutation targets a non-array")
+            index = entry.get("i")
+            if index is not None:
+                if type(index) is not int or not 0 <= index <= len(existing):
+                    raise SessionFormatError("Invalid array truncation index")
+                del existing[index:]
+            additions = entry.get("v", [])
+            if not isinstance(additions, list):
+                raise SessionFormatError("Invalid array additions")
+            existing.extend(additions)
+            replacement: JsonValue = existing
+        else:
+            if kind == 1 and "v" not in entry:
+                raise SessionFormatError("Property mutation has no value")
+            replacement = entry.get("v")
+        if isinstance(parent, dict):
+            assert isinstance(key, str)
+            if kind == 3:
+                parent.pop(key, None)
+            else:
+                parent[key] = replacement
+        else:
+            assert isinstance(parent, list) and type(key) is int
+            parent[key] = replacement
+    if state is None:
+        raise SessionFormatError("Missing session document")
+    return state
+
+
+class CopilotAdapter:
+    def __init__(self, directory: Path, capture_content: bool, max_body_bytes: int):
+        self.directory = directory
+        self.capture_content = capture_content
+        self.max_body_bytes = max_body_bytes
+
+    def source(self, format_name: str) -> Source:
+        return Source(
+            type="copilot_session",
+            name=f"Copilot {format_name} session",
+            instance=str(self.directory),
+        )
+
+    def event(
+        self,
+        trail_id: UUID,
+        source: Source,
+        kind: str,
+        subject: str,
+        at: datetime,
+        actor: Actor,
+        attributes: dict[str, JsonValue],
+        payload: JsonValue,
+        key: str,
+        status: Status = "ok",
+        revision: bool = True,
+    ) -> tuple[Event, JsonValue]:
+        event = Event(
+            trail_id=trail_id,
+            source=source,
+            kind=kind,
+            subject=subject,
+            timestamp=at,
+            actor=actor,
+            evidence=Evidence(type="reported"),
+            status=status,
+            attributes={"agent": AGENT, "timestamp_source": "session_log", **attributes},
+        )
+        event, payload = bounded_payload(
+            event,
+            payload,
+            self.capture_content,
+            self.max_body_bytes,
+        )
+        event = (
+            identified(event, payload, key)
+            if revision
+            else event.model_copy(
+                update={"event_id": uuid5(trail_id, key)},
+            )
+        )
+        return event, payload
+
+    def native(self, document: dict[str, JsonValue]) -> TrailImport:
+        if type(document.get("version")) is not int or document["version"] not in {2, 3}:
+            raise SessionFormatError("Supported VS Code session versions are 2 and 3")
+        session_id = string_value(document.get("sessionId"))
+        trail = uuid5(NAMESPACE_URL, f"sitrails:copilot:native:{self.directory}:{session_id}")
+        created = timestamp(document.get("creationDate"))
+        requests = document.get("requests")
+        if not isinstance(requests, list) or len(requests) > 2000:
+            raise SessionFormatError("Missing requests or more than 2000 session turns")
+        source = self.source("VS Code")
+        events: list[tuple[Event, JsonValue]] = []
+        edges: list[Relationship] = []
+        total_tokens = 0
+        has_usage = False
+        pending = False
+        failed = False
+        cancelled = False
+        latest = created
+        model = "Not reported"
+        previous: Event | None = None
+        seen_requests: set[str] = set()
+        omitted: dict[str, int] = {}
+        for value in requests:
+            request = object_value(value)
+            request_id = string_value(request.get("requestId"))
+            if request_id in seen_requests:
+                raise SessionFormatError("Duplicate request ID in a session")
+            seen_requests.add(request_id)
+            at = timestamp(request.get("timestamp"))
+            model = string_value(request.get("modelId") or "Not reported")
+            attributes: dict[str, JsonValue] = {
+                "model": model,
+                "model_evidence": "reported",
+                "request_id": request_id,
+            }
+            message = object_value(request.get("message"))
+            if not isinstance(message.get("text"), str):
+                raise SessionFormatError("Request text is missing")
+            user, payload = self.event(
+                trail,
+                source,
+                "user.message",
+                "User request",
+                at,
+                Actor(type="human", name="User"),
+                attributes,
+                {"content": message["text"]},
+                f"request:{request_id}",
+            )
+            events.append((user, payload))
+            if previous:
+                edges.append(relation(user, previous, "followed_by"))
+            state = object_value(request.get("modelState", {}))
+            state_value = state.get("value", 2 if request.get("isCanceled") is True else 0)
+            if type(state_value) is not int or state_value not in {0, 1, 2, 3, 4}:
+                raise SessionFormatError("Unsupported response state")
+            latest = max(latest, at)
+            if state_value in {0, 4}:
+                pending = True
+                previous = user
+                continue
+            status: Status = (
+                "ok" if state_value == 1 else ("cancelled" if state_value == 2 else "error")
+            )
+            failed |= status == "error"
+            cancelled |= status == "cancelled"
+            response_time = state.get(
+                "completedAt",
+                request.get("responseTimestamp", request["timestamp"]),
+            )
+            finished = timestamp(response_time)
+            latest = max(latest, finished)
+            parts = request.get("response", [])
+            if not isinstance(parts, list):
+                raise SessionFormatError("Invalid response parts")
+            texts: list[JsonValue] = []
+            tools: list[dict[str, JsonValue]] = []
+            filtered_reasoning = 0
+            for part in parts:
+                if not isinstance(part, dict):
+                    raise SessionFormatError("Invalid response part")
+                part_kind = part.get("kind")
+                if part_kind == "thinking":
+                    filtered_reasoning += 1
+                elif part_kind == "toolInvocationSerialized":
+                    tools.append(part)
+                elif part_kind is None and isinstance(part.get("value"), str):
+                    texts.append(part["value"])
+                elif part_kind == "markdownContent" and isinstance(part.get("content"), dict):
+                    content = part["content"]
+                    assert isinstance(content, dict)
+                    if isinstance(content.get("value"), str):
+                        texts.append(content["value"])
+                else:
+                    label = str(part_kind) if isinstance(part_kind, str) else "unknown"
+                    omitted[label[:100]] = omitted.get(label[:100], 0) + 1
+            usage: dict[str, JsonValue] = {}
+            for raw_key, key in (
+                ("promptTokens", "input_tokens"),
+                ("completionTokens", "output_tokens"),
+            ):
+                count = request.get(raw_key)
+                if type(count) is int and 0 <= count <= 10**12:
+                    usage[key] = count
+                    total_tokens += count
+                    has_usage = True
+            response_attrs = {
+                **attributes,
+                "usage": usage,
+                "usage_evidence": "reported",
+                "reasoning_parts_omitted": filtered_reasoning,
+            }
+            assistant, payload = self.event(
+                trail,
+                source,
+                "assistant.message",
+                "Copilot response",
+                finished,
+                Actor(type="agent", name=AGENT),
+                response_attrs,
+                {"content": texts, "error": request.get("result") if status == "error" else None},
+                f"response:{request_id}",
+                status,
+            )
+            events.append((assistant, payload))
+            edges.append(relation(assistant, user))
+            for i, tool in enumerate(tools):
+                tool_name = string_value(tool.get("toolId"))
+                tool_id = string_value(tool.get("toolCallId"))
+                complete = tool.get("isComplete")
+                if not isinstance(complete, bool):
+                    raise SessionFormatError("Tool completion flag is missing")
+                tool_status: Status = (
+                    "error" if tool.get("resultError") else ("ok" if complete else "active")
+                )
+                tool_payload = {
+                    key: tool[key]
+                    for key in (
+                        "toolSpecificData",
+                        "resultDetails",
+                        "resultError",
+                        "invocationMessage",
+                        "pastTenseMessage",
+                    )
+                    if key in tool
+                }
+                tool_event, payload = self.event(
+                    trail,
+                    source,
+                    "tool.reported",
+                    f"Reported tool: {tool_name}",
+                    finished,
+                    Actor(type="tool", name=tool_name),
+                    {
+                        **attributes,
+                        "tool": tool_name,
+                        "tool_call_id": tool_id,
+                        "reported_complete": complete,
+                        "execution_evidence": "session_report",
+                        "timestamp_precision": "turn_completion",
+                    },
+                    tool_payload,
+                    f"tool:{request_id}:{tool_id}:{i}",
+                    tool_status,
+                )
+                events.append((tool_event, payload))
+                edges.append(relation(tool_event, assistant))
+            previous = assistant
+        if omitted and events:
+            notice, payload = self.event(
+                trail,
+                source,
+                "capture.coverage",
+                "Some response parts are not supported",
+                latest,
+                Actor(type="system", name="Sitrails"),
+                {
+                    "model": model,
+                    "unsupported_parts_omitted": {key: value for key, value in omitted.items()},
+                },
+                None,
+                "coverage",
+            )
+            events.append((notice, payload))
+        overall: Status = (
+            "active" if pending else "error" if failed else ("cancelled" if cancelled else "ok")
+        )
+        return TrailImport(
+            trail,
+            events,
+            edges,
+            overall,
+            len(requests),
+            model,
+            created,
+            latest,
+            total_tokens if has_usage else None,
+        )
+
+    def sdk(self, records: list[dict[str, JsonValue]]) -> TrailImport:
+        start = records[0]
+        if start.get("type") != "session.start":
+            raise SessionFormatError("SDK log must start with session.start")
+        data = object_value(start.get("data"))
+        if type(data.get("version")) is not int or data["version"] != 1:
+            raise SessionFormatError("Supported Copilot SDK session version is 1")
+        session_id = string_value(data.get("sessionId"))
+        trail = uuid5(NAMESPACE_URL, f"sitrails:copilot:sdk:{self.directory}:{session_id}")
+        created = timestamp(start.get("timestamp"))
+        model = string_value(data.get("selectedModel", "Not reported"))
+        source = self.source("SDK")
+        events: list[tuple[Event, JsonValue]] = []
+        edges: list[Relationship] = []
+        originals: dict[str, Event] = {}
+        tool_starts: dict[str, Event] = {}
+        turns: set[str] = set()
+        request_count = 0
+        failed = False
+        latest = created
+        supported = {
+            "session.start",
+            "session.resume",
+            "session.shutdown",
+            "session.idle",
+            "session.error",
+            "session.model_change",
+            "user.message",
+            "assistant.message",
+            "assistant.turn_start",
+            "assistant.turn_end",
+            "tool.execution_start",
+            "tool.execution_complete",
+            "assistant.usage",
+            "session.usage_checkpoint",
+        }
+        omitted: dict[str, int] = {}
+        for record in records:
+            original_id = string_value(record.get("id"))
+            kind = string_value(record.get("type"), 100)
+            if original_id in originals:
+                raise SessionFormatError("Duplicate SDK event ID")
+            at = timestamp(record.get("timestamp"))
+            latest = max(latest, at)
+            values = object_value(record.get("data"))
+            if kind not in supported:
+                omitted[kind] = omitted.get(kind, 0) + 1
+                continue
+            model_value = values.get("model", values.get("newModel", model))
+            model = string_value(model_value)
+            attrs: dict[str, JsonValue] = {
+                "model": model,
+                "model_evidence": "reported",
+                "original_event_id": original_id,
+            }
+            parent_id = record.get("parentId")
+            if isinstance(parent_id, str):
+                attrs["original_parent_id"] = string_value(parent_id)
+                attrs["parent_evidence_available"] = parent_id in originals
+            payload: JsonValue = None
+            status: Status = "ok"
+            actor = Actor(type="agent", name=AGENT)
+            subject = kind.replace(".", " ").capitalize()
+            output_kind = kind
+            api_call = values.get("apiCallId")
+            if isinstance(api_call, str) and api_call:
+                attrs["api_call_id"] = string_value(api_call, 4096)
+            if kind in {"user.message", "assistant.message"}:
+                content = values.get("content", "")
+                if not isinstance(content, str):
+                    raise SessionFormatError("Invalid SDK message content")
+                payload = {"content": content}
+                if kind == "user.message":
+                    actor = Actor(type="human", name="User")
+                    subject = "User request"
+                    request_count += 1
+                else:
+                    subject = "Copilot response"
+                    output_tokens = values.get("outputTokens")
+                    if output_tokens is not None:
+                        if type(output_tokens) is not int or not 0 <= output_tokens <= 10**12:
+                            raise SessionFormatError("Invalid SDK output token counter")
+                        attrs["usage"] = {"output_tokens": output_tokens}
+                        attrs["usage_evidence"] = "reported"
+                    requests = values.get("toolRequests", [])
+                    if not isinstance(requests, list):
+                        raise SessionFormatError("Invalid SDK tool requests")
+                    payload = {
+                        "content": content,
+                        "tool_requests": [
+                            {
+                                key: tool[key]
+                                for key in ("toolCallId", "name", "arguments", "type")
+                                if key in tool
+                            }
+                            for tool in requests
+                            if isinstance(tool, dict)
+                        ],
+                    }
+            elif kind.startswith("tool.execution_"):
+                call = string_value(values.get("toolCallId"))
+                start_event = tool_starts.get(call)
+                tool_name = values.get(
+                    "toolName", start_event.actor.name if start_event else "Unknown tool"
+                )
+                tool_name = string_value(tool_name)
+                actor = Actor(type="tool", name=tool_name)
+                attrs.update(tool=tool_name, tool_call_id=call, execution_evidence="session_report")
+                subject = (
+                    f"Reported tool {'start' if kind.endswith('start') else 'result'}: {tool_name}"
+                )
+                output_kind = "tool.started" if kind.endswith("start") else "tool.completed"
+                if kind.endswith("start"):
+                    status = "active"
+                    payload = {"arguments": values.get("arguments")}
+                else:
+                    success = values.get("success")
+                    if not isinstance(success, bool):
+                        raise SessionFormatError("SDK tool result is missing success")
+                    status = "ok" if success else "error"
+                    payload = {"result": values.get("result"), "error": values.get("error")}
+            elif kind in {"assistant.turn_start", "assistant.turn_end"}:
+                turn_id = string_value(values.get("turnId"))
+                attrs["turn_id"] = turn_id
+                if kind.endswith("start"):
+                    turns.add(turn_id)
+                    status = "active"
+                else:
+                    turns.discard(turn_id)
+            elif kind == "assistant.usage":
+                output_kind = "usage.reported"
+                subject = "Reported model token usage"
+                usage: dict[str, JsonValue] = {}
+                for source_key, target_key in (
+                    ("inputTokens", "input_tokens"),
+                    ("outputTokens", "output_tokens"),
+                    ("cacheReadTokens", "cached_input_tokens"),
+                    ("cacheWriteTokens", "unclassified_cache_write_tokens"),
+                ):
+                    count = values.get(source_key)
+                    if count is not None:
+                        if type(count) is not int or not 0 <= count <= 10**12:
+                            raise SessionFormatError("Invalid reported SDK token counter")
+                        usage[target_key] = count
+                attrs["usage"] = usage
+                attrs["usage_evidence"] = "reported"
+                attrs["is_byok"] = values.get("isByok") is True
+                if isinstance(values.get("modelProvider"), str):
+                    attrs["model_provider"] = values["modelProvider"]
+            elif kind == "session.usage_checkpoint":
+                output_kind = "usage.checkpoint"
+                subject = "Copilot subscription usage checkpoint"
+                for source_key, target_key in (
+                    ("totalPremiumRequests", "premium_requests_total"),
+                    ("totalNanoAiu", "nano_aiu_total"),
+                ):
+                    count = values.get(source_key)
+                    if count is not None:
+                        if (
+                            not isinstance(count, (int, float))
+                            or isinstance(count, bool)
+                            or not math.isfinite(count)
+                            or not 0 <= count <= 10**15
+                        ):
+                            raise SessionFormatError("Invalid subscription usage counter")
+                        attrs[target_key] = count
+                attrs["usage_scope"] = "cumulative_session_not_tokens_or_USD"
+            elif kind in {"session.shutdown", "session.idle"}:
+                turns.clear()
+            elif kind == "session.error":
+                status = "error"
+                payload = {"message": values.get("message"), "error_type": values.get("errorType")}
+            elif kind == "session.model_change":
+                attrs["previous_model"] = values.get("previousModel")
+            event, payload = self.event(
+                trail,
+                source,
+                output_kind,
+                subject,
+                at,
+                actor,
+                attrs,
+                payload,
+                f"sdk:{original_id}",
+                status,
+                revision=False,
+            )
+            events.append((event, payload))
+            if kind == "assistant.message" and isinstance(api_call, str) and api_call:
+                receipt, _ = self.event(
+                    trail,
+                    source,
+                    "usage.response",
+                    "Recorded response identity",
+                    at,
+                    actor,
+                    {**attrs, "response_event_id": str(event.event_id)},
+                    None,
+                    f"response-identity:{original_id}",
+                    revision=False,
+                )
+                events.append((receipt, None))
+                edges.append(relation(receipt, event))
+            originals[original_id] = event
+            if isinstance(parent_id, str) and parent_id in originals:
+                edges.append(relation(event, originals[parent_id], "followed_by"))
+            if kind == "tool.execution_start":
+                tool_starts[str(attrs["tool_call_id"])] = event
+            elif kind == "tool.execution_complete":
+                started = tool_starts.get(str(attrs["tool_call_id"]))
+                if started:
+                    edges.append(relation(event, started))
+            failed |= status == "error"
+        if omitted:
+            notice, payload = self.event(
+                trail,
+                source,
+                "capture.coverage",
+                "SDK capture excludes unsupported event types",
+                latest,
+                Actor(type="system", name="Sitrails"),
+                {
+                    "model": model,
+                    "unsupported_events_omitted": {key: value for key, value in omitted.items()},
+                },
+                None,
+                "coverage",
+            )
+            events.append((notice, payload))
+        overall: Status = "active" if turns else "error" if failed else "ok"
+        return TrailImport(trail, events, edges, overall, request_count, model, created, latest)
+
+    def load(self, path: Path) -> tuple[TrailImport, bool]:
+        raw = read_session(path)
+        try:
+            if path.suffix == ".json":
+                return self.native(object_value(parse_json(raw))), False
+            records, partial = log_entries(raw)
+            if path.name == "events.jsonl":
+                return self.sdk(records), partial
+            return self.native(reconstruct(records)), partial
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            if isinstance(exc, SessionFormatError):
+                raise
+            raise SessionFormatError("Invalid session schema or nesting") from None
+
+
+@dataclass
+class CollectorState:
+    status: str = "starting"
+    files: int = 0
+    imported_events: int = 0
+    partial_files: int = 0
+    errors: list[str] = field(default_factory=list)

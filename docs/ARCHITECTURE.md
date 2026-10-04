@@ -1,0 +1,205 @@
+# Architecture
+
+## Scope
+
+v0.1 is one loopback ASGI service, a CLI, and a same-origin static web UI.
+FastAPI supplies validated boundaries; HTTPX streams to a fixed upstream.
+Python's SQLite driver provides transactions and WAL. There is no telemetry,
+broker, cloud account, frontend bundler, or external database.
+Passive-only mode runs the UI and read-only Copilot collector without putting
+Sitrails in the model request path. The proxy remains an optional capture surface.
+Default startup is passive, with automatic supported-store discovery. A
+configured upstream or explicit proxy flag enables the model proxy.
+
+```text
+Client -> fixed upstream proxy -> upstream
+                    |
+              bounded capture
+                    |
+             normalization + redaction
+                    |
+       SQLite events + SHA-256 JSON objects
+                    |
+          query API -> web UI / CLI / export
+```
+
+Wire traffic and stored evidence are separate: forwarding does not mutate
+model payloads. Capture is bounded. Response content is assembled before
+redaction; never persist raw SSE frames or individual partial strings. Exceeding
+the capture cap discards the entire response copy, not just its suffix.
+
+## Boundaries
+
+- `config`: validated environment/CLI settings and upstream constraints.
+- `models`: versioned, provider-neutral envelope and relationship types.
+- `redaction`: recursive sanitization, credential patterns, reasoning omission.
+- `storage`: migration, private object store, transactional evidence and queries.
+- `adapters`: provider-specific conversion; no storage access.
+- `copilot`: native session reconstruction and SDK event normalization.
+- `capture`: shared normalization, bounded payloads, and sanitized identities.
+- `collector`: explicit source scope, polling, read-only I/O, health and import coordination.
+- `eva`: query-only ordinary SQLite evidence and explicit cross-Trail memory origins.
+- `lmstudio`: bounded model diagnostic subscription and uncaptured endpoint discovery.
+- `monitoring`: metadata-only usage aggregation, identity deduplication, dated pricing,
+  scoped overrides, trend buckets, and coverage disclosure.
+- `proxy`: bounded HTTP transport and recording lifecycle.
+- `app`: local APIs, origin/host policy, UI assets, service lifetime.
+- `cli`: foreground service and administrative workflows.
+
+Only the storage gateway writes evidence. It sanitizes the **entire** event
+envelope and payload before serialization or hashing, including imported
+metadata. Objects may become orphaned if a transaction fails after object
+creation, but are already redacted. Automatic object GC is deferred.
+Payloads are enabled by default. SDK metadata records remain immutable; recovered
+bodies are separate `capture.payload` events with correlated `derived_from` links.
+The inspector resolves richer evidence through the payload descriptor API.
+Native source revisions can likewise provide richer bodies. Exports retain
+original and enrichment evidence rather than rewriting history.
+
+## Trail lifecycle and correlation
+
+No timestamp-only correlation is claimed. Each request gets a new Trail unless
+an explicit UUID header joins a durable existing Trail. Joining is reported
+context, not proof of causal influence. Concurrent requests increment an active
+count. The Trail remains active until all finish; any error/cancellation is
+retained in its aggregate status even when resumed. Start/last activity and
+request count are durable. Interrupted requests are marked after restart.
+
+Request/response and tool-declaration links use directly observed protocol
+structure. Cross-Trail edges are supported by storage; timelines retain the
+original evidence. Future heuristic links must be separate records with
+confidence and rationale. A graph does not imply every edge is causation.
+
+Passive Trails use deterministic, directory-scoped session identities. A
+persisted session is a pragmatic grouping, not a restriction on the core Trail
+model. Its events and relationships are reported evidence. Original timestamps
+are preserved with `timestamp_source=session_log`, not represented as locally
+measured execution time. Native response/tool evidence is imported only after
+a turn becomes terminal; user requests can appear earlier. SDK event records
+are individually append-only; unsupported types are counted, not captured.
+
+Native session snapshots can change. Revision IDs hash only the sanitized
+normalized envelope/body, never raw secrets. Older evidence is retained rather
+than overwritten; multiple revisions may be visible. SDK original IDs are
+mapped deterministically; reimports do not replace earlier records. A Trail's
+session summary reflects the newest source snapshot, not a count of revisions.
+Tool count includes reported completions/revisions and is not an independently
+verified execution count. Proxy and passive Trails are not automatically merged.
+
+## Storage and consistency
+
+SQLite `user_version` migrations execute transactionally, reject newer schemas,
+and preserve old evidence. WAL, foreign keys, busy timeout, short transactions,
+and per-operation connections support concurrent local requests. One recorder
+process per data directory is enforced through an advisory lock.
+Schema 2 adds `capture_mode` to distinguish proxy and session projections.
+Schema 3 adds an input-derived title and its evidence/time/category. Naming and
+existing-data backfill are part of the migration transaction; canonical events
+and payloads are not rewritten. Titles only use already sanitized persisted
+payloads. An earlier user event can correct the title; later input cannot
+rename a Trail. Missing objects produce a logged naming omission and an honest
+metadata fallback, not failure to browse all other evidence.
+Schema 4 adds persisted user preferences and a Trail/time event index. Display
+preferences and passive-recording switches are validated and stored locally.
+CLI restrictions clamp persisted settings at startup. Policy changes are
+serialized with collectors, rejected during active proxy calls, and protected
+against new proxy admission while being applied. Existing evidence is retained.
+Envelope/export versions remain 1. Import batches and their relationships
+commit atomically. Stable event/edge IDs provide restart-safe deduplication;
+in-memory file signatures merely avoid re-reading unchanged files.
+
+Automatic discovery lists metadata in known local store roots, then delegates
+recently saved session files to the existing collectors. A fixed startup cutoff
+of five minutes excludes untouched archives and still catches later changes.
+Discovery repeats during polling, so new workspaces/sessions are picked up
+without restarting. The explicit-directory override preserves deliberate
+history import and nonstandard installations. Nothing discovers arbitrary
+network traffic, processes, unsupported agents, or provider credentials.
+
+Polling runs in a worker thread, serialized with manual rescans. Per-file errors
+do not discard healthy files; health is visibly degraded until repaired.
+Directory removal, malformed records, unsupported versions, and caps are
+reported without content-bearing exception messages. Deleted sources do not
+delete imported evidence. Shutdown stops polling and waits for in-flight
+storage work; imported active sessions are not falsely marked interrupted
+by proxy recovery.
+
+EVA uses a read-only connection with query-only mode, snapshot reads, row/body
+bounds, a progress deadline, and `data_version` for commits with unchanged file
+timestamps. It never applies EVA migrations or scans protected memory/backups.
+Conversation sessions and memory identities are separate Trail groups; explicit
+stored origin locators supply cross-Trail links. Snapshots do not prove retrieval
+or influence.
+
+LM Studio subscription uses fixed executable arguments, without a shell, and an
+explicit loopback port so the CLI cannot auto-start/install a daemon. JSONL is
+buffered only to a byte cap. Malformed/partial/oversized records are disclosed;
+stderr is not persisted. Child exit state is reported and only the recorder's
+own subscription process is stopped at shutdown. Diagnostics lack prediction IDs,
+so model/day grouping does not imply input/output causality or per-request latency.
+
+Objects contain canonical UTF-8 JSON addressed by SHA-256 of the **redacted**
+bytes. Readback verifies the digest. This detects accidental corruption, not
+malicious database rewriting; no signed ledger or tamper-proof claim is made.
+Missing payloads do not erase event metadata.
+
+Failure to persist a request blocks forwarding with 503. A terminal persistence
+failure cannot change already-sent HTTP bytes: it latches a degraded recording
+indicator, emits a payload-free error, and rejects subsequent proxy calls.
+On shutdown, cancellation is persisted where possible; startup recovery labels
+unfinished Trails as interrupted rather than pretending success.
+
+## Query and UI
+
+Parameterized SQL combines a bounded text search with typed exact filters.
+Text search covers metadata and the first 64 KiB of each sanitized payload;
+it is not a claim of full-body indexed search.
+Names are also searched. Validated sort options use a fixed SQL allowlist and
+stable Trail-ID tie-breaking, before pagination. Source/status/type/model/agent
+filters are parameterized and combine with deterministic search. Model/agent
+matches inspect every event, not just the current summary's last model. Facet
+choices contain recorded metadata, never an unredacted prompt extraction.
+Focused event navigation uses bounded replacement pages, text/activity/status
+filters, event-ID/time rank jumps, and derived turn projections. Reported native
+request IDs, EVA turn IDs, and proxy protocol links are preferred; other groups
+are chronology-only navigation aids. Canonical evidence is not merged or rewritten.
+Window functions operate on source timestamps; all filtering/paging remains
+server-side. Relations can be scoped to current page IDs rather than loading
+every edge of a long Trail.
+
+Relative windows resolve once per request against UTC now. Typed time-window
+fields match an event in the interval, with a shared lower/upper bound on that
+event. Legacy exact-search dates retain last-activity semantics. Calendar years
+are not approximated as 365 days.
+
+The web workspace is viewport-bounded with independent panel scrolling and a
+mobile panel switcher. Activity columns share a selected navigation group/page;
+they do not invent causal arrows between neighboring cards.
+
+Monitoring reads normalized response/usage metadata, never re-tokenizes prompts
+or treats word estimates as billable tokens. Native source revisions and SDK
+API-call identities are collapsed where explicit identifiers exist. Metadata
+receipts preserve original events and allow old source records to join usage
+observations without rewriting canonical history. Cross-source observations are
+not heuristically merged into invoices.
+
+Costs use Decimal arithmetic, an offline verified pricing snapshot, or validated
+local overrides persisted separately from recording preferences. Missing rates,
+incomplete breakdowns, invalid counters, and unsupported modes remain unpriced.
+Charts are local SVG projections; their values and coverage come from the same
+bounded aggregation response used by the usage table. No SaaS is required.
+No vector search or AI interpretation. Trails are paginated; events and export
+have explicit bounded retrieval so large Trails never silently truncate.
+The GUI renders text through DOM `textContent`, never payload HTML. Exports
+are limited to 10,000 events and 32 MiB of payloads. Relationship retrieval
+has a 10,000-edge limit and fails explicitly above it.
+
+## Deferred
+
+MCP introduces transport-specific session lifetimes, notifications, JSON-RPC
+IDs, stdio process ownership, and cancellation semantics. It deserves a tested
+adapter/transport rather than piggybacking on model HTTP capture. Tauri
+packaging, retention/GC, richer imports, FTS, remote collectors, memory nodes,
+and OTel export are future work. There is no deterministic replay.
+System interception has an [explicit investigation](SYSTEM_CAPTURE.md); it is not
+enabled. Endpoint metadata discovery is not payload capture.
