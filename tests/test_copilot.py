@@ -446,6 +446,7 @@ async def test_passive_api_initial_scan_without_upstream(settings, sdk_source):
 def test_discovery_is_metadata_only(settings, monkeypatch, tmp_path):
     monkeypatch.setattr("sitrails.collector.sys.platform", "linux")
     monkeypatch.setattr("sitrails.collector.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     native = tmp_path / ".config/Code - Insiders/User/workspaceStorage/workspace/chatSessions"
     native.mkdir(parents=True)
     sdk = tmp_path / ".copilot/session-state/session"
