@@ -37,13 +37,13 @@ Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
 temporary run:
 
 ```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz sitrails
+uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.1.tar.gz sitrails
 ```
 
 Or install the `sitrails` command permanently:
 
 ```sh
-uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz
+uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.1.tar.gz
 sitrails
 ```
 
@@ -256,6 +256,10 @@ Charts render locally with accessible SVG, with no external chart service.
 Monitoring scans at most 50,000 candidate metadata records and exposes its limits
 instead of silently truncating totals. `/api/monitoring` accepts `after`, `before`,
 `source`, `model`, and `bucket`; `/api/pricing` reads/writes local rate overrides.
+Model rows distinguish the reported or structured model provider from the access
+channel (for example, a local LM Studio model reached through Copilot ACP).
+Unreported underlying providers remain unknown rather than being inferred from
+model names.
 
 ## Command-line and API reference
 

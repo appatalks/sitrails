@@ -25,19 +25,69 @@ def counter(value: JsonValue) -> int | None:
     return value if type(value) is int and 0 <= value <= 10**12 else None
 
 
+def model_of(event: Event) -> str:
+    value = event.attributes.get(
+        "response_model", event.attributes.get("model", event.actor.name)
+    )
+    if not isinstance(value, str) or not value.strip():
+        return "Not reported"
+    model = value.strip()
+    if event.source.type != "eva_sqlite":
+        return model
+    route = model.removeprefix("cog:").removeprefix("aig:")
+    primary = route.split("+", 1)[0]
+    if primary.startswith("lmstudio:"):
+        primary = primary.removeprefix("lmstudio:")
+    if primary.startswith("openai:"):
+        primary = primary.removeprefix("openai:")
+    return primary.split("/", 1)[0] or model
+
+
+def access_of(event: Event) -> str:
+    if event.source.type == "copilot_session":
+        return "GitHub Copilot"
+    if event.source.type == "lmstudio_diagnostics":
+        return "LM Studio"
+    reported = event.attributes.get("provider")
+    if isinstance(reported, str):
+        normalized = reported.lower().replace("_", "").replace(" ", "").replace("-", "")
+        access = {
+            "copilot": "GitHub Copilot",
+            "githubcopilot": "GitHub Copilot",
+            "copilotacp": "Copilot ACP",
+            "lmstudio": "LM Studio",
+            "ollama": "Ollama",
+            "openaidirect": "OpenAI direct",
+            "openai": "OpenAI",
+            "anthropic": "Anthropic",
+            "google": "Google",
+        }
+        if normalized in access:
+            return access[normalized]
+        return reported
+    if event.source.type == "openai_proxy":
+        return "Sitrails proxy"
+    return event.source.name
+
+
 def provider_of(event: Event) -> str:
     if event.source.type == "copilot_session":
-        byok = event.attributes.get("is_byok") is True
         model_provider = event.attributes.get("model_provider")
         return (
             model_provider
-            if byok
-            and isinstance(model_provider, str)
+            if isinstance(model_provider, str)
             and model_provider in {"openai", "anthropic", "google"}
-            else "copilot"
+            else "unknown"
         )
     if event.source.type == "lmstudio_diagnostics":
         return "local"
+    model = event.attributes.get("model")
+    if event.source.type == "eva_sqlite" and isinstance(model, str):
+        route = model.lower()
+        if "lmstudio:" in route or "+lmstudio/" in route:
+            return "local"
+        if "+openai-direct" in route or "openai:" in route:
+            return "openai"
     reported = event.attributes.get("provider")
     if isinstance(reported, str):
         normalized = reported.lower().replace("_", "").replace(" ", "").replace("-", "")
@@ -50,9 +100,6 @@ def provider_of(event: Event) -> str:
             "gemini": "google",
             "lmstudio": "local",
             "ollama": "local",
-            "copilot": "copilot",
-            "githubcopilot": "copilot",
-            "copilotacp": "copilot",
         }
         if normalized in providers:
             return providers[normalized]
@@ -78,6 +125,7 @@ class Usage:
     event: Event
     model: str
     provider: str
+    access: str
     input: int | None = None
     output: int | None = None
     total: int | None = None
@@ -90,8 +138,7 @@ class Usage:
 
 def usage_for(event: Event) -> Usage:
     attributes = event.attributes
-    model = attributes.get("response_model", attributes.get("model", event.actor.name))
-    result = Usage(event, model if isinstance(model, str) else "Not reported", provider_of(event))
+    result = Usage(event, model_of(event), provider_of(event), access_of(event))
     usage = attributes.get("usage")
     stats = attributes.get("stats")
     if isinstance(usage, dict):
@@ -349,18 +396,19 @@ class Monitoring:
         else:
             bucket = options.bucket
         overrides = self.overrides()
-        models: dict[tuple[str, str], dict[str, JsonValue]] = {}
+        models: dict[tuple[str, str, str], dict[str, JsonValue]] = {}
         trend: dict[str, dict[str, JsonValue]] = {}
-        costs: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+        costs: dict[tuple[str, str, str], Decimal] = defaultdict(Decimal)
         period_costs: dict[str, Decimal] = defaultdict(Decimal)
         trails: set[str] = set()
         input_sum = output_sum = total_sum = 0
         input_records = output_records = token_records = priced_records = invalid = responses = 0
         for usage in records:
-            model_key = (usage.provider, usage.model)
+            model_key = (usage.provider, usage.access, usage.model)
             if model_key not in models:
                 models[model_key] = {
                     "provider": usage.provider,
+                    "access": usage.access,
                     "model": usage.model,
                     "responses": 0,
                     "token_records": 0,

@@ -85,7 +85,11 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
     const table = $("monitor-models").querySelector("tbody"); table.replaceChildren();
     for (const row of report.models) {
       const tr = node("tr"), name = node("td"), button = node("button", row.model, "model-trail-link");
-      button.addEventListener("click", () => showTrails(row.model)); name.append(button, node("small", row.provider));
+      button.addEventListener("click", () => showTrails(row.model));
+      const identity = row.provider === "unknown"
+        ? `Provider not reported · via ${row.access}`
+        : `${row.provider} · via ${row.access}`;
+      name.append(button, node("small", identity));
       tr.append(name, node("td", number(row.responses)), node("td", number(row.input_tokens)), node("td", number(row.output_tokens)), node("td", number(row.total_tokens)), node("td", dollars(row.estimated_cost_usd)), node("td", `${row.token_records} token / ${row.priced_records} priced · ${row.rate_basis.join("; ")}`));
       table.append(tr);
     }

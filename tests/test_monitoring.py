@@ -5,7 +5,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 from sitrails.models import Actor, Event, MonitoringQuery, PriceOverride, PricingOverrides, Source
-from sitrails.monitoring import Monitoring, estimate, provider_of, usage_for
+from sitrails.monitoring import Monitoring, estimate, model_of, provider_of, usage_for
 from sitrails.storage import Store
 
 
@@ -69,13 +69,13 @@ def test_copilot_and_local_models_are_not_charged_as_openai(settings):
         endpoint="http://127.0.0.1:8080/v1",
         usage={"prompt_tokens": 1000, "completion_tokens": 100},
     )
-    assert provider_of(copied) == "copilot" and provider_of(local) == "local"
+    assert provider_of(copied) == "unknown" and provider_of(local) == "local"
     report = Monitoring(store).report(MonitoringQuery())
     assert report["summary"]["estimated_cost_usd"] is None
     assert report["summary"]["unpriced_records"] == 2
     override = PricingOverrides(
         rates=[
-            PriceOverride(provider="copilot", model="gpt-4o", input=Decimal(2), output=Decimal(4)),
+            PriceOverride(provider="*", model="gpt-4o", input=Decimal(2), output=Decimal(4)),
             PriceOverride(provider="local", model="gpt-4o", input=Decimal(0), output=Decimal(0)),
         ]
     )
@@ -84,6 +84,40 @@ def test_copilot_and_local_models_are_not_charged_as_openai(settings):
     assert priced["summary"]["estimated_cost_usd"] == "0.002400"
     assert priced["summary"]["priced_records"] == 2
     assert Monitoring(Store(settings.home)).overrides() == override
+
+
+def test_eva_routes_separate_model_provider_from_access_channel(settings):
+    store = Store(settings.home)
+    routed = response(
+        store,
+        source="eva_sqlite",
+        model="cog:aig:lmstudio:qwen-local+lmstudio/c1/act1",
+        attrs={"provider": "copilot-acp"},
+    )
+    direct = response(
+        store,
+        source="eva_sqlite",
+        model="aig:gpt-direct+openai-direct+local-web-search",
+        attrs={"provider": "copilot-acp"},
+    )
+    opaque = response(
+        store,
+        source="eva_sqlite",
+        model="aig:custom-model",
+        attrs={"provider": "copilot-acp"},
+    )
+
+    assert model_of(routed) == "qwen-local"
+    assert provider_of(routed) == "local"
+    assert model_of(direct) == "gpt-direct"
+    assert provider_of(direct) == "openai"
+    assert provider_of(opaque) == "unknown"
+    rows = Monitoring(store).report(MonitoringQuery())["models"]
+    assert {(row["model"], row["provider"], row["access"]) for row in rows} == {
+        ("qwen-local", "local", "Copilot ACP"),
+        ("gpt-direct", "openai", "Copilot ACP"),
+        ("custom-model", "unknown", "Copilot ACP"),
+    }
 
 
 def test_native_revisions_recovered_payloads_and_sdk_receipts_do_not_double_count(settings):
