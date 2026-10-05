@@ -13,8 +13,10 @@ from uuid import UUID
 import httpx
 import uvicorn
 
+from sitrails import __version__
 from sitrails.config import Settings
 from sitrails.storage import SCHEMA_VERSION
+from sitrails.updater import UpdateError, update
 
 
 def doctor(settings: Settings) -> bool:
@@ -81,7 +83,18 @@ def doctor(settings: Settings) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sitrails - local-first AI provenance")
     parser.add_argument("--port", type=int, help="Local service port (default 7400)")
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.set_defaults(
+        upstream=None,
+        home=None,
+        copilot_sessions=None,
+        passive_only=False,
+        metadata_only=False,
+        no_eva=False,
+        no_lmstudio=False,
+        no_discovery=False,
+    )
+    commands = parser.add_subparsers(dest="command")
     start = commands.add_parser("start", help="Run the local recorder; Ctrl-C to stop")
     start.add_argument("--upstream", help="OpenAI-compatible upstream base URL")
     start.add_argument("--home", type=Path, help="Private recorder data directory")
@@ -107,6 +120,11 @@ def main() -> None:
     commands.add_parser("status", help="Show recording state")
     commands.add_parser("open", help="Open the local GUI")
     commands.add_parser("doctor", help="Check storage and upstream reachability")
+    commands.add_parser("version", help="Show the installed version")
+    update_command = commands.add_parser("update", help="Install the latest stable release")
+    update_command.add_argument(
+        "--check", action="store_true", help="Check for a release without installing it"
+    )
     trails = commands.add_parser("trails", help="List recent Trails")
     trails.add_argument("--query", default="")
     trails.add_argument("--limit", type=int, default=50)
@@ -131,6 +149,8 @@ def main() -> None:
             command.add_argument("--limit", type=int, default=100)
             command.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
+    if args.command is None:
+        args.command = "start"
     try:
         if args.command == "copilot-paths":
             from sitrails.collector import discover_directories
@@ -142,6 +162,12 @@ def main() -> None:
                 print(
                     "No session directories found. Provide a custom path with --copilot-sessions."
                 )
+            return
+        if args.command == "version":
+            print(f"Sitrails {__version__}")
+            return
+        if args.command == "update":
+            update(check_only=args.check)
             return
         settings = Settings.from_env()
         if args.port is not None:
@@ -240,6 +266,9 @@ def main() -> None:
                 )
                 sys.exit(1)
             print(json.dumps(response.json(), indent=2, ensure_ascii=True))
+    except UpdateError as exc:
+        print(f"Sitrails: update failed ({exc})", file=sys.stderr)
+        sys.exit(1)
     except ValueError as exc:
         print(f"Sitrails: {exc}", file=sys.stderr)
         sys.exit(1)

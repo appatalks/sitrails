@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+
+import httpx
+
+from sitrails import __version__
+
+RELEASES_URL = "https://api.github.com/repos/appatalks/sitrails/releases/latest"
+SOURCE_URL = "git+https://github.com/appatalks/sitrails.git"
+SEMVER = re.compile(r"^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+
+
+class UpdateError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    version: tuple[int, int, int]
+
+
+def parse_version(value: str) -> tuple[int, int, int]:
+    match = SEMVER.fullmatch(value)
+    if match is None:
+        raise UpdateError(f"unsupported release version: {value}")
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
+
+
+def latest_release(client: httpx.Client) -> Release:
+    try:
+        response = client.get(
+            RELEASES_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"sitrails/{__version__}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        response.raise_for_status()
+        payload: object = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise UpdateError("could not check GitHub for a stable release") from exc
+    if not isinstance(payload, dict):
+        raise UpdateError("GitHub returned an invalid release response")
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str):
+        raise UpdateError("GitHub's latest release has no valid tag")
+    version = parse_version(tag)
+    if tag != f"v{'.'.join(str(part) for part in version)}":
+        raise UpdateError("the latest release tag is not in vMAJOR.MINOR.PATCH format")
+    return Release(tag=tag, version=version)
+
+
+def install_release(release: Release) -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        raise UpdateError("uv is required to update Sitrails")
+    result = subprocess.run(
+        [uv, "tool", "install", "--force", f"{SOURCE_URL}@{release.tag}"],
+        check=False,
+    )
+    if result.returncode != 0:
+        raise UpdateError("uv could not install the release")
+
+
+def update(check_only: bool = False) -> None:
+    with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+        release = latest_release(client)
+    current = parse_version(__version__)
+    if release.version <= current:
+        print(f"Sitrails {__version__} is up to date.")
+        return
+    if check_only:
+        print(f"Sitrails {release.tag[1:]} is available (installed: {__version__}).")
+        return
+    print(f"Updating Sitrails {__version__} to {release.tag[1:]}...")
+    install_release(release)
+    print(f"Updated to Sitrails {release.tag[1:]}. Restart Sitrails to use it.")

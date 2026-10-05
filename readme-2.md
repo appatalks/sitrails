@@ -33,13 +33,18 @@ proof of execution.
 
 ## Quick start: passive Copilot capture
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
+temporary run:
 
 ```sh
-git clone https://github.com/appatalks/sitrails.git
-cd sitrails
-uv sync --locked
-uv run sitrails start
+uvx --from git+https://github.com/appatalks/sitrails.git sitrails
+```
+
+Or install the `sitrails` command permanently:
+
+```sh
+uv tool install git+https://github.com/appatalks/sitrails.git
+sitrails
 ```
 
 Open **http://127.0.0.1:7400** and **keep using Copilot normally**. No client
@@ -99,7 +104,7 @@ or configured proxy.
 ## Optional model proxy
 
 ```sh
-uv run sitrails start --upstream http://127.0.0.1:1234/v1
+sitrails start --upstream http://127.0.0.1:1234/v1
 ```
 
 Open **http://127.0.0.1:7400**. Point your application's OpenAI base URL at
@@ -255,15 +260,18 @@ instead of silently truncating totals. `/api/monitoring` accepts `after`, `befor
 ## Command-line and API reference
 
 ```sh
-uv run sitrails status
-uv run sitrails trails --query 'model:my-model status:ok'
-uv run sitrails trails --source eva_sqlite --type activity --sort name --order asc
-uv run sitrails trails --after=-15m --before=now
-uv run sitrails inspect TRAIL_UUID
-uv run sitrails inspect TRAIL_UUID --offset 100 --limit 100
-uv run sitrails export TRAIL_UUID > trail.json
-uv run sitrails open
-uv run sitrails doctor
+sitrails status
+sitrails trails --query 'model:my-model status:ok'
+sitrails trails --source eva_sqlite --type activity --sort name --order asc
+sitrails trails --after=-15m --before=now
+sitrails inspect TRAIL_UUID
+sitrails inspect TRAIL_UUID --offset 100 --limit 100
+sitrails export TRAIL_UUID > trail.json
+sitrails open
+sitrails doctor
+sitrails version
+sitrails update --check
+sitrails update
 ```
 
 The list API accepts `sort`, `order`, `source`, `status`, `trail_type`, `model`,
@@ -275,10 +283,16 @@ Time-window API fields are `after` and `before`. Focused event retrieval support
 and `order=time`. `/api/trails/{id}/turns` returns bounded navigation groups.
 `GET` / `PUT /api/settings` reads/applies validated local preferences.
 
-`start` runs in the foreground: Ctrl-C stops it. There is intentionally no daemon
-or ambiguous `stop` command. `doctor` checks storage, database integrity, and
-upstream reachability; a missing upstream is diagnosed, never simulated.
-In passive-only mode, `doctor` does not require or contact a model server.
+Running `sitrails` with no subcommand is equivalent to `sitrails start`. It runs
+in the foreground: Ctrl-C stops it. There is intentionally no daemon or ambiguous
+`stop` command. `doctor` checks storage, database integrity, and upstream
+reachability; a missing upstream is diagnosed, never simulated. In passive-only
+mode, `doctor` does not require or contact a model server.
+
+`update --check` explicitly contacts the GitHub Releases API and reports the
+latest stable release without changing the installation. `update` installs that
+release through `uv tool install`; it never updates silently in the background.
+The updater accepts only stable `vMAJOR.MINOR.PATCH` release tags.
 
 ## Configuration and privacy
 
@@ -323,6 +337,13 @@ Back up or delete the private data directory only while the recorder is stopped.
 Exports contain redacted but potentially sensitive evidence.
 
 ## Development and architecture
+
+Sitrails follows [Semantic Versioning](https://semver.org/). Before 1.0, minor
+versions may include breaking changes and patch versions remain backward
+compatible. Releases use stable `vMAJOR.MINOR.PATCH` tags. To release, update
+`__version__` in `src/sitrails/__init__.py`, commit the change, and push the
+matching tag. The release workflow verifies the tag, runs validation, builds
+the distributions, and publishes the GitHub release used by `sitrails update`.
 
 ```sh
 uv sync --locked

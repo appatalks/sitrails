@@ -8,8 +8,10 @@ from dataclasses import replace
 import httpx
 from network import serve
 
+from sitrails import __version__
 from sitrails.app import create_app
-from sitrails.cli import doctor
+from sitrails.cli import doctor, main
+from sitrails.updater import Release, UpdateError, install_release, latest_release
 
 
 def cli(base, *args):
@@ -20,6 +22,83 @@ def cli(base, *args):
         text=True,
         timeout=10,
     )
+
+
+def test_bare_command_starts_recorder(settings, monkeypatch, capsys):
+    app = object()
+    started = {}
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.app.create_app", lambda configured: app)
+    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda target, **kwargs: started.update(
+        target=target, **kwargs
+    ))
+    monkeypatch.setattr(sys, "argv", ["sitrails"])
+
+    main()
+
+    assert started["target"] is app
+    assert started["host"] == "127.0.0.1"
+    assert started["port"] == settings.port
+    assert "Sitrails: http://127.0.0.1" in capsys.readouterr().out
+
+
+def test_version_and_update_commands(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["sitrails", "version"])
+    main()
+    assert capsys.readouterr().out.strip() == f"Sitrails {__version__}"
+
+    called = []
+    monkeypatch.setattr("sitrails.cli.update", lambda check_only: called.append(check_only))
+    monkeypatch.setattr(sys, "argv", ["sitrails", "update", "--check"])
+    main()
+    assert called == [True]
+
+
+def test_latest_release_requires_stable_semver_tag():
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"tag_name": "v0.2.0"})
+        )
+    ) as client:
+        assert latest_release(client) == Release("v0.2.0", (0, 2, 0))
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"tag_name": "latest"})
+        )
+    ) as client:
+        try:
+            latest_release(client)
+        except UpdateError as exc:
+            assert "unsupported release version" in str(exc)
+        else:
+            raise AssertionError("invalid release tag was accepted")
+
+
+def test_install_release_uses_uv_tool(monkeypatch):
+    commands = []
+    monkeypatch.setattr("sitrails.updater.shutil.which", lambda name: "/usr/bin/uv")
+    monkeypatch.setattr(
+        "sitrails.updater.subprocess.run",
+        lambda command, check: commands.append((command, check)) or subprocess.CompletedProcess(
+            command, 0
+        ),
+    )
+
+    install_release(Release("v0.2.0", (0, 2, 0)))
+
+    assert commands == [
+        (
+            [
+                "/usr/bin/uv",
+                "tool",
+                "install",
+                "--force",
+                "git+https://github.com/appatalks/sitrails.git@v0.2.0",
+            ],
+            False,
+        )
+    ]
 
 
 def test_cli_workflows_against_live_recorder(settings):

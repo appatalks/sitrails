@@ -40,17 +40,22 @@ coverage varies by source, and Sitrails makes missing evidence visible.
 
 ## Get started
 
-Install [Python 3.11+](https://www.python.org/downloads/) and
-[uv](https://docs.astral.sh/uv/), then:
+Install [uv](https://docs.astral.sh/uv/), then run Sitrails directly:
 
 ```sh
-git clone https://github.com/appatalks/sitrails.git
-cd sitrails
-uv sync --locked
-uv run sitrails start
+uvx --from git+https://github.com/appatalks/sitrails.git sitrails
+```
+
+For a permanent command, install it once and then run it:
+
+```sh
+uv tool install git+https://github.com/appatalks/sitrails.git
+sitrails
 ```
 
 Open **http://127.0.0.1:7400** and continue using your AI tools normally.
+Permanent installs can be updated to the latest stable release with
+`sitrails update`.
 
 For setup options, supported capture paths, configuration, and troubleshooting,
 see the [technical guide](readme-2.md).
