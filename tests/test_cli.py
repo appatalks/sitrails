@@ -94,7 +94,7 @@ def test_install_release_uses_uv_tool(monkeypatch):
                 "tool",
                 "install",
                 "--force",
-                "git+https://github.com/appatalks/sitrails.git@v0.2.0",
+                "https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz",
             ],
             False,
         )

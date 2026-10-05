@@ -43,13 +43,13 @@ coverage varies by source, and Sitrails makes missing evidence visible.
 Install [uv](https://docs.astral.sh/uv/), then run Sitrails directly:
 
 ```sh
-uvx --from git+https://github.com/appatalks/sitrails.git sitrails
+uvx --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
 ```
 
 For a permanent command, install it once and then run it:
 
 ```sh
-uv tool install git+https://github.com/appatalks/sitrails.git
+uv tool install https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 sitrails
 ```
 

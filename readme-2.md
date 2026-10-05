@@ -37,13 +37,13 @@ Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
 temporary run:
 
 ```sh
-uvx --from git+https://github.com/appatalks/sitrails.git sitrails
+uvx --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
 ```
 
 Or install the `sitrails` command permanently:
 
 ```sh
-uv tool install git+https://github.com/appatalks/sitrails.git
+uv tool install https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 sitrails
 ```
 
@@ -292,7 +292,8 @@ mode, `doctor` does not require or contact a model server.
 `update --check` explicitly contacts the GitHub Releases API and reports the
 latest stable release without changing the installation. `update` installs that
 release through `uv tool install`; it never updates silently in the background.
-The updater accepts only stable `vMAJOR.MINOR.PATCH` release tags.
+The updater accepts only stable `vMAJOR.MINOR.PATCH` release tags and installs
+from GitHub source archives, avoiding Git object-format compatibility issues.
 
 ## Configuration and privacy
 

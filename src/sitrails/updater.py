@@ -10,7 +10,7 @@ import httpx
 from sitrails import __version__
 
 RELEASES_URL = "https://api.github.com/repos/appatalks/sitrails/releases/latest"
-SOURCE_URL = "git+https://github.com/appatalks/sitrails.git"
+SOURCE_URL = "https://github.com/appatalks/sitrails/archive/refs/tags/{tag}.tar.gz"
 SEMVER = re.compile(r"^(?:v)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
 
@@ -62,7 +62,7 @@ def install_release(release: Release) -> None:
     if uv is None:
         raise UpdateError("uv is required to update Sitrails")
     result = subprocess.run(
-        [uv, "tool", "install", "--force", f"{SOURCE_URL}@{release.tag}"],
+        [uv, "tool", "install", "--force", SOURCE_URL.format(tag=release.tag)],
         check=False,
     )
     if result.returncode != 0:
