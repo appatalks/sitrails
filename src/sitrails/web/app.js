@@ -89,6 +89,7 @@ async function switchSection(section) {
 }
 async function refreshStatus() {
   const status = await api("/api/status");
+  $("app-version").textContent = status.version;
   const active = [];
   if (status.proxy_enabled) active.push("Model proxy");
   if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");

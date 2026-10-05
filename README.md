@@ -43,13 +43,13 @@ coverage varies by source, and Sitrails makes missing evidence visible.
 Install [uv](https://docs.astral.sh/uv/), then run Sitrails directly:
 
 ```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
+uvx --refresh --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
 ```
 
 For a permanent command, install it once and then run it:
 
 ```sh
-uv tool install https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
+uv tool install --force --refresh https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 sitrails
 ```
 
@@ -71,7 +71,7 @@ Read the [privacy guide](docs/PRIVACY.md) and
 
 ## Built in the open
 
-Sitrails is an **early v0.1 release**. Contributions, bug reports, and feedback
+Sitrails is an **early v0.2 release**. Contributions, bug reports, and feedback
 are welcome.
 
 [Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)

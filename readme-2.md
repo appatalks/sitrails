@@ -37,13 +37,13 @@ Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
 temporary run:
 
 ```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
+uvx --refresh --from https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz sitrails
 ```
 
 Or install the `sitrails` command permanently:
 
 ```sh
-uv tool install https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
+uv tool install --force --refresh https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 sitrails
 ```
 
