@@ -282,6 +282,8 @@ Time-window API fields are `after` and `before`. Focused event retrieval support
 `q`, `lane`, `status`, `turn`, `after`, `before`, `at`, `locate`, `include_details`,
 and `order=time`. `/api/trails/{id}/turns` returns bounded navigation groups.
 `GET` / `PUT /api/settings` reads/applies validated local preferences.
+Display settings include light, dark, and system-matched themes. The selected
+theme is stored locally with the other workspace preferences.
 
 Running `sitrails` with no subcommand is equivalent to `sitrails start`. It runs
 in the foreground: Ctrl-C stops it. There is intentionally no daemon or ambiguous

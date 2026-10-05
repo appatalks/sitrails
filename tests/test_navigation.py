@@ -131,6 +131,7 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
             values.update(
                 refresh_seconds=0,
                 timezone="utc",
+                theme="dark",
                 event_page_size=50,
                 default_window="-36w",
                 copilot_enabled=False,
@@ -160,6 +161,7 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
         ) as client:
             persisted = (await client.get("/api/settings")).json()["preferences"]
             assert persisted["timezone"] == "utc" and persisted["refresh_seconds"] == 0
+            assert persisted["theme"] == "dark"
             assert persisted["default_window"] == "-36w"
 
 

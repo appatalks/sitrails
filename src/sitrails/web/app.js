@@ -10,6 +10,14 @@ const state = {
   inspectGeneration: 0, contextAllTime: false, timer: null, settings: null, signature: "",
   section: "trails",
 };
+const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(theme = "system") {
+  document.documentElement.dataset.theme = theme === "system" ? (themeMedia.matches ? "dark" : "light") : theme;
+}
+themeMedia.addEventListener("change", () => {
+  if (!state.settings || prefs().theme === "system") applyTheme("system");
+});
+applyTheme();
 function node(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -367,7 +375,8 @@ async function showSettings() {
     $(id).checked = preferences[key]; $(id).disabled = !state.settings.capabilities[key];
   }
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
-  $("setting-timezone").value = preferences.timezone; $("setting-view").value = preferences.default_view;
+  $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
+  $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
   $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"}`;
   $("settings-error").hidden = true; $("settings-dialog").showModal();
@@ -396,16 +405,18 @@ $("event-time-form").addEventListener("submit", (event) => {event.preventDefault
 for (const view of ["timeline", "graph"]) bind(`${view}-tab`, () => {state.view = view; state.signature = ""; state.eventOffset = 0; return loadFocus();});
 bind("back-trail", async () => {const previous = state.history.pop(); if (previous) {await selectTrail(previous.id, false); state.turn = previous.turn; state.eventOffset = previous.offset; await loadFocus();}});
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
-bind("settings-open", showSettings); bind("settings-close", () => $("settings-dialog").close());
+bind("settings-open", showSettings); bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
+$("setting-theme").addEventListener("change", () => applyTheme($("setting-theme").value));
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
     eva_enabled: $("setting-eva").checked, lmstudio_enabled: $("setting-lmstudio").checked,
     refresh_seconds: Number($("setting-refresh").value), event_page_size: Number($("setting-page-size").value),
-    timezone: $("setting-timezone").value, default_view: $("setting-view").value,
+    timezone: $("setting-timezone").value, theme: $("setting-theme").value,
+    default_view: $("setting-view").value,
     default_window: $("setting-window").value.trim(), show_details: $("setting-details").checked,
   };
   try {
@@ -414,6 +425,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     const preservedTimes = ["window-start", "window-end", "event-time"].map((id) => [id, inputTime($(id).value)]);
     state.settings = await api("/api/settings", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify(preferences)});
     state.eventOffset = 0; state.view = prefs().default_view; state.signature = "";
+    applyTheme(prefs().theme);
     $("show-details").checked = prefs().show_details; scheduleRefresh(); $("settings-dialog").close();
     if (previousZone !== prefs().timezone) preservedTimes.forEach(([id, value]) => {$(id).value = displayTimeInput(value);});
     if (previousWindow !== prefs().default_window) {
@@ -426,6 +438,7 @@ $("settings-form").addEventListener("submit", async (event) => {
 });
 try {
   state.settings = await api("/api/settings"); state.view = prefs().default_view;
+  applyTheme(prefs().theme);
   $("relative-window").value = prefs().default_window; $("show-details").checked = prefs().show_details;
   mobilePanel("trails"); await refresh(); scheduleRefresh();
   $("nav-monitoring").disabled = false; $("section-select").disabled = false;

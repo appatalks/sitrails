@@ -70,6 +70,8 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 page.locator("#setting-page-size").select_option("50")
                 page.locator("#setting-refresh").select_option("0")
                 page.locator("#setting-timezone").select_option("utc")
+                page.locator("#setting-theme").select_option("dark")
+                assert page.locator("html").get_attribute("data-theme") == "dark"
                 page.locator("#setting-view").select_option("timeline")
                 page.locator("#setting-window").fill("-24h")
                 page.locator("#setting-payloads").uncheck()
@@ -82,6 +84,8 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 assert page.locator("#setting-page-size").input_value() == "50"
                 assert page.locator("#setting-refresh").input_value() == "0"
                 assert page.locator("#setting-timezone").input_value() == "utc"
+                assert page.locator("#setting-theme").input_value() == "dark"
+                assert page.locator("html").get_attribute("data-theme") == "dark"
                 assert page.locator("#setting-window").input_value() == "-24h"
                 page.locator("#settings-close").click()
                 page.set_viewport_size({"width": 390, "height": 844})

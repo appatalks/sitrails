@@ -144,6 +144,7 @@ class UserPreferences(StrictModel):
     refresh_seconds: Literal[0, 5, 10, 30] = 5
     event_page_size: Literal[25, 50, 100] = 25
     timezone: Literal["local", "utc"] = "local"
+    theme: Literal["system", "light", "dark"] = "system"
     default_view: Literal["timeline", "graph"] = "timeline"
     show_details: bool = Field(default=False, strict=True)
     default_window: str = Field(default="", max_length=20)
