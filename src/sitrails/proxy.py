@@ -194,7 +194,16 @@ class Recorder:
                 logger.error("Request recording failed (%s)", type(exc).__name__)
                 event = None
                 raise HTTPException(503, "Unable to persist request; not forwarded") from None
-            self.agent_glass.start(event, parsed)
+            agent_header = request.headers.get("x-sitrails-agent")
+            trail_header = request.headers.get("x-sitrails-trail-id")
+            group_key = (
+                f"agent:{agent_header}"
+                if agent_header
+                else f"trail:{trail_id}"
+                if trail_header
+                else None
+            )
+            self.agent_glass.start(event, parsed, group_key)
             headers = {"content-type": "application/json", "accept-encoding": "identity"}
             for name in (
                 "authorization",

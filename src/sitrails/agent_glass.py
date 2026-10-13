@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -61,7 +61,10 @@ class GlassSession:
     model: str
     path: str
     started_at: str
+    group_key: str | None = None
     status: Status = "active"
+    active_requests: int = 0
+    last_activity: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_seq: int = 0
     truncated: bool = False
     byte_count: int = 0
@@ -73,21 +76,31 @@ class AgentGlass:
         self.capture_content = capture_content
         self.max_session_bytes = max_session_bytes
         self.sessions: dict[UUID, GlassSession] = {}
+        self.request_sessions: dict[UUID, UUID] = {}
         self.cursor = 0
 
     def configure(self, capture_content: bool) -> None:
         self.capture_content = capture_content
 
-    def start(self, event: Event, payload: JsonValue) -> None:
-        session = GlassSession(
-            session_id=event.event_id,
-            trail_id=event.trail_id,
-            agent=str(event.attributes.get("agent", "Unidentified client")),
-            model=event.actor.name,
-            path=str(event.attributes.get("path", "")),
-            started_at=event.timestamp.isoformat(),
-        )
-        self.sessions[event.event_id] = session
+    def start(self, event: Event, payload: JsonValue, group_key: str | None = None) -> None:
+        agent = str(event.attributes.get("agent", "Unidentified client"))
+        path = str(event.attributes.get("path", ""))
+        session = self._matching_session(group_key, agent, event.actor.name, path)
+        if session is None:
+            session = GlassSession(
+                session_id=event.event_id,
+                trail_id=event.trail_id,
+                agent=agent,
+                model=event.actor.name,
+                path=path,
+                started_at=event.timestamp.isoformat(),
+                group_key=group_key,
+            )
+            self.sessions[event.event_id] = session
+        session.active_requests += 1
+        session.status = "active"
+        session.last_activity = datetime.now(UTC)
+        self.request_sessions[event.event_id] = session.session_id
         self._append(
             session,
             "request",
@@ -95,8 +108,8 @@ class AgentGlass:
         )
         self._trim_sessions()
 
-    def delta(self, session_id: UUID, payload: JsonValue) -> None:
-        session = self.sessions.get(session_id)
+    def delta(self, request_id: UUID, payload: JsonValue) -> None:
+        session = self._request_session(request_id)
         if session is None:
             return
         self._append(
@@ -107,19 +120,51 @@ class AgentGlass:
 
     def complete(
         self,
-        session_id: UUID,
+        request_id: UUID,
         status: Status,
         payload: JsonValue,
         streamed: bool,
     ) -> None:
-        session = self.sessions.get(session_id)
+        session = self._request_session(request_id)
         if session is None:
             return
-        session.status = status
+        self.request_sessions.pop(request_id, None)
+        session.active_requests = max(0, session.active_requests - 1)
+        session.status = "active" if session.active_requests else status
+        session.last_activity = datetime.now(UTC)
         content = None
         if self.capture_content and not streamed and payload is not None:
             content = sanitize(payload, omit_reasoning=False).value
         self._append(session, "complete", content)
+
+    def _request_session(self, request_id: UUID) -> GlassSession | None:
+        session_id = self.request_sessions.get(request_id)
+        return self.sessions.get(session_id) if session_id is not None else None
+
+    def _matching_session(
+        self,
+        group_key: str | None,
+        agent: str,
+        model: str,
+        path: str,
+    ) -> GlassSession | None:
+        sessions = reversed(self.sessions.values())
+        if group_key is not None:
+            return next((session for session in sessions if session.group_key == group_key), None)
+        cutoff = datetime.now(UTC) - timedelta(minutes=15)
+        return next(
+            (
+                session
+                for session in sessions
+                if session.group_key is None
+                and session.active_requests == 0
+                and session.agent == agent
+                and session.model == model
+                and session.path == path
+                and session.last_activity >= cutoff
+            ),
+            None,
+        )
 
     def snapshot(self, since: int = 0, item_limit: int = 300) -> dict[str, JsonValue]:
         changed: list[JsonValue] = []

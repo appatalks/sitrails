@@ -185,6 +185,29 @@ async def test_stream_bytes_passthrough_secrets_usage_and_tools(settings):
     await use_app(settings, httpx.MockTransport(upstream), callback)
 
 
+async def test_agent_glass_reuses_pane_for_sequential_requests(settings):
+    async def upstream(request):
+        return httpx.Response(
+            200,
+            json={
+                "model": "local-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    async def callback(client, app):
+        first = await client.post("/v1/chat/completions", json=BODY)
+        second = await client.post("/v1/chat/completions", json=BODY)
+        assert first.is_success and second.is_success
+        glass = (await client.get("/api/agent-glass")).json()
+        assert len(glass["sessions"]) == 1
+        items = glass["sessions"][0]["items"]
+        assert [item["kind"] for item in items].count("request") == 2
+        assert [item["kind"] for item in items].count("complete") == 2
+
+    await use_app(settings, httpx.MockTransport(upstream), callback)
+
+
 @pytest.mark.parametrize("code", [400, 401, 429, 500])
 async def test_upstream_http_errors_unchanged(settings, code):
     raw = b'{"error":{"message":"rate limited","password":"synthetic-error-secret"}}'

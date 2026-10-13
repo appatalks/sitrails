@@ -17,7 +17,16 @@ export function createAgentGlass({api, node}) {
   }
 
   function transcript() {
+    return {turns: []};
+  }
+
+  function turn() {
     return {context: [], input: [], descriptions: [], reasoning: "", response: "", tools: {}, errors: []};
+  }
+
+  function currentTurn(target) {
+    if (!target.turns.length) target.turns.push(turn());
+    return target.turns[target.turns.length - 1];
   }
 
   function appendTool(target, call, fallback) {
@@ -57,33 +66,33 @@ export function createAgentGlass({api, node}) {
     for (const item of items) {
       const payload = item.payload;
       if (item.kind === "request" && payload && typeof payload === "object") {
+        const active = turn();
+        target.turns.push(active);
         if (Array.isArray(payload.messages)) {
-          target.context = [];
-          target.input = [];
-          for (const message of payload.messages) {
+          const lastUser = payload.messages.findLastIndex((message) => message?.role === "user");
+          payload.messages.forEach((message, index) => {
             const content = text(message?.content);
-            if (!content) continue;
-            if (message?.role === "user") target.input.push(content);
-            else target.context.push(content);
-          }
+            if (!content) return;
+            if (index === lastUser) active.input.push(content);
+            else active.context.push(content);
+          });
         } else {
           const input = text(payload.prompt) || text(payload.input);
-          if (input) target.input = [input];
+          if (input) active.input = [input];
         }
         const context = text(payload.context) || text(payload.instructions);
-        if (context) target.context.push(context);
-        target.descriptions = [];
+        if (context) active.context.push(context);
         if (Array.isArray(payload.tools)) {
           for (const tool of payload.tools) {
             const definition = tool?.function && typeof tool.function === "object" ? tool.function : tool;
             if (!definition || typeof definition !== "object") continue;
             const name = typeof definition.name === "string" ? definition.name : "";
             const description = typeof definition.description === "string" ? definition.description : "";
-            if (name || description) target.descriptions.push([name, description].filter(Boolean).join(" — "));
+            if (name || description) active.descriptions.push([name, description].filter(Boolean).join(" — "));
           }
         }
       } else if (item.kind === "stream" || item.kind === "complete") {
-        consumePayload(target, payload);
+        consumePayload(currentTurn(target), payload);
       }
     }
   }
@@ -103,12 +112,16 @@ export function createAgentGlass({api, node}) {
   function renderTranscript(session) {
     const live = node("div", undefined, "glass-stream");
     const output = session.transcript;
-    if (output.context.length) live.append(section("context", output.context.join("\n\n"), "glass-context"));
-    if (output.input.length) live.append(section("input", output.input.join("\n\n"), "glass-input"));
-    if (output.descriptions.length) live.append(section("descriptions", output.descriptions.join("\n"), "glass-descriptions"));
-    if (output.reasoning) live.append(section("thoughts", output.reasoning, "glass-thinking"));
-    if (output.response) live.append(section("output", output.response, "glass-response"));
-    output.errors.forEach((message) => live.append(section("output", message, "glass-error-entry")));
+    output.turns.slice(-20).forEach((languageTurn) => {
+      const turnElement = node("div", undefined, "glass-turn");
+      if (languageTurn.context.length) turnElement.append(section("context", languageTurn.context.join("\n\n"), "glass-context"));
+      if (languageTurn.input.length) turnElement.append(section("input", languageTurn.input.join("\n\n"), "glass-input"));
+      if (languageTurn.descriptions.length) turnElement.append(section("descriptions", languageTurn.descriptions.join("\n"), "glass-descriptions"));
+      if (languageTurn.reasoning) turnElement.append(section("thoughts", languageTurn.reasoning, "glass-thinking"));
+      if (languageTurn.response) turnElement.append(section("output", languageTurn.response, "glass-response"));
+      languageTurn.errors.forEach((message) => turnElement.append(section("output", message, "glass-error-entry")));
+      if (turnElement.children.length) live.append(turnElement);
+    });
     if (!live.children.length) live.append(node("p", "> waiting for language stream_", "glass-waiting"));
     return live;
   }

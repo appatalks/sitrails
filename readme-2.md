@@ -148,6 +148,10 @@ The default presentation uses dark terminal-style panes and intentionally hides
 transport metadata, model IDs, paths, status labels, timestamps, token totals,
 and raw event envelopes. It shows only language-bearing context/instructions,
 user input, tool descriptions, engine-reported thoughts, and model output.
+Sequential requests from the same agent/model/path continue as turns in one
+pane for up to 15 minutes. Concurrent unidentified requests remain separate.
+For deterministic grouping across model changes or concurrency, clients should
+send a stable `X-Sitrails-Agent` or `X-Sitrails-Trail-ID` header.
 
 The live buffer is bounded and exists only in memory. **Save JSONL** downloads
 one buffered session through the browser; no extra server-side log file is
