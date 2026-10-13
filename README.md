@@ -60,6 +60,45 @@ Permanent installs can be updated to the latest stable release with
 For setup options, supported capture paths, configuration, and troubleshooting,
 see the [technical guide](readme-2.md).
 
+## Route Strata through Agent Glass
+
+Start Strata first and confirm its OpenAI-compatible endpoint is available at
+`http://127.0.0.1:8080/v1`. Then start Sitrails with Strata as its fixed
+upstream:
+
+```sh
+sitrails start --upstream http://127.0.0.1:8080/v1
+```
+
+Open the Sitrails interface at **http://127.0.0.1:7400**, then configure your
+agent or chat application to use this OpenAI-compatible base URL:
+
+```text
+http://127.0.0.1:7400/v1
+```
+
+For clients that require the full chat-completions URL, use:
+
+```text
+http://127.0.0.1:7400/v1/chat/completions
+```
+
+Traffic then follows this local path:
+
+```text
+AI client -> Sitrails :7400 -> Strata :8080
+```
+
+Open the **Agent Glass** tab to watch sanitized language-bearing context,
+inputs, tool descriptions, engine-reported thoughts, and output as Strata
+streams them. Keep the Sitrails terminal running while the client is active;
+press `Ctrl+C` to stop it.
+
+For stable names and conversation grouping, clients may send
+`X-Sitrails-Agent` or `X-Sitrails-Trail-ID`. See the
+[proxy and Agent Glass reference](readme-2.md#optional-model-proxy) for request
+examples, privacy boundaries, and other local engines.
+
 ## Your data. Your workstation.
 
 Sitrails runs locally and redacts recognized secrets before storing evidence.
