@@ -1,5 +1,6 @@
 export function createAgentGlass({api, node}) {
   const sessions = new Map();
+  const scrollStates = new Map();
   let cursor = 0;
   let timer = null;
   let running = false;
@@ -126,29 +127,62 @@ export function createAgentGlass({api, node}) {
     return live;
   }
 
+  function rememberScrollPositions() {
+    document.querySelectorAll(".glass-pane[data-session-id]").forEach((pane) => {
+      const stream = pane.querySelector(".glass-stream");
+      if (!stream) return;
+      const previous = scrollStates.get(pane.dataset.sessionId);
+      scrollStates.set(pane.dataset.sessionId, {
+        top: stream.scrollTop,
+        follow: previous?.follow !== false && stream.scrollHeight - stream.clientHeight - stream.scrollTop < 32,
+      });
+    });
+  }
+
   function render() {
     const grid = document.getElementById("glass-grid");
     const empty = document.getElementById("glass-empty");
     const ordered = [...sessions.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+    rememberScrollPositions();
     empty.hidden = ordered.length > 0;
     grid.replaceChildren();
     ordered.forEach((session, index) => {
       const pane = node("section", undefined, "glass-pane");
       pane.dataset.status = session.status;
+      pane.dataset.sessionId = session.session_id;
       const header = node("header");
       const identity = node("div");
       const label = session.agent === "Unidentified client" ? `agent-${String(index + 1).padStart(2, "0")}` : session.agent;
       identity.append(node("span", "●", "glass-terminal-dot"), node("h3", label));
+      const controls = node("div", undefined, "glass-controls");
+      const followButton = node("button", "follow output", "glass-follow");
+      followButton.type = "button";
       const saveButton = node("button", "save log", "glass-save");
       saveButton.type = "button";
       saveButton.setAttribute("aria-label", "Save JSONL");
       saveButton.addEventListener("click", () => save(session));
-      header.append(identity, saveButton);
+      controls.append(followButton, saveButton);
+      header.append(identity, controls);
       const stream = renderTranscript(session);
       pane.append(header);
       pane.append(stream);
       grid.append(pane);
-      stream.scrollTop = stream.scrollHeight;
+      const scrollState = scrollStates.get(session.session_id) || {top: 0, follow: true};
+      followButton.hidden = scrollState.follow;
+      stream.scrollTop = scrollState.follow ? stream.scrollHeight : scrollState.top;
+      stream.addEventListener("scroll", () => {
+        scrollState.top = stream.scrollTop;
+        scrollState.follow = stream.scrollHeight - stream.clientHeight - stream.scrollTop < 32;
+        followButton.hidden = scrollState.follow;
+        scrollStates.set(session.session_id, scrollState);
+      });
+      followButton.addEventListener("click", () => {
+        scrollState.follow = true;
+        stream.scrollTop = stream.scrollHeight;
+        scrollState.top = stream.scrollTop;
+        followButton.hidden = true;
+        scrollStates.set(session.session_id, scrollState);
+      });
     });
     document.getElementById("glass-count").textContent = `${ordered.filter((item) => item.status === "active").length} live · ${ordered.length} buffered`;
   }
@@ -173,7 +207,7 @@ export function createAgentGlass({api, node}) {
       document.getElementById("glass-policy").textContent = result.capture_content
         ? "Sanitized live payloads are visible. Engine-returned reasoning is labeled as observed output and is not added to durable Trail storage."
         : "Metadata-only mode is active. Enable payload persistence in Settings to view live content.";
-      render();
+      if (result.sessions.length) render();
       document.getElementById("glass-error").hidden = true;
     } catch (error) {
       document.getElementById("glass-error").textContent = error.message;
@@ -195,7 +229,12 @@ export function createAgentGlass({api, node}) {
   }
 
   document.getElementById("glass-clear").addEventListener("click", () => {
-    for (const [id, session] of sessions) if (session.status !== "active") sessions.delete(id);
+    for (const [id, session] of sessions) {
+      if (session.status !== "active") {
+        sessions.delete(id);
+        scrollStates.delete(id);
+      }
+    }
     render();
   });
 

@@ -110,6 +110,35 @@ def test_gui_critical_path_and_xss(settings, request):
                 )
                 expect(page.locator(".glass-response")).to_contain_text("Observed output")
                 expect(page.locator(".glass-pane")).not_to_contain_text("fixture-model")
+                stream = page.locator(".glass-stream")
+                stream.evaluate(
+                    """(element) => {
+                        element.style.height = '80px';
+                        element.scrollTop = 0;
+                        element.dispatchEvent(new Event('scroll'));
+                    }"""
+                )
+                expect(page.get_by_role("button", name="follow output")).to_be_visible()
+                page.wait_for_timeout(700)
+                assert stream.evaluate("(element) => element.scrollTop") == 0
+                page.evaluate(
+                    """async () => {
+                        await fetch('/v1/chat/completions', {
+                          method: 'POST',
+                          headers: {'content-type': 'application/json'},
+                          body: JSON.stringify({
+                            model: 'fixture-model',
+                            messages: [{role: 'user', content: 'Second turn'}]
+                          })
+                        });
+                    }"""
+                )
+                expect(page.locator(".glass-turn")).to_have_count(2)
+                assert stream.evaluate("(element) => element.scrollTop") == 0
+                page.get_by_role("button", name="follow output").click()
+                assert stream.evaluate(
+                    "(element) => element.scrollHeight - element.clientHeight - element.scrollTop"
+                ) <= 1
                 with page.expect_download() as glass_download:
                     page.get_by_role("button", name="Save JSONL").click()
                 assert glass_download.value.suggested_filename.endswith(".jsonl")
