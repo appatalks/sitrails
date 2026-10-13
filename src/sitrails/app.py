@@ -707,6 +707,7 @@ def create_app(
             "app.js",
             "style.css",
             "monitoring.js",
+            "workspace.js",
         }:
             raise HTTPException(404, "Asset not found")
         return FileResponse(

@@ -21,7 +21,8 @@ Sitrails organizes that evidence into **Trails**: activity you can explore,
 inspect, and connect over time.
 
 - **Understand what happened.** Readable Trail names, focused timelines, and
-  activity columns help you find the steps that matter. Use 20 common-search
+  activity icons help you find the steps that matter. Resize the Trails list
+  and Event inspector to suit your workspace. Use 20 common-search
   presets in Trails for recent activity, failures, capture sources, and workflow
   mentions, then edit the query to narrow your results.
 - **Follow information to its source.** Inspect recorded relationships,
@@ -29,7 +30,8 @@ inspect, and connect over time.
 - **Monitor model usage.** Explore activity trends, reported tokens, and
   estimated costs with clear coverage and pricing information.
 - **Stay in control.** See what is being observed, adjust recording settings,
-  and keep your data on your workstation.
+  and keep your data on your workstation. Open Settings from the sidebar or
+  top bar.
 
 ## Start with the tools you use
 

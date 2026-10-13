@@ -16,6 +16,7 @@
     <button id="nav-trails" class="nav active" type="button">⌁ <span>Trails</span></button>
     <button id="nav-agent-glass" class="nav" type="button" disabled>◉ <span>Agent Glass</span></button>
     <button id="nav-monitoring" class="nav" type="button" disabled>◷ <span>Monitoring</span></button>
+    <button id="nav-settings" class="nav" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" disabled>⚙ <span>Settings</span></button>
     <div class="sidebar-bottom">
       <span class="local-dot"></span> Local-first. Yours only.
       <p>No accounts. No telemetry.</p>
@@ -105,13 +106,14 @@
       <span id="time-window-label" class="selection-note">All recorded times</span>
     </form>
     <nav class="mobile-panels" aria-label="Workspace panel"><button id="mobile-trails" type="button">Trails</button><button id="mobile-focus" type="button">Activity</button><button id="mobile-inspector" type="button">Inspector</button></nav>
-    <section class="workspace">
-      <div class="trail-column">
+    <section id="trail-workspace" class="workspace">
+      <div id="trail-column" class="trail-column">
         <div class="section-title"><h2>Trails</h2><span id="list-count"></span></div>
         <div id="trails" aria-live="polite"></div>
         <div class="pagination"><button id="previous" class="button secondary" disabled>← Previous</button><button id="next" class="button secondary" disabled>Next →</button></div>
       </div>
-      <section class="detail-column" aria-label="Selected Trail">
+      <div id="trail-resizer" class="workspace-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Trails panel" aria-controls="trail-column" aria-valuemin="150" aria-valuemax="1200" aria-valuenow="245" title="Drag or use arrow keys to resize Trails. Double-click or press Enter to reset."></div>
+      <section id="detail-column" class="detail-column" aria-label="Selected Trail">
         <div id="empty-detail" class="empty-state"><div class="empty-icon">⌁</div><h2>Every step has a story.</h2><p id="capture-help">Select a Trail to follow its evidence.</p><code id="base-url"></code><p class="muted">No sample activity is mixed with your real recordings.</p></div>
         <div id="trail-detail" hidden>
           <button id="back-trail" class="button secondary back-trail" hidden>← Previous Trail</button>
@@ -137,6 +139,7 @@
           </div>
         </div>
       </section>
+      <div id="inspector-resizer" class="workspace-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize Event inspector" aria-controls="inspector" aria-valuemin="180" aria-valuemax="1200" aria-valuenow="305" title="Drag or use arrow keys to resize the Event inspector. Double-click or press Enter to reset."></div>
       <aside id="inspector" class="inspector" aria-label="Event inspector">
         <div class="section-title"><h2>Event inspector</h2><span class="mini-label">EVIDENCE</span></div>
         <div id="inspector-content" class="muted inspector-placeholder">Select an event to inspect the source, payload, and provenance.</div>

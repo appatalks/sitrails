@@ -1,7 +1,8 @@
 import {createMonitoring} from "./monitoring.js";
 import {createAgentGlass} from "./agent-glass.js";
+import {initializeWorkspace} from "./workspace.js";
 const $ = (id) => document.getElementById(id);
-const SOURCE_NAMES = {copilot_session: "Copilot", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
+const SOURCE_NAMES = {copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
 const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown"]);
 const state = {
@@ -40,6 +41,32 @@ function dateOptions(extra) { return {...extra, ...(prefs().timezone === "utc" ?
 function stamp(value) { return new Date(value).toLocaleString(undefined, dateOptions({month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})); }
 function clock(value) { return new Date(value).toLocaleTimeString(undefined, dateOptions({hour: "2-digit", minute: "2-digit", second: "2-digit"})); }
 const badge = (status) => node("span", status, `badge ${status}`);
+function trailIcon(trail) {
+  const sources = (trail.source_types || "").split(",");
+  const icons = {
+    memory: ["Memory snapshot", "M4 6c0-4 16-4 16 0s-16 4-16 0v6c0 4 16 4 16 0V6M4 12v6c0 4 16 4 16 0v-6"],
+    issues: ["Capture issue", "M12 3 2 21h20L12 3ZM12 9v5M12 17v1"],
+    copilot: ["Copilot activity", "M5 8h14v12H5ZM12 4v4M10 4h4M8 12v2M16 12v2M9 17h6M2 11v6M22 11v6"],
+    eva: ["EVA activity", "M12 4v16M12 5C6 0 2 7 5 10c-5 3-1 10 4 9l3 1M12 5c6-5 10 2 7 5 5 3 1 10-4 9l-3 1M5 10l4 2M19 10l-4 2"],
+    lmstudio: ["LM Studio activity", "M6 6h12v12H6ZM9 9h6v6H9ZM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"],
+    proxy: ["Proxied model call", "M3 7h18l-4-4M21 17H3l4 4M21 7l-4 4M3 17l4-4"],
+    tool: ["Tool activity", "M14 6a5 5 0 0 0-6 6l-5 5a3 3 0 0 0 4 4l5-5a5 5 0 0 0 6-6l-4 4-4-4 4-4Z"],
+    activity: ["Recorded activity", "M3 4h18v13H9l-6 4V4ZM7 8h10M7 12h7"],
+  };
+  const kind = ["memory", "issues"].includes(trail.trail_type) ? trail.trail_type :
+    sources.some((source) => ["copilot_session", "copilot_otel"].includes(source)) ? "copilot" :
+    sources.includes("eva_sqlite") ? "eva" : sources.includes("lmstudio_diagnostics") ? "lmstudio" :
+    sources.includes("openai_proxy") ? "proxy" : trail.tool_count > 0 ? "tool" : "activity";
+  const [label, path] = icons[kind];
+  const tile = node("span", undefined, `trail-icon ${kind}`);
+  tile.title = label;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  for (const [key, value] of Object.entries({viewBox: "0 0 24 24", role: "img", "aria-label": label,
+    fill: "none", stroke: "currentColor", "stroke-width": "1.7", "stroke-linecap": "round", "stroke-linejoin": "round"})) svg.setAttribute(key, value);
+  const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  shape.setAttribute("d", path); svg.append(shape); tile.append(svg);
+  return tile;
+}
 function lane(event) {
   if (["user.message", "eva.turn.user", "model.request"].includes(event.kind)) return "input";
   if (event.kind.startsWith("tool.")) return "tool";
@@ -174,7 +201,9 @@ async function refreshTrails() {
     const card = node("button", undefined, `trail-card${state.trail?.trail_id === trail.trail_id ? " selected" : ""}`);
     card.setAttribute("aria-label", `Inspect Trail: ${trail.display_name}`);
     const top = node("div", undefined, "trail-card-top"), title = node("span", trail.display_name, "trail-title");
-    title.title = trail.display_name; top.append(title, badge(trail.status));
+    const heading = node("div", undefined, "trail-card-heading");
+    title.title = trail.display_name; heading.append(trailIcon(trail), title);
+    top.append(heading, badge(trail.status));
     const source = (trail.source_types || "").split(",").map((kind) => SOURCE_NAMES[kind] || kind).join(" + ");
     const meta = node("div", undefined, "trail-meta"); meta.append(node("span", stamp(trail.last_activity)), node("span", `${trail.event_count} records`));
     card.append(top, node("div", `${source} · ${trail.trail_type}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
@@ -427,7 +456,8 @@ $("event-time-form").addEventListener("submit", (event) => {event.preventDefault
 for (const view of ["timeline", "graph"]) bind(`${view}-tab`, () => {state.view = view; state.signature = ""; state.eventOffset = 0; return loadFocus();});
 bind("back-trail", async () => {const previous = state.history.pop(); if (previous) {await selectTrail(previous.id, false); state.turn = previous.turn; state.eventOffset = previous.offset; await loadFocus();}});
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
-bind("settings-open", showSettings); bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
+bind("settings-open", showSettings); bind("nav-settings", showSettings);
+bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
 bind("nav-agent-glass", () => switchSection("agent-glass"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
@@ -470,5 +500,7 @@ try {
   applyTheme(prefs().theme);
   $("relative-window").value = prefs().default_window; $("show-details").checked = prefs().show_details;
   mobilePanel("trails"); await refresh(); scheduleRefresh();
+  initializeWorkspace({onError: error});
+  $("nav-settings").disabled = false;
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
 } catch (e) {error(e.message);}

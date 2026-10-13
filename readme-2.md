@@ -266,12 +266,27 @@ newest/oldest started, name A-Z/Z-A, most evidence, and longest recorded activit
 window. An activity window is not model-generation latency. **Reset** clears
 filters and restores recent activity order.
 
+Trail cards include colored activity icons: a database for memory snapshots,
+a warning triangle for capture issues, and source-specific icons for Copilot,
+EVA, LM Studio, and proxied calls. Other tool-bearing Trails use a wrench;
+other recorded activity uses a conversation icon. The icons describe recorded
+Trail types and sources, not independently verified tool execution. Text labels
+and status badges remain available alongside the icons.
+
 ### Focused navigation: no growing page
 
 The application is a fixed-height workspace. Trail list, activity, and inspector
 scroll independently, while their controls stay visible. On narrow screens,
 switch between **Trails**, **Activity**, and **Inspector** rather than scrolling
 through all three.
+
+On desktop, drag the divider beside the Trails list or Event inspector to
+resize it. Focus a divider and use Left/Right arrows (Shift for larger steps),
+Home/End for its width limits, or Enter to reset its default width. Double-click
+also resets that divider. Widths are remembered in this browser, not in the
+recorder's saved preferences; they are constrained to keep the center activity
+panel usable when the window narrows. Mobile layouts hide the dividers and
+continue using panel switching.
 
 Timeline pages replace one another (25 events by default), never accumulate.
 Use **First**, **Latest**, an event-number jump, or a time jump to move directly.
@@ -305,6 +320,9 @@ Exact search `after:` / `before:` accepts relative ranges too and retains its
 documented last-activity semantics.
 
 ### Settings
+
+Open Settings from the sidebar or the top-bar button. Both open the same
+preferences dialog; the top-bar button remains available on mobile.
 
 The Settings menu persists preferences in the local recorder database:
 refresh paused/5/10/30 seconds, 25/50/100 events per page, local/UTC display,

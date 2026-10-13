@@ -65,7 +65,7 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 expect(page.locator(".activity-column")).to_have_count(4)
                 expect(page.locator(".graph-node")).to_have_count(10)
                 assert page.evaluate("document.documentElement.scrollHeight <= innerHeight + 1")
-                page.locator("#settings-open").click()
+                page.locator("#nav-settings").click()
                 expect(page.locator("#settings-dialog")).to_be_visible()
                 page.locator("#setting-page-size").select_option("50")
                 page.locator("#setting-refresh").select_option("0")
@@ -98,5 +98,150 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 expect(page.locator(".inspector")).to_be_visible()
                 page.locator("#mobile-focus").click()
                 expect(page.locator(".detail-column")).to_be_visible()
+            finally:
+                browser.close()
+
+
+def test_resizable_workspace_persists_widths_and_shows_trail_icons(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    fixtures = [
+        ("Copilot saved", "copilot_session", "user.message", "Copilot activity"),
+        ("Copilot telemetry", "copilot_otel", "user.message", "Copilot activity"),
+        ("Memory snapshot", "eva_sqlite", "eva.memory.snapshot", "Memory snapshot"),
+        ("Capture gap", "lmstudio_diagnostics", "capture.gap", "Capture issue"),
+        ("Local model", "lmstudio_diagnostics", "user.message", "LM Studio activity"),
+        ("Proxied request", "openai_proxy", "user.message", "Proxied model call"),
+        ("EVA conversation", "eva_sqlite", "user.message", "EVA activity"),
+        ("Tool session", "fixture", "tool.completed", "Tool activity"),
+        ("Other session", "fixture", "user.message", "Recorded activity"),
+    ]
+    card_labels = []
+    for title, source, kind, icon_label in fixtures:
+        event = Event(
+            trail_id=uuid4(),
+            source=Source(type=source, name="Fixture", instance="local"),
+            actor=Actor(type="human", name="Fixture"),
+            kind=kind,
+            subject=title,
+        )
+        store.append(event, {"content": title})
+        card_labels.append((store.trail(event.trail_id)["display_name"], icon_label))
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                errors = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.goto(base)
+                expect(page.locator(".trail-card")).to_have_count(len(fixtures))
+                for title, icon_label in card_labels:
+                    card = page.get_by_role("button", name=f"Inspect Trail: {title}", exact=True)
+                    expect(card.get_by_role("img", name=icon_label, exact=True)).to_be_visible()
+
+                trails = page.get_by_role("separator", name="Resize Trails panel")
+                inspector = page.get_by_role("separator", name="Resize Event inspector")
+                expect(trails).to_have_attribute("aria-valuenow", "245")
+                expect(inspector).to_have_attribute("aria-valuenow", "305")
+
+                def drag(handle, delta):
+                    box = handle.bounding_box()
+                    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                    page.mouse.move(x, y)
+                    page.mouse.down()
+                    page.mouse.move(x + delta, y, steps=5)
+                    page.mouse.up()
+
+                drag(trails, 90)
+                expect(trails).to_have_attribute("aria-valuenow", "335")
+                drag(inspector, -120)
+                expect(inspector).to_have_attribute("aria-valuenow", "425")
+                trails.focus()
+                page.keyboard.press("Shift+ArrowRight")
+                expect(trails).to_have_attribute("aria-valuenow", "385")
+                inspector.focus()
+                page.keyboard.press("ArrowRight")
+                expect(inspector).to_have_attribute("aria-valuenow", "415")
+                page.locator("#refresh").click()
+                expect(trails).to_have_attribute("aria-valuenow", "385")
+                page.reload()
+                expect(trails).to_have_attribute("aria-valuenow", "385")
+                expect(inspector).to_have_attribute("aria-valuenow", "415")
+
+                trails.focus()
+                page.keyboard.press("End")
+                assert page.locator("#detail-column").bounding_box()["width"] >= 200
+                saved_width = int(trails.get_attribute("aria-valuenow"))
+                page.set_viewport_size({"width": 800, "height": 1000})
+                expect(trails).to_be_visible()
+                assert page.locator("#trail-column").bounding_box()["width"] >= 150
+                assert page.locator("#inspector").bounding_box()["width"] >= 180
+                assert page.locator("#detail-column").bounding_box()["width"] >= 200
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.set_viewport_size({"width": 1540, "height": 1000})
+                expect(trails).to_have_attribute("aria-valuenow", str(saved_width))
+                trails.focus()
+                page.keyboard.press("Home")
+                expect(trails).to_have_attribute("aria-valuenow", "150")
+                page.keyboard.press("Enter")
+                expect(trails).to_have_attribute("aria-valuenow", "245")
+                inspector.dblclick()
+                expect(inspector).to_have_attribute("aria-valuenow", "305")
+
+                page.locator("#nav-settings").click()
+                expect(page.locator("#settings-dialog")).to_be_visible()
+                page.locator("#settings-close").click()
+                page.set_viewport_size({"width": 390, "height": 844})
+                expect(trails).to_be_hidden()
+                expect(inspector).to_be_hidden()
+                expect(page.locator("#nav-settings")).to_be_hidden()
+                page.locator("#settings-open").click()
+                expect(page.locator("#settings-dialog")).to_be_visible()
+                page.locator("#settings-close").click()
+                expect(page.locator(".trail-icon").first).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert not errors
+            finally:
+                browser.close()
+
+
+def test_workspace_reports_invalid_or_unavailable_browser_storage(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                page.goto(base)
+                page.evaluate(
+                    "localStorage.setItem('sitrails.workspace-widths', '{\"trails\":-1}')"
+                )
+                page.reload()
+                expect(page.locator("#error")).to_contain_text(
+                    "Saved panel sizes could not be restored"
+                )
+                handle = page.get_by_role("separator", name="Resize Trails panel")
+                expect(handle).to_have_attribute("aria-valuenow", "245")
+                page.evaluate(
+                    """() => {
+                      Storage.prototype.setItem = () => {
+                        throw new DOMException('Storage blocked', 'SecurityError');
+                      };
+                    }"""
+                )
+                handle.focus()
+                page.keyboard.press("ArrowRight")
+                expect(handle).to_have_attribute("aria-valuenow", "255")
+                expect(page.locator("#error")).to_contain_text(
+                    "Panel sizes changed, but this browser could not save them"
+                )
             finally:
                 browser.close()
