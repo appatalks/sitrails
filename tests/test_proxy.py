@@ -161,6 +161,26 @@ async def test_stream_bytes_passthrough_secrets_usage_and_tools(settings):
         assert export["events"][1]["attributes"]["time_to_first_token_ms"] >= 0
         assert len(export["relationships"]) == 2
         assert upstream_stream.closed
+        glass = (await client.get("/api/agent-glass")).json()
+        assert glass["capture_content"] is True
+        assert glass["cursor"] >= 4
+        assert len(glass["sessions"]) == 1
+        session = glass["sessions"][0]
+        assert session["agent"] == "Unidentified client"
+        assert session["model"] == "local-model"
+        assert session["status"] == "ok"
+        live = json.dumps(session)
+        assert "synthetic-private-thought" in live
+        assert "synthetic-stream-secret" not in live
+        log = await client.get(f"/api/agent-glass/{session['session_id']}/log")
+        assert log.status_code == 200
+        assert log.headers["content-type"].startswith("application/x-ndjson")
+        assert "attachment" in log.headers["content-disposition"]
+        assert "synthetic-private-thought" in log.text
+        assert "synthetic-stream-secret" not in log.text
+        assert not (
+            await client.get("/api/agent-glass", params={"since": glass["cursor"]})
+        ).json()["sessions"]
 
     await use_app(settings, httpx.MockTransport(upstream), callback)
 
@@ -252,6 +272,13 @@ async def test_caps_metadata_only_and_models(settings):
         assert not exported["payloads"]
         assert all(e["payload_ref"] is None for e in exported["events"])
         assert (await client.get("/api/status")).json()["capture_content"] is False
+        glass = (await client.get("/api/agent-glass")).json()
+        assert glass["capture_content"] is False
+        assert all(
+            item["payload"] is None
+            for session in glass["sessions"]
+            for item in session["items"]
+        )
 
     await use_app(
         replace(settings, home=settings.home / "metadata", capture_content=False),

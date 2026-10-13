@@ -97,6 +97,22 @@ def test_redaction_structured_strings_and_reasoning():
     assert "private_key" in clean.counts
 
 
+def test_live_redaction_can_preserve_engine_reported_reasoning():
+    clean = sanitize(
+        {
+            "reasoning_content": "Engine-returned reasoning",
+            "password": "synthetic-live-secret",
+            "content": "Visible answer",
+        },
+        omit_reasoning=False,
+    )
+    assert clean.value == {
+        "reasoning_content": "Engine-returned reasoning",
+        "password": "[REDACTED]",
+        "content": "Visible answer",
+    }
+
+
 def test_strict_json_and_evidence():
     with pytest.raises(ValueError):
         parse_json('{"value":NaN}')

@@ -64,11 +64,13 @@ class Sanitized:
     counts: dict[str, int]
 
 
-def sanitize(value: JsonValue) -> Sanitized:
+def sanitize(value: JsonValue, *, omit_reasoning: bool = True) -> Sanitized:
     counts: Counter[str] = Counter()
 
     def text(raw: str) -> str:
         for category, pattern in PATTERNS:
+            if category == "reasoning_omitted" and not omit_reasoning:
+                continue
             raw, count = pattern.subn(MARKER, raw)
             counts[category] += count
         raw, count = ASSIGNMENT.subn(lambda m: m.group("prefix") + MARKER, raw)
@@ -82,7 +84,7 @@ def sanitize(value: JsonValue) -> Sanitized:
             result: dict[str, JsonValue] = {}
             for key, child in item.items():
                 normalized = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).lower().replace("-", "_")
-                if normalized in REASONING:
+                if normalized in REASONING and omit_reasoning:
                     counts["reasoning_omitted"] += 1
                     continue
                 clean_key = text(key)

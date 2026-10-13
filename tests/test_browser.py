@@ -57,6 +57,16 @@ def test_gui_critical_path_and_xss(settings, request):
                 json={
                     "model": "fixture-model",
                     "messages": [{"role": "user", "content": "Inspect auth"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "description": "Read source code from the workspace",
+                                "parameters": {"type": "object"},
+                            },
+                        }
+                    ],
                 },
             )
         assert response.status_code == 200
@@ -92,6 +102,17 @@ def test_gui_critical_path_and_xss(settings, request):
                 with page.expect_download() as download:
                     page.locator("#export").click()
                 assert download.value.suggested_filename.endswith(".json")
+                page.locator("#nav-agent-glass").click()
+                expect(page.locator(".glass-pane")).to_have_count(1)
+                expect(page.locator(".glass-input")).to_contain_text("Inspect auth")
+                expect(page.locator(".glass-descriptions")).to_contain_text(
+                    "Read source code from the workspace"
+                )
+                expect(page.locator(".glass-response")).to_contain_text("Observed output")
+                expect(page.locator(".glass-pane")).not_to_contain_text("fixture-model")
+                with page.expect_download() as glass_download:
+                    page.get_by_role("button", name="Save JSONL").click()
+                assert glass_download.value.suggested_filename.endswith(".jsonl")
                 page.locator(".recording-panel > summary").click()
                 expect(page.locator("#transparency")).to_contain_text("Not observing")
                 page.set_viewport_size({"width": 390, "height": 844})

@@ -8,11 +8,12 @@
   <link rel="stylesheet" href="/assets/style.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
-<body>
+<body data-section="trails">
   <aside class="sidebar">
     <a class="brand" href="/" aria-label="Sitrails home"><span class="brand-mark">s</span>Sitrails<span id="app-version" class="version"></span></a>
     <div class="sidebar-label">YOUR WORKSTATION</div>
     <button id="nav-trails" class="nav active" type="button">⌁ <span>Trails</span></button>
+    <button id="nav-agent-glass" class="nav" type="button" disabled>◉ <span>Agent Glass</span></button>
     <button id="nav-monitoring" class="nav" type="button" disabled>◷ <span>Monitoring</span></button>
     <div class="sidebar-bottom">
       <span class="local-dot"></span> Local-first. Yours only.
@@ -23,7 +24,7 @@
     <header class="topbar">
       <span>Workspace <span class="slash">/</span> <strong>Activity</strong></span>
       <span id="content-mode" class="mini-label"></span>
-      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="monitoring">Monitoring</option></select>
+      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option></select>
       <button id="settings-open" class="button secondary" type="button">Settings</button>
       <details class="recording-panel">
         <summary><span id="recording-dot" class="dot offline"></span><span id="recording">Connecting</span><span class="chevron">⌄</span></summary>
@@ -115,6 +116,15 @@
       <div class="monitor-charts"><figure class="chart-panel"><figcaption><h3 id="monitor-trend-title">Activity over time</h3><span id="monitor-bucket-label"></span></figcaption><div id="monitor-trend"></div></figure><figure class="chart-panel"><figcaption><h3>Model usage breakdown</h3><span id="monitor-mix-label"></span></figcaption><div class="donut-layout"><div id="monitor-donut"></div><div id="monitor-legend"></div></div></figure></div>
       <section class="monitor-table-panel"><div class="monitor-table-heading"><h3>Models and usage evidence</h3><span id="monitor-rate-date"></span></div><div class="monitor-table-scroll"><table id="monitor-models"><thead><tr><th>Model / provider / access</th><th>Responses</th><th>Input</th><th>Output</th><th>Total</th><th>Est. USD</th><th>Coverage / rate basis</th></tr></thead><tbody></tbody></table></div></section>
       <p id="monitor-subscription" class="monitor-notice"></p>
+    </section>
+    <section id="agent-glass-section" aria-label="Agent Glass live model activity" hidden>
+      <div class="glass-heading">
+        <div><div class="eyebrow">LIVE OBSERVED MODEL TRAFFIC</div><h2>Agent Glass</h2><p id="glass-policy"></p></div>
+        <div><span id="glass-count" class="mini-label">0 live · 0 buffered</span><button id="glass-clear" class="button secondary" type="button">Clear completed</button></div>
+      </div>
+      <div id="glass-error" role="alert" hidden></div>
+      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through the Sitrails proxy. Concurrent requests appear in independent panes.</p></div>
+      <div id="glass-grid"></div>
     </section>
     <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · No hidden reasoning capture</footer>
   </main>

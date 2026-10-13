@@ -20,6 +20,15 @@ Explicit `<think>`, `<thinking>`, and `<analysis>` blocks are filtered too;
 this remains best-effort and may remove legitimate literal-tag content.
 Category counts are retained without original secrets or paths.
 
+Agent Glass is a separate bounded, in-memory live view. It can display
+reasoning fields only when an upstream engine explicitly returns them on the
+wire; it does not infer or access hidden model state. Live values use the same
+credential and sensitive-field filtering, while preserving those explicitly
+returned reasoning fields. They are not added to durable Trail storage.
+Choosing **Save JSONL** creates a browser download containing the sanitized
+in-memory session, including any engine-returned reasoning. Treat that explicit
+download as sensitive.
+
 Streaming is captured only up to a byte cap. Complete SSE data is normalized
 into final messages/tool arguments before filtering. Text and arguments split
 across deltas are joined first; raw frames are never stored. Incomplete,

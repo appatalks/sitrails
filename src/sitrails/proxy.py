@@ -18,6 +18,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from sitrails.adapters import OpenAIAdapter, normalize_sse, usage_attributes
+from sitrails.agent_glass import AgentGlass, SSEFrames
 from sitrails.config import Settings
 from sitrails.models import Event, Status
 from sitrails.redaction import parse_json, sanitize
@@ -76,10 +77,17 @@ class CapturedResponse(StreamingResponse):
 
 
 class Recorder:
-    def __init__(self, settings: Settings, store: Store, client: httpx.AsyncClient):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        client: httpx.AsyncClient,
+        agent_glass: AgentGlass,
+    ):
         self.settings = settings
         self.store = store
         self.client = client
+        self.agent_glass = agent_glass
         self.adapter = OpenAIAdapter(settings.upstream)
         self.active = 0
         self.degraded = False
@@ -110,6 +118,13 @@ class Recorder:
                 self.degraded = True
                 logger.error(
                     "Terminal recording failed (%s); capture is degraded", type(exc).__name__
+                )
+            finally:
+                self.agent_glass.complete(
+                    event.event_id,
+                    status,
+                    payload,
+                    bool(event.attributes.get("stream", False)),
                 )
 
     async def send(self, request: Request, outbound: httpx.Request) -> httpx.Response:
@@ -179,6 +194,7 @@ class Recorder:
                 logger.error("Request recording failed (%s)", type(exc).__name__)
                 event = None
                 raise HTTPException(503, "Unable to persist request; not forwarded") from None
+            self.agent_glass.start(event, parsed)
             headers = {"content-type": "application/json", "accept-encoding": "identity"}
             for name in (
                 "authorization",
@@ -246,9 +262,13 @@ class Recorder:
         is_sse = "text/event-stream" in upstream.headers.get("content-type", "")
         first = True
         token_probe = bytearray()
+        glass_frames = SSEFrames(self.settings.max_body_bytes) if is_sse else None
         payload: JsonValue = None
         try:
             async for chunk in upstream.aiter_bytes():
+                if glass_frames is not None:
+                    for glass_frame in glass_frames.feed(chunk):
+                        self.agent_glass.delta(event.event_id, glass_frame)
                 if first and chunk:
                     first = False
                     attributes["time_to_first_chunk_ms"] = (time.monotonic() - started) * 1000

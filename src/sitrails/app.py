@@ -20,6 +20,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sitrails import __version__
+from sitrails.agent_glass import AgentGlass
 from sitrails.collector import AutomaticCopilotCollector, CopilotCollector
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
@@ -115,8 +116,12 @@ def create_app(
             max_keepalive_connections=settings.max_concurrent,
         ),
     )
+    agent_glass = AgentGlass(preferences.capture_content, settings.max_body_bytes)
     recorder = Recorder(
-        replace(settings, capture_content=preferences.capture_content), store, client
+        replace(settings, capture_content=preferences.capture_content),
+        store,
+        client,
+        agent_glass,
     )
     collector: CopilotCollector | AutomaticCopilotCollector | None = None
     if preferences.copilot_enabled and settings.copilot_sessions is not None:
@@ -204,6 +209,7 @@ def create_app(
     )
     app.state.store = store
     app.state.recorder = recorder
+    app.state.agent_glass = agent_glass
     app.state.collector = collector
     app.state.eva = eva
     app.state.lmstudio = lmstudio
@@ -399,6 +405,7 @@ def create_app(
                         else None
                     )
                     recorder.settings = replace(settings, capture_content=desired.capture_content)
+                    agent_glass.configure(desired.capture_content)
                     app.state.collector = collector
                     app.state.eva = eva
                     app.state.lmstudio = lmstudio
@@ -418,6 +425,28 @@ def create_app(
             return await anyio.to_thread.run_sync(partial(store.trails, q, limit, offset, options))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/agent-glass")
+    async def agent_glass_snapshot(
+        since: int = Query(default=0, ge=0),
+    ) -> dict[str, JsonValue]:
+        return agent_glass.snapshot(since)
+
+    @app.get("/api/agent-glass/{session_id}/log")
+    async def agent_glass_log(session_id: UUID) -> Response:
+        try:
+            content = agent_glass.session_log(session_id)
+        except LookupError:
+            raise HTTPException(404, "Agent Glass session not found") from None
+        return Response(
+            content,
+            media_type="application/x-ndjson",
+            headers={
+                "content-disposition": (
+                    f'attachment; filename="agent-glass-{session_id}.jsonl"'
+                )
+            },
+        )
 
     @app.get("/api/trails/facets")
     async def trail_facets() -> dict[str, JsonValue]:
@@ -558,12 +587,19 @@ def create_app(
 
     @app.get("/")
     async def index() -> Response:
-        return FileResponse(str(assets.joinpath("index.html")), media_type="text/html")
+        return FileResponse(
+            str(assets.joinpath("index.html")),
+            media_type="text/html",
+            headers={"cache-control": "no-cache"},
+        )
 
     @app.get("/assets/{name}")
     async def asset(name: str) -> Response:
-        if name not in {"app.js", "style.css", "monitoring.js"}:
+        if name not in {"agent-glass.js", "app.js", "style.css", "monitoring.js"}:
             raise HTTPException(404, "Asset not found")
-        return FileResponse(str(assets.joinpath(name)))
+        return FileResponse(
+            str(assets.joinpath(name)),
+            headers={"cache-control": "no-cache"},
+        )
 
     return app

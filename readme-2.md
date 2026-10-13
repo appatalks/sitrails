@@ -37,13 +37,13 @@ Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
 temporary run:
 
 ```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.1.tar.gz sitrails
+uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz sitrails
 ```
 
 Or install the `sitrails` command permanently:
 
 ```sh
-uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.1.tar.gz
+uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz
 sitrails
 ```
 
@@ -112,6 +112,12 @@ Open **http://127.0.0.1:7400**. Point your application's OpenAI base URL at
 upstream in memory, never stored. LM Studio needs its local server running.
 Ollama can use `http://127.0.0.1:11434/v1`.
 
+For Strata's default endpoint, start Sitrails with
+`sitrails start --upstream http://127.0.0.1:8080/v1`, then change the agent or
+chat application's base URL from Strata's port to
+`http://127.0.0.1:7400/v1`. Sitrails forwards the request to Strata unchanged
+while Agent Glass observes the sanitized response stream.
+
 ```sh
 curl http://127.0.0.1:7400/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -127,6 +133,27 @@ Supplying `--upstream` enables the optional proxy alongside automatic discovery.
 Use `--no-discovery` for proxy-only operation, or `--copilot-sessions` to restrict
 passive collection to one source.
 Proxy and passive Trails remain separate because no cross-source correlation is assumed.
+
+### Agent Glass
+
+The **Agent Glass** tab mirrors sanitized proxy traffic while requests are in
+flight. Each concurrent request has an independent pane labeled with its
+`X-Sitrails-Agent` value and model. OpenAI-compatible SSE fragments are
+assembled into a readable live view with Context, Input, Tool descriptions,
+Engine-reported thoughts, and Output sections. Reasoning appears only when the upstream
+engine explicitly returns it. This is observed output, not access to hidden
+model state.
+
+The default presentation uses dark terminal-style panes and intentionally hides
+transport metadata, model IDs, paths, status labels, timestamps, token totals,
+and raw event envelopes. It shows only language-bearing context/instructions,
+user input, tool descriptions, engine-reported thoughts, and model output.
+
+The live buffer is bounded and exists only in memory. **Save JSONL** downloads
+one buffered session through the browser; no extra server-side log file is
+created automatically. Durable Trail payloads retain the stricter policy that
+omits reasoning fields. Agent Glass content is unavailable in metadata-only
+mode.
 
 ## Trails and inspection
 

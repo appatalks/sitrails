@@ -1,0 +1,190 @@
+export function createAgentGlass({api, node}) {
+  const sessions = new Map();
+  let cursor = 0;
+  let timer = null;
+  let running = false;
+
+  function text(value) {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map((part) => {
+      if (typeof part === "string") return part;
+      if (!part || typeof part !== "object") return "";
+      if (typeof part.text === "string") return part.text;
+      if (typeof part.content === "string") return part.content;
+      return part.type ? `[${part.type}]` : "";
+    }).filter(Boolean).join("\n");
+    return "";
+  }
+
+  function transcript() {
+    return {context: [], input: [], descriptions: [], reasoning: "", response: "", tools: {}, errors: []};
+  }
+
+  function appendTool(target, call, fallback) {
+    if (!call || typeof call !== "object") return;
+    const key = String(call.index ?? call.id ?? fallback);
+    const tool = target.tools[key] || {name: "", arguments: ""};
+    const fn = call.function;
+    if (call.id) tool.id = call.id;
+    if (fn && typeof fn === "object") {
+      if (typeof fn.name === "string") tool.name += fn.name;
+      if (typeof fn.arguments === "string") tool.arguments += fn.arguments;
+    }
+    target.tools[key] = tool;
+  }
+
+  function consumePayload(target, payload) {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.error) target.errors.push(text(payload.error.message) || "Model request failed");
+    const choices = Array.isArray(payload.choices) ? payload.choices : [];
+    choices.forEach((choice, choiceIndex) => {
+      if (!choice || typeof choice !== "object") return;
+      if (typeof choice.text === "string") target.response += choice.text;
+      const message = choice.delta || choice.message;
+      if (!message || typeof message !== "object") return;
+      target.response += text(message.content);
+      for (const key of ["reasoning_content", "reasoning", "thinking", "analysis"]) {
+        if (typeof message[key] === "string") target.reasoning += message[key];
+      }
+      if (Array.isArray(message.tool_calls)) {
+        message.tool_calls.forEach((call, toolIndex) => appendTool(target, call, `${choiceIndex}:${toolIndex}`));
+      }
+      if (message.function_call) appendTool(target, {index: `${choiceIndex}:legacy`, function: message.function_call}, `${choiceIndex}:legacy`);
+    });
+  }
+
+  function consumeItems(target, items) {
+    for (const item of items) {
+      const payload = item.payload;
+      if (item.kind === "request" && payload && typeof payload === "object") {
+        if (Array.isArray(payload.messages)) {
+          target.context = [];
+          target.input = [];
+          for (const message of payload.messages) {
+            const content = text(message?.content);
+            if (!content) continue;
+            if (message?.role === "user") target.input.push(content);
+            else target.context.push(content);
+          }
+        } else {
+          const input = text(payload.prompt) || text(payload.input);
+          if (input) target.input = [input];
+        }
+        const context = text(payload.context) || text(payload.instructions);
+        if (context) target.context.push(context);
+        target.descriptions = [];
+        if (Array.isArray(payload.tools)) {
+          for (const tool of payload.tools) {
+            const definition = tool?.function && typeof tool.function === "object" ? tool.function : tool;
+            if (!definition || typeof definition !== "object") continue;
+            const name = typeof definition.name === "string" ? definition.name : "";
+            const description = typeof definition.description === "string" ? definition.description : "";
+            if (name || description) target.descriptions.push([name, description].filter(Boolean).join(" — "));
+          }
+        }
+      } else if (item.kind === "stream" || item.kind === "complete") {
+        consumePayload(target, payload);
+      }
+    }
+  }
+
+  function save(session) {
+    const link = document.createElement("a");
+    link.href = `/api/agent-glass/${session.session_id}/log`;
+    link.click();
+  }
+
+  function section(title, content, className) {
+    const element = node("section", undefined, `glass-transcript-section ${className}`);
+    element.append(node("h4", `> ${title}`), node("div", content, "glass-prose"));
+    return element;
+  }
+
+  function renderTranscript(session) {
+    const live = node("div", undefined, "glass-stream");
+    const output = session.transcript;
+    if (output.context.length) live.append(section("context", output.context.join("\n\n"), "glass-context"));
+    if (output.input.length) live.append(section("input", output.input.join("\n\n"), "glass-input"));
+    if (output.descriptions.length) live.append(section("descriptions", output.descriptions.join("\n"), "glass-descriptions"));
+    if (output.reasoning) live.append(section("thoughts", output.reasoning, "glass-thinking"));
+    if (output.response) live.append(section("output", output.response, "glass-response"));
+    output.errors.forEach((message) => live.append(section("output", message, "glass-error-entry")));
+    if (!live.children.length) live.append(node("p", "> waiting for language stream_", "glass-waiting"));
+    return live;
+  }
+
+  function render() {
+    const grid = document.getElementById("glass-grid");
+    const empty = document.getElementById("glass-empty");
+    const ordered = [...sessions.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+    empty.hidden = ordered.length > 0;
+    grid.replaceChildren();
+    ordered.forEach((session, index) => {
+      const pane = node("section", undefined, "glass-pane");
+      pane.dataset.status = session.status;
+      const header = node("header");
+      const identity = node("div");
+      const label = session.agent === "Unidentified client" ? `agent-${String(index + 1).padStart(2, "0")}` : session.agent;
+      identity.append(node("span", "●", "glass-terminal-dot"), node("h3", label));
+      const saveButton = node("button", "save log", "glass-save");
+      saveButton.type = "button";
+      saveButton.setAttribute("aria-label", "Save JSONL");
+      saveButton.addEventListener("click", () => save(session));
+      header.append(identity, saveButton);
+      const stream = renderTranscript(session);
+      pane.append(header);
+      pane.append(stream);
+      grid.append(pane);
+      stream.scrollTop = stream.scrollHeight;
+    });
+    document.getElementById("glass-count").textContent = `${ordered.filter((item) => item.status === "active").length} live · ${ordered.length} buffered`;
+  }
+
+  async function poll() {
+    if (!running) return;
+    try {
+      const result = await api(`/api/agent-glass?since=${cursor}`);
+      cursor = result.cursor;
+      for (const update of result.sessions) {
+        const current = sessions.get(update.session_id);
+        const liveTranscript = current?.transcript || transcript();
+        consumeItems(liveTranscript, update.items);
+        sessions.set(update.session_id, {
+          ...current,
+          ...update,
+          items: [...(current?.items || []), ...update.items].slice(-300),
+          transcript: liveTranscript,
+          viewer_truncated: update.viewer_truncated || current?.viewer_truncated || (current?.items || []).length + update.items.length > 300,
+        });
+      }
+      document.getElementById("glass-policy").textContent = result.capture_content
+        ? "Sanitized live payloads are visible. Engine-returned reasoning is labeled as observed output and is not added to durable Trail storage."
+        : "Metadata-only mode is active. Enable payload persistence in Settings to view live content.";
+      render();
+      document.getElementById("glass-error").hidden = true;
+    } catch (error) {
+      document.getElementById("glass-error").textContent = error.message;
+      document.getElementById("glass-error").hidden = false;
+    }
+    if (running) timer = setTimeout(poll, 300);
+  }
+
+  function start() {
+    if (running) return;
+    running = true;
+    poll();
+  }
+
+  function stop() {
+    running = false;
+    if (timer) clearTimeout(timer);
+    timer = null;
+  }
+
+  document.getElementById("glass-clear").addEventListener("click", () => {
+    for (const [id, session] of sessions) if (session.status !== "active") sessions.delete(id);
+    render();
+  });
+
+  return {start, stop};
+}

@@ -1,4 +1,5 @@
 import {createMonitoring} from "./monitoring.js";
+import {createAgentGlass} from "./agent-glass.js";
 const $ = (id) => document.getElementById(id);
 const SOURCE_NAMES = {copilot_session: "Copilot", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
@@ -79,13 +80,16 @@ const monitoring = createMonitoring({api, node, windowParams, showTrails(model) 
   if (![...select.options].some((option) => option.value === model)) {const option = node("option", model); option.value = model; select.append(option);}
   select.value = model; state.offset = 0; switchSection("trails").catch((error) => windowError(error));
 }});
+const agentGlass = createAgentGlass({api, node});
 function windowError(failure) { error(failure.message); }
 async function switchSection(section) {
   state.section = section; document.body.dataset.section = section;
   $("section-select").value = section;
-  $("nav-trails").classList.toggle("active", section === "trails"); $("nav-monitoring").classList.toggle("active", section === "monitoring");
+  for (const name of ["trails", "monitoring", "agent-glass"]) $(`nav-${name}`).classList.toggle("active", section === name);
   $("monitoring-section").hidden = section !== "monitoring";
-  if (section === "monitoring") await monitoring.refresh(); else await refreshTrails();
+  $("agent-glass-section").hidden = section !== "agent-glass";
+  if (section === "agent-glass") agentGlass.start(); else agentGlass.stop();
+  if (section === "monitoring") await monitoring.refresh(); else if (section === "trails") await refreshTrails();
 }
 async function refreshStatus() {
   const status = await api("/api/status");
@@ -408,6 +412,7 @@ bind("back-trail", async () => {const previous = state.history.pop(); if (previo
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
 bind("settings-open", showSettings); bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
+bind("nav-agent-glass", () => switchSection("agent-glass"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
 $("setting-theme").addEventListener("change", () => applyTheme($("setting-theme").value));
 $("settings-form").addEventListener("submit", async (event) => {
@@ -442,5 +447,5 @@ try {
   applyTheme(prefs().theme);
   $("relative-window").value = prefs().default_window; $("show-details").checked = prefs().show_details;
   mobilePanel("trails"); await refresh(); scheduleRefresh();
-  $("nav-monitoring").disabled = false; $("section-select").disabled = false;
+  $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
 } catch (e) {error(e.message);}
