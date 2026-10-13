@@ -94,6 +94,18 @@ export function createAgentGlass({api, node}) {
         }
       } else if (item.kind === "stream" || item.kind === "complete") {
         consumePayload(currentTurn(target), payload);
+      } else if (item.kind === "copilot_snapshot" && payload && typeof payload === "object") {
+        if (typeof payload.request_id !== "string") continue;
+        const snapshot = turn();
+        snapshot.request_id = payload.request_id;
+        snapshot.input = typeof payload.input === "string" ? [payload.input] : [];
+        snapshot.response = text(payload.response);
+        snapshot.reasoning = text(payload.reasoning);
+        snapshot.tools = Array.isArray(payload.tools) ? payload.tools : [];
+        if (typeof payload.error === "string") snapshot.errors.push(payload.error);
+        const index = target.turns.findIndex((item) => item.request_id === payload.request_id);
+        if (index === -1) target.turns.push(snapshot);
+        else target.turns[index] = snapshot;
       }
     }
   }
@@ -118,8 +130,18 @@ export function createAgentGlass({api, node}) {
       if (languageTurn.context.length) turnElement.append(section("context", languageTurn.context.join("\n\n"), "glass-context"));
       if (languageTurn.input.length) turnElement.append(section("input", languageTurn.input.join("\n\n"), "glass-input"));
       if (languageTurn.descriptions.length) turnElement.append(section("descriptions", languageTurn.descriptions.join("\n"), "glass-descriptions"));
-      if (languageTurn.reasoning) turnElement.append(section("thoughts", languageTurn.reasoning, "glass-thinking"));
+      if (languageTurn.reasoning) turnElement.append(section("visible reasoning", languageTurn.reasoning, "glass-thinking"));
       if (languageTurn.response) turnElement.append(section("output", languageTurn.response, "glass-response"));
+      const tools = Array.isArray(languageTurn.tools) ? languageTurn.tools : Object.values(languageTurn.tools);
+      const toolLines = tools.map((tool) => {
+        if (!tool || typeof tool !== "object") return "";
+        const name = typeof tool.name === "string" ? tool.name : (typeof tool.id === "string" ? tool.id : "tool");
+        const status = typeof tool.status === "string" ? `[${tool.status}]` : "";
+        const message = typeof tool.message === "string" ? tool.message : "";
+        const args = text(tool.arguments);
+        return [name, status, message, args ? `Arguments: ${args}` : ""].filter(Boolean).join(" — ");
+      }).filter(Boolean);
+      if (toolLines.length) turnElement.append(section("tools", toolLines.join("\n"), "glass-tools"));
       languageTurn.errors.forEach((message) => turnElement.append(section("output", message, "glass-error-entry")));
       if (turnElement.children.length) live.append(turnElement);
     });
@@ -205,8 +227,8 @@ export function createAgentGlass({api, node}) {
         });
       }
       document.getElementById("glass-policy").textContent = result.capture_content
-        ? "Sanitized live payloads are visible. Engine-returned reasoning is labeled as observed output and is not added to durable Trail storage."
-        : "Metadata-only mode is active. Enable payload persistence in Settings to view live content.";
+        ? `Sanitized proxy streams and persisted Copilot updates are visible. Reported reasoning capture is ${result.capture_copilot_reasoning ? "enabled for supported native, SDK, and explicitly typed OpenTelemetry parts" : "off"}; OpenTelemetry labels do not prove editor visibility, and hidden internal reasoning is never inferred.`
+        : "Metadata-only mode is active. Enable payload capture in Settings to view live content.";
       if (result.sessions.length) render();
       document.getElementById("glass-error").hidden = true;
     } catch (error) {

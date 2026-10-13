@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from sitrails.agent_glass import AgentGlass
 from sitrails.app import create_app
 from sitrails.cli import doctor
 from sitrails.collector import CopilotCollector, discover_directories
@@ -175,6 +176,8 @@ def test_native_readonly_redacted_relationships_and_restarts(settings, native_so
             for file in settings.home.rglob("*")
             if file.is_file()
         )
+    assistant = next(event for event in exported["events"] if event["kind"] == "assistant.message")
+    assert assistant["attributes"]["reasoning_parts_omitted"] == 1
     assert all(e["evidence"]["type"] == "reported" for e in exported["events"])
     assert len(exported["relationships"]) == 2
     assert exported["events"][2]["redactions"]["sensitive_field"] == 1
@@ -188,18 +191,20 @@ def test_native_readonly_redacted_relationships_and_restarts(settings, native_so
 
 def test_mutation_operations_and_partial_write(settings, native_source):
     path = native_source / f"{uuid4()}.jsonl"
+    pending_request = native_request(0)
+    pending_request["response"] = []
     operations = [
         {"kind": 0, "v": native_document([])},
         {"kind": 1, "k": ["customTitle"], "v": "Initial title"},
         {"kind": 3, "k": ["customTitle"]},
-        {"kind": 2, "k": ["requests"], "v": [native_request(0)]},
+        {"kind": 2, "k": ["requests"], "v": [pending_request]},
     ]
     write_log(path, operations)
     collector = CopilotCollector(native_source, Store(settings.home), True, settings.max_body_bytes)
     collector.scan()
     batch, _ = collector.adapter.load(path)
     assert collector.store.trail(batch.trail_id)["status"] == "active"
-    assert len(collector.store.events(batch.trail_id)["items"]) == 1
+    assert len(collector.store.events(batch.trail_id)["items"]) == 2
     patch = {
         "kind": 1,
         "k": ["requests", 0, "modelState"],
@@ -215,11 +220,98 @@ def test_mutation_operations_and_partial_write(settings, native_source):
     collector.scan()
     assert collector.state.status == "watching"
     assert collector.store.trail(batch.trail_id)["status"] == "ok"
-    assert collector.store.events(batch.trail_id)["total"] == 4
-    # Compaction replaces the operation log; previously imported evidence remains.
-    write_log(path, [{"kind": 0, "v": native_document()}])
+    assert collector.store.events(batch.trail_id)["total"] == 3
+    completed_request = pending_request.copy()
+    completed_request["modelState"] = {"value": 1, "completedAt": CREATED + 3000}
+    write_log(path, [{"kind": 0, "v": native_document([completed_request])}])
     collector.scan()
-    assert collector.store.events(batch.trail_id)["total"] == 4
+    assert collector.store.events(batch.trail_id)["total"] == 3
+
+
+def test_in_progress_native_updates_reach_trails_and_agent_glass(settings, native_source):
+    request = native_request(0)
+    request["response"] = []
+    path = native_source / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    collector = CopilotCollector(
+        native_source,
+        store,
+        True,
+        settings.max_body_bytes,
+        on_session_update=glass.sync_copilot,
+    )
+
+    collector.scan()
+    batch, _ = collector.adapter.load(path)
+    events = store.events(batch.trail_id)["items"]
+    assert [event["status"] for event in events] == ["ok", "active"]
+    first = glass.snapshot()
+    assert first["sessions"][0]["status"] == "active"
+    assert first["sessions"][0]["items"][0]["kind"] == "copilot_snapshot"
+    first_input = first["sessions"][0]["items"][0]["payload"]["input"]
+    assert first_input.startswith("Inspect auth.py")
+    assert CANARY not in first_input
+
+    request["response"] = [
+        {"kind": "markdownContent", "content": {"value": "Partial response"}},
+        {
+            "kind": "toolInvocationSerialized",
+            "toolId": "read_file",
+            "toolCallId": "call-1",
+            "isComplete": False,
+            "invocationMessage": "Reading auth.py",
+        },
+    ]
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    collector.scan()
+    update = glass.snapshot(first["cursor"])
+    payload = update["sessions"][0]["items"][0]["payload"]
+    assert payload["response"] == "Partial response"
+    assert payload["tools"] == [
+        {"name": "read_file", "status": "active", "message": "Reading auth.py"}
+    ]
+
+    request["response"][1]["isComplete"] = True
+    request["response"][1]["pastTenseMessage"] = "Read auth.py"
+    request["modelState"] = {"value": 1, "completedAt": CREATED + 3000}
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    collector.scan()
+    final = glass.snapshot(update["cursor"])
+    assert final["sessions"][0]["status"] == "ok"
+    assert final["sessions"][0]["items"][0]["payload"]["status"] == "ok"
+    assert final["sessions"][0]["items"][0]["payload"]["tools"][0]["message"] == "Read auth.py"
+    assert store.trail(batch.trail_id)["status"] == "ok"
+
+
+def test_visible_copilot_reasoning_is_opt_in_redacted_and_live(settings, native_source):
+    request = native_request(0)
+    request["response"][1]["value"] = ["Visible Copilot reasoning ", CANARY]
+    path = native_source / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes, capture_copilot_reasoning=True)
+    collector = CopilotCollector(
+        native_source,
+        store,
+        True,
+        settings.max_body_bytes,
+        on_session_update=glass.sync_copilot,
+        capture_reasoning=True,
+    )
+
+    collector.scan()
+    batch, _ = collector.adapter.load(path)
+    exported = store.export(batch.trail_id)
+    encoded = json.dumps(exported)
+    assert "Visible Copilot reasoning" in encoded
+    assert CANARY not in encoded
+    response = next(event for event in exported["events"] if event["kind"] == "assistant.message")
+    assert response["attributes"]["reasoning_visibility"] == "provider_reported_user_visible"
+    glass_payload = glass.snapshot()["sessions"][0]["items"][0]["payload"]
+    assert "Visible Copilot reasoning" in glass_payload["reasoning"]
+    assert CANARY not in glass_payload["reasoning"]
 
 
 def test_mutation_array_truncation_and_invalid_paths():
@@ -272,6 +364,55 @@ def test_sdk_incremental_capture_and_metadata_only(settings, sdk_source):
     assert summary["event_count"] > original_count
     collector.scan()
     assert store.trail(batch.trail_id) == summary
+
+
+def test_sdk_visible_reasoning_reaches_trails_and_agent_glass(settings, sdk_source):
+    records = [record for record in sdk_records() if record["type"] != "assistant.turn_end"]
+    records[3]["data"]["reasoningText"] = f"Visible SDK reasoning {CANARY}"
+    records.append(
+        record(
+            "tool.execution_start",
+            {
+                "toolCallId": "think-call",
+                "toolName": "think",
+                "arguments": {"thought": "Visible Copilot think segment"},
+            },
+            9,
+            "event-3",
+        )
+    )
+    write_log(sdk_source / "events.jsonl", records)
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes, capture_copilot_reasoning=True)
+    collector = CopilotCollector(
+        sdk_source,
+        store,
+        True,
+        settings.max_body_bytes,
+        on_session_update=glass.sync_copilot,
+        capture_reasoning=True,
+    )
+
+    collector.scan()
+    batch, _ = collector.adapter.load(sdk_source / "events.jsonl")
+    exported = store.export(batch.trail_id)
+    encoded = json.dumps(exported)
+    assert "Visible SDK reasoning" in encoded
+    assert "Visible Copilot think segment" in encoded
+    assert CANARY not in encoded
+    assert CANARY not in encoded
+    assert any(event["kind"] == "assistant.reasoning" for event in exported["events"])
+    snapshot = glass.snapshot()["sessions"][0]
+    assert snapshot["agent"] == "Copilot SDK"
+    assert snapshot["status"] == "active"
+    assert "Visible SDK reasoning" in snapshot["items"][-1]["payload"]["reasoning"]
+    assert "Visible Copilot think segment" in snapshot["items"][-1]["payload"]["reasoning"]
+
+    records.append(record("assistant.turn_end", {"turnId": "turn-1"}, 10, "event-5"))
+    write_log(sdk_source / "events.jsonl", records)
+    collector.scan()
+    final = glass.snapshot()
+    assert final["sessions"][0]["status"] == "ok"
 
 
 def test_sdk_content_allowlist_redaction_and_tool_failure(settings, sdk_source):
@@ -334,7 +475,7 @@ def test_limits_unsupported_versions_and_symlinks(settings, native_source, tmp_p
     assert "versions" in collector.state.errors[0]
     monkeypatch.setattr("sitrails.copilot.MAX_SESSION_BYTES", 10)
     collector.scan()
-    assert "32 MiB" in collector.state.errors[0]
+    assert "10 bytes" in collector.state.errors[0]
     if os.name != "nt":
         path.unlink()
         elsewhere = tmp_path / "elsewhere"

@@ -119,14 +119,14 @@
     </section>
     <section id="agent-glass-section" aria-label="Agent Glass live model activity" hidden>
       <div class="glass-heading">
-        <div><div class="eyebrow">LIVE OBSERVED MODEL TRAFFIC</div><h2>Agent Glass</h2><p id="glass-policy"></p></div>
+        <div><div class="eyebrow">LIVE SESSION ACTIVITY</div><h2>Agent Glass</h2><p id="glass-policy"></p></div>
         <div><span id="glass-count" class="mini-label">0 live · 0 buffered</span><button id="glass-clear" class="button secondary" type="button">Clear completed</button></div>
       </div>
       <div id="glass-error" role="alert" hidden></div>
-      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through the Sitrails proxy. Concurrent requests appear in independent panes.</p></div>
+      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through Sitrails, or use VS Code Copilot Chat. Persisted Copilot session updates appear as VS Code writes them.</p></div>
       <div id="glass-grid"></div>
     </section>
-    <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · No hidden reasoning capture</footer>
+    <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · Hidden internal reasoning is not captured</footer>
   </main>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
@@ -143,6 +143,8 @@
       <fieldset><legend>Recording</legend>
         <label><input id="setting-payloads" type="checkbox"> Persist redacted payloads</label>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
+        <label><input id="setting-copilot-reasoning" type="checkbox"> Capture visible Copilot reasoning (opt-in)</label>
+        <p>Captures only supported, persisted Copilot thinking parts from native session files or SDK events. It is sensitive and stored in Trails when payload capture is enabled; hidden internal reasoning is never inferred.</p>
         <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>
         <label><input id="setting-lmstudio" type="checkbox"> Observe LM Studio diagnostics / endpoint availability</label>
         <p>Disabling recording does not delete existing evidence. Startup privacy restrictions cannot be overridden here. Model proxy routing, paths, ports, and size limits are configured at startup.</p>

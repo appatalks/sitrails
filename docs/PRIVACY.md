@@ -15,18 +15,41 @@ The filter removes sensitive structured fields (passwords, keys, credentials,
 tokens, authorization, cookies), PEM private keys, known API/token formats,
 JWTs, authorization text, and common secret assignments including `.env`
 style text. Nested JSON inside tool-argument strings is parsed and sanitized.
-Reasoning/thinking fields are omitted, not presented as private chain-of-thought.
-Explicit `<think>`, `<thinking>`, and `<analysis>` blocks are filtered too;
-this remains best-effort and may remove legitimate literal-tag content.
-Category counts are retained without original secrets or paths.
+Hidden or unexposed reasoning is not captured. Copilot's serialized native
+`thinking` parts and SDK `think` tool outputs are omitted by default; the
+separate **Capture visible Copilot reasoning** setting opts into preserving
+only those provider-reported values. They are labeled as reported output, not
+a complete or independently verified internal trace. The same opt-in separates
+persisted SDK `reasoningText` and explicitly typed OpenTelemetry reasoning parts
+from ordinary response content; neither proves editor visibility. Explicit
+`<think>`, `<thinking>`, and `<analysis>` blocks in ordinary text remain
+filtered unless included as an explicitly opted-in provider-reported part.
+This is best-effort and may remove legitimate literal-tag content. Category
+counts are retained without original secrets or paths.
 
-Agent Glass is a separate bounded, in-memory live view. It can display
-reasoning fields only when an upstream engine explicitly returns them on the
-wire; it does not infer or access hidden model state. Live values use the same
-credential and sensitive-field filtering, while preserving those explicitly
-returned reasoning fields. They are not added to durable Trail storage.
+Agent Glass is a separate bounded, in-memory live view. Proxy traffic appears
+while it is forwarded. VS Code Copilot Chat appears only as the sanitized
+in-progress snapshots found in its persisted session file; these are
+session-reported updates, not raw provider requests, and may lag behind the
+editor. Those Copilot events are also imported into durable Trails under the
+normal redaction and capture-content policy. When **Capture visible Copilot
+reasoning** is enabled, serialized native `thinking` parts and SDK `think` tool
+text are included in both the Trail and Agent Glass; they may be sensitive.
+The optional VS Code OpenTelemetry receiver is disabled by default and accepts
+loopback OTLP/HTTP traces and metrics only when started with `--otel` or
+`SITRAILS_OTEL_ENABLED=true`. VS Code's separate `captureContent` option must
+also be enabled to export message/tool content. Exported content may include
+system prompts, code, tool schemas, arguments, and results; it remains subject
+to Sitrails' payload-capture policy and redaction. Metric points are stored as
+metadata even when body capture is off. OTel spans are delivered after exporter
+flushes and are not token-by-token. A reasoning-token count is not reasoning
+text, and exported reasoning-labeled content is not proof of editor visibility.
+Agent Glass can also display
+reasoning fields explicitly returned by a proxy upstream, but does not infer or
+access hidden model state. Live values use credential and sensitive-field
+filtering. Proxy-only live values are not added to durable Trail storage.
 Choosing **Save JSONL** creates a browser download containing the sanitized
-in-memory session, including any engine-returned reasoning. Treat that explicit
+in-memory session, including explicitly returned reasoning. Treat that
 download as sensitive.
 
 Streaming is captured only up to a byte cap. Complete SSE data is normalized

@@ -47,6 +47,7 @@ class Settings:
     max_concurrent: int = 16
     capture_content: bool = True
     proxy_enabled: bool = False
+    otel_enabled: bool = False
     copilot_sessions: Path | None = None
     copilot_auto_discover: bool = True
     eva_enabled: bool = True
@@ -85,6 +86,7 @@ class Settings:
             and not self.copilot_auto_discover
             and not self.eva_enabled
             and not self.lmstudio_enabled
+            and not self.otel_enabled
         ):
             raise ValueError(
                 "Recorder requires automatic discovery, a session directory, or a proxy"
@@ -106,9 +108,15 @@ class Settings:
             raise ValueError("SITRAILS_COPILOT_AUTO_DISCOVER must be true or false")
         eva = os.getenv("SITRAILS_CAPTURE_EVA", "true").lower()
         lmstudio = os.getenv("SITRAILS_CAPTURE_LMSTUDIO", "true").lower()
-        if eva not in {"true", "false"} or lmstudio not in {"true", "false"}:
+        otel = os.getenv("SITRAILS_OTEL_ENABLED", "false").lower()
+        if (
+            eva not in {"true", "false"}
+            or lmstudio not in {"true", "false"}
+            or otel not in {"true", "false"}
+        ):
             raise ValueError(
-                "SITRAILS_CAPTURE_EVA and SITRAILS_CAPTURE_LMSTUDIO must be true or false"
+                "SITRAILS_CAPTURE_EVA, SITRAILS_CAPTURE_LMSTUDIO, and "
+                "SITRAILS_OTEL_ENABLED must be true or false"
             )
         try:
             port = int(os.getenv("SITRAILS_PORT", "8000"))
@@ -136,6 +144,7 @@ class Settings:
                 )
             ).expanduser(),
             lmstudio_enabled=lmstudio == "true",
+            otel_enabled=otel == "true",
             lmstudio_port=lmstudio_port,
             copilot_sessions=Path(os.environ["SITRAILS_COPILOT_SESSIONS"]).expanduser()
             if os.getenv("SITRAILS_COPILOT_SESSIONS")

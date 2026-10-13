@@ -307,13 +307,25 @@ class Store:
             )
 
     def _prepare(self, event: Event, payload: JsonValue) -> Event:
-        envelope = sanitize(event.model_dump(mode="json"))
+        preserve_reasoning = (
+            event.source.type == "copilot_session"
+            and event.kind in {"assistant.message", "assistant.reasoning"}
+            and event.attributes.get("reasoning_visibility") == "provider_reported_user_visible"
+        ) or (
+            event.source.type == "copilot_otel"
+            and event.kind == "assistant.reasoning"
+            and event.attributes.get("reasoning_visibility") == "provider_reported_opt_in"
+        )
+        envelope = sanitize(
+            event.model_dump(mode="json"),
+            omit_reasoning=not preserve_reasoning,
+        )
         clean = Event.model_validate(envelope.value)
         counts = Counter(clean.redactions)
         counts.update(envelope.counts)
         ref = None
         if payload is not None:
-            body = sanitize(payload)
+            body = sanitize(payload, omit_reasoning=not preserve_reasoning)
             counts.update(body.counts)
             ref = self.objects.put(body.value)
         return clean.model_copy(update={"payload_ref": ref, "redactions": dict(counts)})
@@ -490,6 +502,106 @@ class Store:
                 ),
             )
         return inserted
+
+    def refresh_otel_trace_stats(self, trail_id: UUID) -> None:
+        with self.connection() as db:
+            request_count = db.execute(
+                "SELECT count(DISTINCT json_extract(envelope,'$.span_id')) FROM events "
+                "WHERE trail_id=? AND json_extract(envelope,'$.source.type')='copilot_otel' "
+                "AND json_extract(envelope,'$.attributes.operation')='chat'",
+                (str(trail_id),),
+            ).fetchone()[0]
+            tokens = db.execute(
+                "SELECT sum(coalesce(json_extract(envelope,"
+                "'$.attributes.usage.input_tokens'),0)+coalesce(json_extract(envelope,"
+                "'$.attributes.usage.output_tokens'),0)) FROM events "
+                "WHERE trail_id=? AND kind='usage.reported' "
+                "AND json_extract(envelope,'$.source.type')='copilot_otel'",
+                (str(trail_id),),
+            ).fetchone()[0]
+            model = db.execute(
+                "SELECT json_extract(envelope,'$.attributes.model') FROM events "
+                "WHERE trail_id=? AND json_extract(envelope,'$.source.type')='copilot_otel' "
+                "AND json_extract(envelope,'$.attributes.model')!='unknown' "
+                "ORDER BY seq DESC LIMIT 1",
+                (str(trail_id),),
+            ).fetchone()
+            db.execute(
+                "UPDATE trails SET request_count=?,tokens=?,model=coalesce(?,model) "
+                "WHERE trail_id=?",
+                (request_count, tokens, model[0] if model else None, str(trail_id)),
+            )
+
+    def link_otel_trace_relationships(self, trail_id: UUID) -> None:
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT envelope FROM events WHERE trail_id=? "
+                "AND json_extract(envelope,'$.source.type')='copilot_otel' "
+                "AND json_extract(envelope,'$.trace_id')=? ORDER BY seq",
+                (str(trail_id), trail_id.hex),
+            ).fetchall()
+            by_span: dict[str, list[Event]] = {}
+            for row in rows:
+                event = Event.model_validate_json(row[0])
+                if event.span_id is not None:
+                    by_span.setdefault(event.span_id, []).append(event)
+
+            def primary(span_id: str) -> Event | None:
+                events = by_span.get(span_id, [])
+                return next(
+                    (
+                        event
+                        for kind in ("assistant.message", "tool.completed", "model.request")
+                        for event in events
+                        if event.kind == kind
+                    ),
+                    events[0] if events else None,
+                )
+
+            relationships: dict[str, Relationship] = {}
+            for events in by_span.values():
+                request = next((event for event in events if event.kind == "model.request"), None)
+                response = next(
+                    (event for event in events if event.kind == "assistant.message"), None
+                )
+                if request is not None and response is not None:
+                    edge = Relationship(
+                        relationship_id=uuid5(
+                            trail_id, f"{response.event_id}:caused_by:{request.event_id}"
+                        ),
+                        source_event_id=response.event_id,
+                        target_event_id=request.event_id,
+                        kind="caused_by",
+                        evidence=Evidence(type="reported"),
+                    )
+                    relationships[str(edge.relationship_id)] = edge
+            for events in by_span.values():
+                for child in events:
+                    if child.parent_span_id is None:
+                        continue
+                    parent = primary(child.parent_span_id)
+                    target = primary(child.span_id or "")
+                    if parent is None or target is None or parent.event_id == target.event_id:
+                        continue
+                    edge = Relationship(
+                        relationship_id=uuid5(
+                            trail_id, f"{parent.event_id}:parent_of:{target.event_id}"
+                        ),
+                        source_event_id=parent.event_id,
+                        target_event_id=target.event_id,
+                        kind="parent_of",
+                        evidence=Evidence(type="reported"),
+                    )
+                    relationships[str(edge.relationship_id)] = edge
+            pending = [
+                edge
+                for edge in relationships.values()
+                if not db.execute(
+                    "SELECT 1 FROM relationships WHERE relationship_id=?",
+                    (str(edge.relationship_id),),
+                ).fetchone()
+            ]
+            self._relationships(db, pending)
 
     def event_payload(self, event_id: UUID) -> dict[str, JsonValue]:
         with self.connection() as db:

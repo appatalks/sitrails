@@ -33,29 +33,27 @@ inspect, and connect over time.
 
 The current release supports saved **VS Code / Copilot** sessions, ordinary
 **EVA** conversation and memory evidence, **LM Studio** model diagnostics, and
-an optional **OpenAI-compatible proxy**.
+an optional **OpenAI-compatible proxy** or **VS Code Copilot Chat OpenTelemetry**
+receiver.
 
 Supported passive collectors work without rerouting your client. Capture
 coverage varies by source, and Sitrails makes missing evidence visible.
 
 ## Get started
 
-Install [uv](https://docs.astral.sh/uv/), then run Sitrails directly:
+Install and start Sitrails on macOS or Linux with one command:
 
 ```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz sitrails
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh && UV_TOOL_BIN_DIR="$HOME/.local/bin" "$HOME/.local/bin/uv" tool install --force https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz && "$HOME/.local/bin/sitrails" start --otel
 ```
 
-For a permanent command, install it once and then run it:
-
-```sh
-uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz
-sitrails
-```
+This installs Astral's `uv`, installs Sitrails from the current `main` branch,
+and starts the local OTLP/HTTP receiver. The command uses only tools available
+by default on macOS and most Linux systems (`curl` and `sh`).
 
 Open **http://127.0.0.1:8000** and continue using your AI tools normally.
-Permanent installs can be updated to the latest stable release with
-`sitrails update`.
+To capture built-in VS Code Copilot Chat, also enable its exporter in VS Code;
+see the [technical guide](readme-2.md#capture-built-in-copilot-chat-through-opentelemetry).
 
 For setup options, supported capture paths, configuration, and troubleshooting,
 see the [technical guide](readme-2.md).

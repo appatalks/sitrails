@@ -24,7 +24,7 @@ from sitrails.capture import (
 from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status, TrailImport
 from sitrails.redaction import parse_json
 
-MAX_SESSION_BYTES = 32 * 1024 * 1024
+MAX_SESSION_BYTES = 64 * 1024 * 1024
 MAX_EVENTS = 10000
 MAX_FILES = 1000
 AGENT = "VS Code / Copilot"
@@ -39,7 +39,12 @@ def read_session(path: Path) -> bytes:
             raise SessionFormatError("Session source must be a regular file")
         raw = handle.read(MAX_SESSION_BYTES + 1)
     if len(raw) > MAX_SESSION_BYTES:
-        raise SessionFormatError("Session file exceeds the 32 MiB read limit")
+        limit = (
+            f"{MAX_SESSION_BYTES // (1024 * 1024)} MiB"
+            if MAX_SESSION_BYTES % (1024 * 1024) == 0
+            else f"{MAX_SESSION_BYTES} bytes"
+        )
+        raise SessionFormatError(f"Session file exceeds the {limit} read limit")
     if not raw:
         raise SessionFormatError("Session file is empty or being rewritten")
     return raw
@@ -130,10 +135,17 @@ def reconstruct(entries: list[dict[str, JsonValue]]) -> dict[str, JsonValue]:
 
 
 class CopilotAdapter:
-    def __init__(self, directory: Path, capture_content: bool, max_body_bytes: int):
+    def __init__(
+        self,
+        directory: Path,
+        capture_content: bool,
+        max_body_bytes: int,
+        capture_reasoning: bool = False,
+    ):
         self.directory = directory
         self.capture_content = capture_content
         self.max_body_bytes = max_body_bytes
+        self.capture_reasoning = capture_reasoning
 
     def source(self, format_name: str) -> Source:
         return Source(
@@ -155,6 +167,7 @@ class CopilotAdapter:
         key: str,
         status: Status = "ok",
         revision: bool = True,
+        preserve_reasoning: bool = False,
     ) -> tuple[Event, JsonValue]:
         event = Event(
             trail_id=trail_id,
@@ -172,9 +185,10 @@ class CopilotAdapter:
             payload,
             self.capture_content,
             self.max_body_bytes,
+            preserve_reasoning=preserve_reasoning,
         )
         event = (
-            identified(event, payload, key)
+            identified(event, payload, key, preserve_reasoning=preserve_reasoning)
             if revision
             else event.model_copy(
                 update={"event_id": uuid5(trail_id, key)},
@@ -238,26 +252,29 @@ class CopilotAdapter:
             state_value = state.get("value", 2 if request.get("isCanceled") is True else 0)
             if type(state_value) is not int or state_value not in {0, 1, 2, 3, 4}:
                 raise SessionFormatError("Unsupported response state")
+            in_progress = state_value in {0, 4}
             latest = max(latest, at)
-            if state_value in {0, 4}:
+            if in_progress:
                 pending = True
-                previous = user
-                continue
-            status: Status = (
-                "ok" if state_value == 1 else ("cancelled" if state_value == 2 else "error")
-            )
-            failed |= status == "error"
-            cancelled |= status == "cancelled"
-            response_time = state.get(
-                "completedAt",
-                request.get("responseTimestamp", request["timestamp"]),
-            )
-            finished = timestamp(response_time)
+                status: Status = "active"
+                finished = at
+            else:
+                status = (
+                    "ok" if state_value == 1 else ("cancelled" if state_value == 2 else "error")
+                )
+                failed |= status == "error"
+                cancelled |= status == "cancelled"
+                response_time = state.get(
+                    "completedAt",
+                    request.get("responseTimestamp", request["timestamp"]),
+                )
+                finished = timestamp(response_time)
             latest = max(latest, finished)
             parts = request.get("response", [])
             if not isinstance(parts, list):
                 raise SessionFormatError("Invalid response parts")
             texts: list[JsonValue] = []
+            visible_reasoning: list[JsonValue] = []
             tools: list[dict[str, JsonValue]] = []
             filtered_reasoning = 0
             for part in parts:
@@ -265,7 +282,18 @@ class CopilotAdapter:
                     raise SessionFormatError("Invalid response part")
                 part_kind = part.get("kind")
                 if part_kind == "thinking":
-                    filtered_reasoning += 1
+                    value = part.get("value")
+                    if isinstance(value, str):
+                        text = value
+                    elif isinstance(value, list):
+                        chunks = [item for item in value if isinstance(item, str)]
+                        text = "".join(chunks) if len(chunks) == len(value) else ""
+                    else:
+                        text = ""
+                    if self.capture_reasoning and text:
+                        visible_reasoning.append(text)
+                    else:
+                        filtered_reasoning += 1
                 elif part_kind == "toolInvocationSerialized":
                     tools.append(part)
                 elif part_kind is None and isinstance(part.get("value"), str):
@@ -293,7 +321,17 @@ class CopilotAdapter:
                 "usage": usage,
                 "usage_evidence": "reported",
                 "reasoning_parts_omitted": filtered_reasoning,
+                "response_state": "in_progress" if in_progress else "complete",
             }
+            if visible_reasoning:
+                response_attrs["reasoning_visibility"] = "provider_reported_user_visible"
+                response_attrs["reasoning_parts_captured"] = len(visible_reasoning)
+            response_payload: dict[str, JsonValue] = {
+                "content": texts,
+                "error": request.get("result") if status == "error" else None,
+            }
+            if visible_reasoning:
+                response_payload["visible_reasoning"] = visible_reasoning
             assistant, payload = self.event(
                 trail,
                 source,
@@ -302,9 +340,10 @@ class CopilotAdapter:
                 finished,
                 Actor(type="agent", name=AGENT),
                 response_attrs,
-                {"content": texts, "error": request.get("result") if status == "error" else None},
+                response_payload,
                 f"response:{request_id}",
                 status,
+                preserve_reasoning=bool(visible_reasoning),
             )
             events.append((assistant, payload))
             edges.append(relation(assistant, user))
@@ -341,7 +380,9 @@ class CopilotAdapter:
                         "tool_call_id": tool_id,
                         "reported_complete": complete,
                         "execution_evidence": "session_report",
-                        "timestamp_precision": "turn_completion",
+                        "timestamp_precision": "session_snapshot"
+                        if in_progress
+                        else "turn_completion",
                     },
                     tool_payload,
                     f"tool:{request_id}:{tool_id}:{i}",
@@ -397,6 +438,7 @@ class CopilotAdapter:
         edges: list[Relationship] = []
         originals: dict[str, Event] = {}
         tool_starts: dict[str, Event] = {}
+        reasoning_tool_starts: dict[str, Event] = {}
         turns: set[str] = set()
         request_count = 0
         failed = False
@@ -441,6 +483,9 @@ class CopilotAdapter:
                 attrs["original_parent_id"] = string_value(parent_id)
                 attrs["parent_evidence_available"] = parent_id in originals
             payload: JsonValue = None
+            preserve_reasoning = False
+            reasoning_tool_call: str | None = None
+            visible_reasoning: str | None = None
             status: Status = "ok"
             actor = Actor(type="agent", name=AGENT)
             subject = kind.replace(".", " ").capitalize()
@@ -468,7 +513,7 @@ class CopilotAdapter:
                     requests = values.get("toolRequests", [])
                     if not isinstance(requests, list):
                         raise SessionFormatError("Invalid SDK tool requests")
-                    payload = {
+                    assistant_payload: dict[str, JsonValue] = {
                         "content": content,
                         "tool_requests": [
                             {
@@ -480,28 +525,66 @@ class CopilotAdapter:
                             if isinstance(tool, dict)
                         ],
                     }
+                    if self.capture_reasoning:
+                        raw_reasoning = values.get("reasoningText")
+                        if isinstance(raw_reasoning, str):
+                            visible_reasoning = raw_reasoning
+                        elif isinstance(raw_reasoning, list):
+                            chunks = [
+                                part for part in raw_reasoning if isinstance(part, str)
+                            ]
+                            if len(chunks) == len(raw_reasoning):
+                                visible_reasoning = "".join(chunks)
+                    payload = assistant_payload
             elif kind.startswith("tool.execution_"):
                 call = string_value(values.get("toolCallId"))
+                if kind == "tool.execution_complete" and call in reasoning_tool_starts:
+                    originals[original_id] = reasoning_tool_starts[call]
+                    continue
                 start_event = tool_starts.get(call)
                 tool_name = values.get(
                     "toolName", start_event.actor.name if start_event else "Unknown tool"
                 )
                 tool_name = string_value(tool_name)
-                actor = Actor(type="tool", name=tool_name)
-                attrs.update(tool=tool_name, tool_call_id=call, execution_evidence="session_report")
-                subject = (
-                    f"Reported tool {'start' if kind.endswith('start') else 'result'}: {tool_name}"
-                )
-                output_kind = "tool.started" if kind.endswith("start") else "tool.completed"
-                if kind.endswith("start"):
-                    status = "active"
-                    payload = {"arguments": values.get("arguments")}
+                if tool_name == "think" and kind.endswith("start"):
+                    actor = Actor(type="agent", name=AGENT)
+                    subject = "Copilot visible reasoning"
+                    output_kind = "assistant.reasoning"
+                    status = "ok"
+                    attrs.update(
+                        tool=tool_name,
+                        tool_call_id=call,
+                        reasoning_parts_omitted=1,
+                        execution_evidence="session_report",
+                    )
+                    arguments = values.get("arguments")
+                    thought = arguments.get("thought") if isinstance(arguments, dict) else None
+                    if self.capture_reasoning and isinstance(thought, str) and thought:
+                        payload = {"visible_reasoning": [thought]}
+                        attrs["reasoning_visibility"] = "provider_reported_user_visible"
+                        attrs["reasoning_parts_captured"] = 1
+                        del attrs["reasoning_parts_omitted"]
+                        preserve_reasoning = True
+                    reasoning_tool_call = call
                 else:
-                    success = values.get("success")
-                    if not isinstance(success, bool):
-                        raise SessionFormatError("SDK tool result is missing success")
-                    status = "ok" if success else "error"
-                    payload = {"result": values.get("result"), "error": values.get("error")}
+                    actor = Actor(type="tool", name=tool_name)
+                    attrs.update(
+                        tool=tool_name,
+                        tool_call_id=call,
+                        execution_evidence="session_report",
+                    )
+                    action = "start" if kind.endswith("start") else "result"
+                    subject = f"Reported tool {action}: {tool_name}"
+                    output_kind = "tool.started" if kind.endswith("start") else "tool.completed"
+                    if kind.endswith("start"):
+                        status = "active"
+                        payload = {"arguments": values.get("arguments")}
+                    else:
+                        success = values.get("success")
+                        if not isinstance(success, bool):
+                            raise SessionFormatError("SDK tool result is missing success")
+                        status = "ok" if success else "error"
+                        payload = {"result": values.get("result"), "error": values.get("error")}
             elif kind in {"assistant.turn_start", "assistant.turn_end"}:
                 turn_id = string_value(values.get("turnId"))
                 attrs["turn_id"] = turn_id
@@ -567,8 +650,30 @@ class CopilotAdapter:
                 f"sdk:{original_id}",
                 status,
                 revision=False,
+                preserve_reasoning=preserve_reasoning,
             )
             events.append((event, payload))
+            if visible_reasoning:
+                reasoning_event, reasoning_payload = self.event(
+                    trail,
+                    source,
+                    "assistant.reasoning",
+                    "Copilot visible reasoning",
+                    at,
+                    Actor(type="agent", name=AGENT),
+                    {
+                        **attrs,
+                        "reasoning_visibility": "provider_reported_user_visible",
+                        "source_event_id": str(event.event_id),
+                    },
+                    {"visible_reasoning": [visible_reasoning]},
+                    f"sdk:reasoning:{original_id}",
+                    status,
+                    revision=False,
+                    preserve_reasoning=True,
+                )
+                events.append((reasoning_event, reasoning_payload))
+                edges.append(relation(reasoning_event, event))
             if kind == "assistant.message" and isinstance(api_call, str) and api_call:
                 receipt, _ = self.event(
                     trail,
@@ -588,7 +693,10 @@ class CopilotAdapter:
             if isinstance(parent_id, str) and parent_id in originals:
                 edges.append(relation(event, originals[parent_id], "followed_by"))
             if kind == "tool.execution_start":
-                tool_starts[str(attrs["tool_call_id"])] = event
+                if reasoning_tool_call is not None:
+                    reasoning_tool_starts[reasoning_tool_call] = event
+                else:
+                    tool_starts[str(attrs["tool_call_id"])] = event
             elif kind == "tool.execution_complete":
                 started = tool_starts.get(str(attrs["tool_call_id"]))
                 if started:

@@ -50,6 +50,8 @@ def bounded_payload(
     payload: JsonValue,
     capture_content: bool,
     max_body_bytes: int,
+    *,
+    preserve_reasoning: bool = False,
 ) -> tuple[Event, JsonValue]:
     if not capture_content:
         return event.model_copy(
@@ -57,7 +59,8 @@ def bounded_payload(
                 "attributes": {**event.attributes, "capture": "metadata_only"},
             }
         ), None
-    if len(canonical(sanitize(payload).value)) > max_body_bytes:
+    clean_payload = sanitize(payload, omit_reasoning=not preserve_reasoning).value
+    if len(canonical(clean_payload)) > max_body_bytes:
         return event.model_copy(
             update={
                 "attributes": {**event.attributes, "capture": "oversized"},
@@ -66,13 +69,22 @@ def bounded_payload(
     return event, payload
 
 
-def identified(event: Event, payload: JsonValue, key: str) -> Event:
-    clean = sanitize(event.model_dump(mode="json", exclude={"event_id"})).value
+def identified(
+    event: Event,
+    payload: JsonValue,
+    key: str,
+    *,
+    preserve_reasoning: bool = False,
+) -> Event:
+    clean = sanitize(
+        event.model_dump(mode="json", exclude={"event_id"}),
+        omit_reasoning=not preserve_reasoning,
+    ).value
     digest = hashlib.sha256(
         canonical(
             {
                 "event": clean,
-                "payload": sanitize(payload).value,
+                "payload": sanitize(payload, omit_reasoning=not preserve_reasoning).value,
             }
         )
     ).hexdigest()

@@ -376,8 +376,9 @@ async function applyWindow() {
 async function showSettings() {
   state.settings = await api("/api/settings");
   const preferences = prefs();
-  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
-    $(id).checked = preferences[key]; $(id).disabled = !state.settings.capabilities[key];
+  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+    $(id).checked = preferences[key];
+    $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
@@ -415,10 +416,16 @@ bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => 
 bind("nav-agent-glass", () => switchSection("agent-glass"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
 $("setting-theme").addEventListener("change", () => applyTheme($("setting-theme").value));
+$("setting-payloads").addEventListener("change", () => {
+  const reasoning = $("setting-copilot-reasoning");
+  if (!$("setting-payloads").checked) reasoning.checked = false;
+  reasoning.disabled = !$("setting-payloads").checked || !state.settings.capabilities.capture_copilot_reasoning;
+});
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
+    capture_copilot_reasoning: $("setting-copilot-reasoning").checked,
     eva_enabled: $("setting-eva").checked, lmstudio_enabled: $("setting-lmstudio").checked,
     refresh_seconds: Number($("setting-refresh").value), event_page_size: Number($("setting-page-size").value),
     timezone: $("setting-timezone").value, theme: $("setting-theme").value,

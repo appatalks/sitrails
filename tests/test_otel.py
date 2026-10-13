@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import base64
+import json
+from copy import deepcopy
+from dataclasses import replace
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+import httpx
+import pytest
+from google.protobuf.json_format import ParseDict
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+    ExportMetricsServiceRequest,
+)
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+from sitrails.app import create_app
+from sitrails.models import UserPreferences
+from sitrails.storage import Store
+
+TRACE_ID = "a" * 32
+ROOT_SPAN = "b" * 16
+CHAT_SPAN = "c" * 16
+TOOL_SPAN = "d" * 16
+TIMESTAMP = "1791130000000000000"
+CANARY = "sk-copilotSyntheticCredential123456"
+REASONING = "synthetic-otel-reasoning"
+
+
+def attr(key, value):
+    return {"key": key, "value": {"stringValue": value}}
+
+
+def int_attr(key, value):
+    return {"key": key, "value": {"intValue": str(value)}}
+
+
+def span(span_id, name, operation, attributes, parent=""):
+    result = {
+        "traceId": TRACE_ID,
+        "spanId": span_id,
+        "name": name,
+        "startTimeUnixNano": TIMESTAMP,
+        "endTimeUnixNano": str(int(TIMESTAMP) + 1_000_000_000),
+        "attributes": [
+            attr("gen_ai.operation.name", operation),
+            attr("gen_ai.provider.name", "github"),
+            attr("gen_ai.agent.name", "copilot"),
+            attr("gen_ai.request.model", "gpt-4o"),
+            *attributes,
+        ],
+        "status": {"code": "STATUS_CODE_OK"},
+    }
+    if parent:
+        result["parentSpanId"] = parent
+    return result
+
+
+def trace_request():
+    return {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": [attr("service.name", "copilot-chat")]},
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            span(
+                                ROOT_SPAN,
+                                "invoke_agent copilot",
+                                "invoke_agent",
+                                [
+                                    attr(
+                                        "gen_ai.input.messages",
+                                        json.dumps(
+                                            [{"role": "user", "content": f"Inspect {CANARY}"}]
+                                        ),
+                                    ),
+                                ],
+                            ),
+                            span(
+                                CHAT_SPAN,
+                                "chat gpt-4o",
+                                "chat",
+                                [
+                                    int_attr("gen_ai.usage.input_tokens", 8),
+                                    int_attr("gen_ai.usage.output_tokens", 4),
+                                    attr(
+                                        "gen_ai.output.messages",
+                                        json.dumps(
+                                            [
+                                                {"role": "assistant", "content": "Visible answer"},
+                                                {"type": "reasoning", "text": REASONING},
+                                            ]
+                                        ),
+                                    ),
+                                ],
+                                ROOT_SPAN,
+                            ),
+                            span(
+                                TOOL_SPAN,
+                                "execute_tool readFile",
+                                "execute_tool",
+                                [
+                                    attr("gen_ai.tool.name", "readFile"),
+                                    attr(
+                                        "gen_ai.tool.call.arguments",
+                                        '{"password":"synthetic-tool-secret","path":"auth.py"}',
+                                    ),
+                                    attr(
+                                        "gen_ai.tool.call.result",
+                                        '{"content":"synthetic-tool-result"}',
+                                    ),
+                                ],
+                                ROOT_SPAN,
+                            ),
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def metrics_request():
+    return {
+        "resourceMetrics": [
+            {
+                "resource": {"attributes": [attr("service.name", "copilot-chat")]},
+                "scopeMetrics": [
+                    {
+                        "scope": {"name": "github.copilot.chat"},
+                        "metrics": [
+                            {
+                                "name": "copilot_chat.session.count",
+                                "unit": "{session}",
+                                "sum": {
+                                    "aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE",
+                                    "isMonotonic": True,
+                                    "dataPoints": [
+                                        {
+                                            "attributes": [attr("gen_ai.agent.name", "copilot")],
+                                            "timeUnixNano": TIMESTAMP,
+                                            "asInt": "2",
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+async def post_traces(app, body, content_type="application/json"):
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            return await client.post(
+                "/v1/traces",
+                content=body,
+                headers={"content-type": content_type},
+            )
+
+
+async def post_metrics(app, body, content_type="application/json"):
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            return await client.post(
+                "/v1/metrics",
+                content=body,
+                headers={"content-type": content_type},
+            )
+
+
+@pytest.mark.asyncio
+async def test_otlp_receiver_disabled_by_default(settings):
+    app = create_app(settings)
+    response = await post_traces(app, b"{}")
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_otlp_json_capture_redaction_dedup_and_parent_links(settings):
+    configured = replace(settings, otel_enabled=True)
+    app = create_app(configured)
+    content = json.dumps(trace_request()).encode()
+    response = await post_traces(app, content)
+    assert response.status_code == 200
+    assert response.json() == {}
+    trail_id = UUID(TRACE_ID)
+    exported = app.state.store.export(trail_id)
+    encoded = json.dumps(exported)
+    assert "Visible answer" in encoded
+    assert "synthetic-tool-result" in encoded
+    assert "auth.py" in encoded
+    for secret in (CANARY, "synthetic-tool-secret", REASONING):
+        assert secret not in encoded
+    assert len(exported["events"]) == 4
+    assert len(exported["relationships"]) == 2
+    assert exported["trail"]["source_types"] == "copilot_otel"
+    assert exported["trail"]["request_count"] == 1
+    assert exported["trail"]["tokens"] == 12
+    glass = app.state.agent_glass.snapshot()
+    assert "Visible answer" in json.dumps(glass)
+    assert CANARY not in json.dumps(glass)
+
+    duplicate = await post_traces(app, content)
+    assert duplicate.status_code == 200
+    assert app.state.store.trail(trail_id)["event_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_otlp_links_spans_across_export_batches(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    spans = trace_request()["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    first = {
+        "resourceSpans": [
+            {"resource": {"attributes": []}, "scopeSpans": [{"spans": [spans[1]]}]}
+        ]
+    }
+    second = {
+        "resourceSpans": [
+            {"resource": {"attributes": []}, "scopeSpans": [{"spans": [spans[0]]}]}
+        ]
+    }
+    assert (await post_traces(app, json.dumps(first).encode())).status_code == 200
+    assert (await post_traces(app, json.dumps(second).encode())).status_code == 200
+    trail_id = UUID(TRACE_ID)
+    exported = app.state.store.export(trail_id)
+    assert len(exported["relationships"]) == 1
+    assert app.state.store.trail(trail_id)["request_count"] == 1
+    assert app.state.store.trail(trail_id)["tokens"] == 12
+
+
+@pytest.mark.asyncio
+async def test_otlp_reasoning_is_separate_and_opt_in(settings):
+    configured = replace(settings, otel_enabled=True)
+    store = Store(configured.home)
+    store.save_preferences(
+        UserPreferences(
+            capture_content=True,
+            copilot_enabled=False,
+            capture_copilot_reasoning=True,
+            eva_enabled=False,
+            lmstudio_enabled=False,
+        ).model_dump(mode="json")
+    )
+    app = create_app(configured)
+    response = await post_traces(app, json.dumps(trace_request()).encode())
+    assert response.status_code == 200
+    exported = app.state.store.export(UUID(TRACE_ID))
+    reasoning = [event for event in exported["events"] if event["kind"] == "assistant.reasoning"]
+    assert len(reasoning) == 1
+    assert reasoning[0]["attributes"]["reasoning_visibility"] == "provider_reported_opt_in"
+    assert REASONING in json.dumps(exported)
+
+
+@pytest.mark.asyncio
+async def test_otlp_protobuf_http_export(settings):
+    configured = replace(settings, otel_enabled=True)
+    app = create_app(configured)
+    proto = ExportTraceServiceRequest()
+    json_proto = deepcopy(trace_request())
+    for resource in json_proto["resourceSpans"]:
+        for scope in resource["scopeSpans"]:
+            for item in scope["spans"]:
+                for key in ("traceId", "spanId", "parentSpanId"):
+                    if key in item:
+                        item[key] = base64.b64encode(bytes.fromhex(item[key])).decode("ascii")
+    ParseDict(json_proto, proto)
+    response = await post_traces(app, proto.SerializeToString(), "application/x-protobuf")
+    assert response.status_code == 200
+    assert response.content == b""
+    exported = app.state.store.export(UUID(TRACE_ID))
+    assert "Visible answer" in json.dumps(exported)
+
+
+@pytest.mark.asyncio
+async def test_otlp_metrics_are_persisted_and_retry_safe(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    content = json.dumps(metrics_request()).encode()
+    response = await post_metrics(app, content)
+    assert response.status_code == 200
+    assert response.json() == {}
+    trail_id = uuid5(NAMESPACE_URL, "sitrails:copilot-otel-metrics:copilot-chat")
+    exported = app.state.store.export(trail_id)
+    assert len(exported["events"]) == 1
+    metric = exported["events"][0]
+    assert metric["kind"] == "metric.reported"
+    assert metric["attributes"]["metric_name"] == "copilot_chat.session.count"
+    assert metric["attributes"]["value"] == 2
+
+    proto = ExportMetricsServiceRequest()
+    ParseDict(metrics_request(), proto)
+    duplicate = await post_metrics(app, proto.SerializeToString(), "application/x-protobuf")
+    assert duplicate.status_code == 200
+    assert app.state.store.trail(trail_id)["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_otlp_rejects_oversize_and_invalid_payload(settings):
+    configured = replace(settings, otel_enabled=True, max_body_bytes=1024)
+    app = create_app(configured)
+    too_large = await post_traces(app, b" " * 1025)
+    assert too_large.status_code == 413
+    malformed = await post_traces(app, b"{")
+    assert malformed.status_code == 400

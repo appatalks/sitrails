@@ -33,6 +33,8 @@ from sitrails.models import (
     UserPreferences,
 )
 from sitrails.monitoring import Monitoring
+from sitrails.otel import CopilotOTelCollector, OTelFormatError
+from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
 from sitrails.storage import Store
@@ -98,9 +100,13 @@ def create_app(
     capabilities = {
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
+        "capture_copilot_reasoning": defaults.copilot_enabled and settings.capture_content,
         "eva_enabled": settings.eva_enabled,
         "lmstudio_enabled": settings.lmstudio_enabled,
     }
+    capabilities["capture_copilot_reasoning"] = (
+        (defaults.copilot_enabled or settings.otel_enabled) and settings.capture_content
+    )
     preferences = preferences.model_copy(
         update={
             key: getattr(preferences, key) and available for key, available in capabilities.items()
@@ -116,7 +122,11 @@ def create_app(
             max_keepalive_connections=settings.max_concurrent,
         ),
     )
-    agent_glass = AgentGlass(preferences.capture_content, settings.max_body_bytes)
+    agent_glass = AgentGlass(
+        preferences.capture_content,
+        settings.max_body_bytes,
+        preferences.capture_copilot_reasoning,
+    )
     recorder = Recorder(
         replace(settings, capture_content=preferences.capture_content),
         store,
@@ -130,10 +140,16 @@ def create_app(
             store,
             preferences.capture_content,
             settings.max_body_bytes,
+            on_session_update=agent_glass.sync_copilot,
+            capture_reasoning=preferences.capture_copilot_reasoning,
         )
     elif preferences.copilot_enabled and settings.copilot_auto_discover:
         collector = AutomaticCopilotCollector(
-            store, preferences.capture_content, settings.max_body_bytes
+            store,
+            preferences.capture_content,
+            settings.max_body_bytes,
+            on_session_update=agent_glass.sync_copilot,
+            capture_reasoning=preferences.capture_copilot_reasoning,
         )
     collector_lock = anyio.Lock()
     eva = (
@@ -155,6 +171,22 @@ def create_app(
             settings.max_body_bytes,
         )
         if preferences.lmstudio_enabled
+        else None
+    )
+    otel = (
+        CopilotOTelCollector(
+            store,
+            preferences.capture_content,
+            settings.max_body_bytes,
+            preferences.capture_copilot_reasoning,
+            on_trace_update=agent_glass.sync_copilot,
+        )
+        if settings.otel_enabled
+        else None
+    )
+    otel_metrics = (
+        CopilotOTelMetricsCollector(store, settings.max_body_bytes)
+        if settings.otel_enabled
         else None
     )
 
@@ -238,11 +270,16 @@ def create_app(
             observing.append("EVA saved conversations, memory snapshots and source lineage")
         if lmstudio is not None and lmstudio.status in {"subscribed", "degraded"}:
             observing.append("LM Studio formatted model input and completed output")
+        if otel is not None and otel_metrics is not None:
+            observing.append(
+                "VS Code Copilot Chat OpenTelemetry traces and metrics (local OTLP/HTTP)"
+            )
         enabled = (
             settings.proxy_enabled
             or collector is not None
             or eva is not None
             or lmstudio is not None
+            or otel is not None
         )
         return {
             "version": __version__,
@@ -253,18 +290,27 @@ def create_app(
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
+            "otel": {
+                "enabled": True,
+                "traces": otel.disclosure(),
+                "metrics": otel_metrics.disclosure() if otel_metrics else {},
+            }
+            if otel
+            else {"enabled": False},
             "active_requests": recorder.active,
             "active_sessions": await anyio.to_thread.run_sync(store.active_session_count),
             "upstream": settings.upstream,
             "capture_content": preferences.capture_content,
+            "capture_copilot_reasoning": preferences.capture_copilot_reasoning,
             "max_body_bytes": settings.max_body_bytes,
+            "otel_enabled": settings.otel_enabled,
             "observing": observing,
             "not_observing": [
                 "Independent MCP / filesystem / shell observation",
                 "Arbitrary encrypted AI traffic or system-level interception",
                 "EVA memory retrieval influence unless explicitly recorded by its source",
             ],
-            "not_persisted": ["HTTP credentials and cookies", "Hidden reasoning fields"],
+            "not_persisted": ["HTTP credentials and cookies", "Hidden internal reasoning"],
             "privacy_notice": "Redaction is best-effort. Recorded content may remain sensitive.",
         }
 
@@ -357,12 +403,16 @@ def create_app(
                             store,
                             desired.capture_content,
                             settings.max_body_bytes,
+                            on_session_update=agent_glass.sync_copilot,
+                            capture_reasoning=desired.capture_copilot_reasoning,
                         )
                         if settings.copilot_sessions is not None
                         else AutomaticCopilotCollector(
                             store,
                             desired.capture_content,
                             settings.max_body_bytes,
+                            on_session_update=agent_glass.sync_copilot,
+                            capture_reasoning=desired.capture_copilot_reasoning,
                         )
                     )
             except (OSError, ValueError):
@@ -405,7 +455,15 @@ def create_app(
                         else None
                     )
                     recorder.settings = replace(settings, capture_content=desired.capture_content)
-                    agent_glass.configure(desired.capture_content)
+                    agent_glass.configure(
+                        desired.capture_content,
+                        desired.capture_copilot_reasoning,
+                    )
+                    if otel is not None and otel_metrics is not None:
+                        otel.configure(
+                            desired.capture_content,
+                            desired.capture_copilot_reasoning,
+                        )
                     app.state.collector = collector
                     app.state.eva = eva
                     app.state.lmstudio = lmstudio
@@ -546,6 +604,54 @@ def create_app(
     if settings.proxy_enabled:
         for path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
             app.add_api_route(path, recorder.proxy, methods=["POST"])
+
+    if otel is not None and otel_metrics is not None:
+
+        @app.post("/v1/traces")
+        async def otel_traces(request: Request) -> Response:
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > settings.max_body_bytes:
+                    raise HTTPException(413, "OTLP request exceeds the configured body limit")
+            try:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        otel.ingest,
+                        bytes(body),
+                        request.headers.get("content-type", ""),
+                    )
+                )
+            except OTelFormatError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
+                "application/json"
+            ):
+                return JSONResponse({})
+            return Response(b"", media_type="application/x-protobuf")
+
+        @app.post("/v1/metrics")
+        async def otel_metric_export(request: Request) -> Response:
+            body = bytearray()
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > settings.max_body_bytes:
+                    raise HTTPException(413, "OTLP request exceeds the configured body limit")
+            try:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        otel_metrics.ingest,
+                        bytes(body),
+                        request.headers.get("content-type", ""),
+                    )
+                )
+            except OTelFormatError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
+                "application/json"
+            ):
+                return JSONResponse({})
+            return Response(b"", media_type="application/x-protobuf")
 
     @app.post("/api/collectors/copilot/scan")
     async def scan_copilot() -> dict[str, JsonValue]:

@@ -48,19 +48,39 @@ Only direct UUID-named JSON/JSONL native files or the SDK
 reads, or changes to VS Code/Copilot configuration. When native JSON and JSONL
 coexist, JSONL takes precedence, matching VS Code.
 
-Native capture includes user text, terminal assistant markdown, reported model
-and usage, and serialized tool reports/results. Thinking response parts, unsent
-drafts, queued requests, and unsupported response parts are excluded. Tool
-timestamps use the turn-completion timestamp, explicitly labeled as that
-precision; no per-tool latency is fabricated.
+Native capture includes user text, in-progress and terminal assistant markdown,
+reported model and usage, and serialized tool reports/results. Changed
+in-progress snapshots are retained as immutable session evidence revisions and
+can appear in Agent Glass after the next collector scan. Serialized Copilot
+`thinking` parts are excluded by default. The separate **Capture visible
+Copilot reasoning** opt-in preserves only those provider-reported parts in
+session files, as a labeled part of the assistant event; this is not a claim of
+complete hidden model reasoning. Unsent drafts, queued requests, and
+unsupported response parts are excluded. In-progress tool timestamps identify
+the persisted session snapshot; completed tool timestamps use the
+turn-completion timestamp. No per-tool latency is fabricated, and file updates
+are not guaranteed to arrive token-by-token.
 
 SDK capture includes start/resume/idle/shutdown/error/model-change events,
 user/assistant messages, turn starts/ends, tool starts/completions, and explicit
-tool-call-ID links. System messages, hooks, reasoning fields, usage checkpoints,
-and other unsupported types are omitted and counted in `capture.coverage`.
+tool-call-ID links. System messages, hooks, usage checkpoints, and other
+unsupported types are omitted and counted in `capture.coverage`. With **Capture
+visible Copilot reasoning** enabled, persisted `think` tool parts and SDK
+`reasoningText` values are separated into provider-reported reasoning events.
+VS Code maps the `think` tool part to a thinking progress part and SDK
+`reasoningText` to a reasoning response part. This does not guarantee that every
+captured value was rendered to the user. No hidden reasoning is inferred.
 Message payloads and tool argument/result fields use an allowlist. Source
-parent links are included only when both endpoints are supported/imported.
-No complete model prompt or hidden chain-of-thought capture is claimed.
+parent links are included only when both endpoints are supported/imported. No
+complete model prompt or hidden chain-of-thought capture is claimed.
+Agent Glass reflects in-progress SDK events when their `events.jsonl` file
+changes; this is session-reported activity, not direct observation of the
+Copilot Chat renderer.
+
+VS Code may list external chat sessions using metadata-only index entries.
+Those entries do not contain message content, and Sitrails does not read the
+source SQLite index for transcripts. Capture requires a corresponding local
+session log or SDK event file.
 SDK usage is unavailable when the source does not persist usage events; it is
 never guessed from checkpoints. The monitoring extension accepts verified
 `assistant.usage` events when present and preserves reported input/output/cache
@@ -72,6 +92,47 @@ original evidence.
 numeric cumulative subscription counters. Fractional premium units are valid.
 Cache/prompt state, account/quota payloads, and reasoning are not copied. These
 counters are not model token counts or USD spend.
+
+## VS Code Copilot Chat OpenTelemetry receiver
+
+`sitrails start --otel` or `SITRAILS_OTEL_ENABLED=true` enables local OTLP/HTTP
+ingestion at `/v1/traces` and `/v1/metrics`. The receiver accepts OTLP JSON and
+protobuf, applies the request-size limit, and imports trace spans as a Trail
+with span-parent relationships. Tool spans remain reported tool activity, not
+independently verified execution. Metric points are recorded as metadata-only
+events. Duplicate exported spans and metric points are idempotent.
+
+Configure VS Code's supported exporter explicitly; Sitrails does not edit
+editor settings:
+
+```json
+{
+  "github.copilot.chat.otel.enabled": true,
+  "github.copilot.chat.otel.exporterType": "otlp-http",
+  "github.copilot.chat.otel.otlpEndpoint": "http://127.0.0.1:8000",
+  "github.copilot.chat.otel.captureContent": true
+}
+```
+
+VS Code content capture is off by default. When enabled, exported spans can
+include prompts, responses, system instructions, tool schemas, arguments, and
+results. Sitrails stores content only when its own payload-capture policy allows
+it; recognized secrets are redacted before persistence. Content may still
+include sensitive code or personal data. The listener is restricted to the
+configured loopback host.
+
+Spans arrive when the exporter flushes them, not token-by-token. Agent Glass
+shows sanitized snapshots from received spans. The VS Code exporter documents
+reasoning-token counts, but does not guarantee raw visible-thinking text.
+Explicitly typed reasoning parts in exported output messages are separated and
+stored only when **Capture visible Copilot reasoning** is enabled; their
+presence does not prove that the editor rendered them to the user. No hidden
+reasoning is inferred.
+
+The OTel source is independent from the persisted-file collector and may overlap
+with it. Compare source filters and trace/session identifiers when reviewing
+activity. See the [VS Code monitoring guide](https://code.visualstudio.com/docs/copilot/monitoring-agents)
+for exporter settings and content-capture details.
 
 ## EVA ordinary-store adapter
 
@@ -117,7 +178,7 @@ All events/edges are **reported** evidence. A stored tool result is the
 harness's report, not independent OS observation. These formats are internal
 and can change; unrecognized versions/operations/states fail explicitly.
 
-Limits: 32 MiB per source file, 1000 candidate files per directory, 100,000 JSONL
+Limits: 64 MiB per source file, 1000 candidate files per directory, 100,000 JSONL
 operations, 2000 native turns, 10,000 normalized events per import. Discovery is
 limited to 10,000 metadata entries per known root and 1000 candidate directories overall;
 errors in one discovery root do not block healthy roots. Individual

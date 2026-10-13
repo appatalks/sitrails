@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from pydantic import JsonValue
 
 from sitrails.capture import CaptureFormatError
 from sitrails.copilot import MAX_FILES, CollectorState, CopilotAdapter
-from sitrails.models import now
+from sitrails.models import TrailImport, now
 from sitrails.redaction import sanitize
 from sitrails.storage import Store
 
@@ -80,11 +81,19 @@ class CopilotCollector:
         capture_content: bool,
         max_body_bytes: int,
         since: float | None = None,
+        on_session_update: Callable[[TrailImport], None] | None = None,
+        capture_reasoning: bool = False,
     ):
         self.directory = validate_directory(directory)
         self.store = store
-        self.adapter = CopilotAdapter(self.directory, capture_content, max_body_bytes)
+        self.adapter = CopilotAdapter(
+            self.directory,
+            capture_content,
+            max_body_bytes,
+            capture_reasoning,
+        )
         self.sdk_mode = (self.directory / "events.jsonl").is_file()
+        self.on_session_update = on_session_update
         self.since = since
         self.state = CollectorState()
         self.last_scan: str | None = None
@@ -136,6 +145,8 @@ class CopilotCollector:
                         continue
                     batch, partial = self.adapter.load(path)
                     self.state.imported_events += self.store.import_session(batch)
+                    if self.on_session_update is not None:
+                        self.on_session_update(batch)
                     after = path.stat()
                     if (after.st_mtime_ns, after.st_size) == signature:
                         self._signatures[path] = signature
@@ -191,10 +202,19 @@ class CopilotCollector:
 
 
 class AutomaticCopilotCollector:
-    def __init__(self, store: Store, capture_content: bool, max_body_bytes: int):
+    def __init__(
+        self,
+        store: Store,
+        capture_content: bool,
+        max_body_bytes: int,
+        on_session_update: Callable[[TrailImport], None] | None = None,
+        capture_reasoning: bool = False,
+    ):
         self.store = store
         self.capture_content = capture_content
         self.max_body_bytes = max_body_bytes
+        self.on_session_update = on_session_update
+        self.capture_reasoning = capture_reasoning
         self.roots = discovery_roots()
         self.since = time.time() - RECENT_SECONDS
         self.state = CollectorState()
@@ -232,6 +252,8 @@ class AutomaticCopilotCollector:
                         self.capture_content,
                         self.max_body_bytes,
                         self.since,
+                        self.on_session_update,
+                        self.capture_reasoning,
                     )
                 collector = self.collectors[directory]
                 before = collector.state.imported_events

@@ -33,19 +33,10 @@ proof of execution.
 
 ## Quick start: passive Copilot capture
 
-Install [uv](https://docs.astral.sh/uv/), then choose either a one-command
-temporary run:
-
-```sh
-uvx --from https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz sitrails
-```
-
-Or install the `sitrails` command permanently:
-
-```sh
-uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.2.tar.gz
-sitrails
-```
+For a single-command macOS/Linux install and start, use the
+[command in the project README](README.md#get-started). It installs `uv`,
+installs Sitrails from the current `main` branch, and starts the local
+OpenTelemetry receiver.
 
 Open **http://127.0.0.1:8000** and **keep using Copilot normally**. No client
 base URL, API key, model configuration, routing changes, or session-path
@@ -80,6 +71,7 @@ original source; Sitrails retains already imported evidence.
 | LM Studio | Formatted model inputs and completed outputs across its clients | Requires its running server and `lms`; no per-token output or prediction IDs |
 | Other local endpoints | Model-list discovery and visible coverage gaps | **Detection does not capture traffic** |
 | Optional proxy | Routed OpenAI-compatible JSON/SSE | Must be explicitly configured |
+| Copilot Chat OpenTelemetry | Exported traces, content, and metric points | Requires `--otel` and explicit VS Code exporter settings |
 | System interception | Investigated, not enabled | Privileged helper and HTTPS plaintext handling remain future work |
 
 EVA's default source is `~/.eva/memory.db` (or `EVA_MEMORY_DB` /
@@ -93,6 +85,39 @@ daemon, alter logging settings, or reroute clients. The source reports complete
 formatted outputs, not token deltas. Model/UTC-day grouping does not claim
 request pairing. The GUI shows payload policy, source health, omissions, and
 **detected but NOT CAPTURED** endpoints. See [system capture](docs/SYSTEM_CAPTURE.md).
+
+### Capture built-in Copilot Chat through OpenTelemetry
+
+Sitrails can receive VS Code's supported Copilot Chat telemetry without
+rerouting the model endpoint. Start the local receiver:
+
+```sh
+sitrails start --otel
+```
+
+Then opt in from VS Code's `settings.json`:
+
+```json
+{
+  "github.copilot.chat.otel.enabled": true,
+  "github.copilot.chat.otel.exporterType": "otlp-http",
+  "github.copilot.chat.otel.otlpEndpoint": "http://127.0.0.1:8000",
+  "github.copilot.chat.otel.captureContent": true
+}
+```
+
+The receiver accepts local OTLP/HTTP JSON or protobuf at `/v1/traces` and
+`/v1/metrics`. With content capture enabled in VS Code and payload capture
+allowed in Sitrails, traces can include prompts, responses, system instructions,
+tool schemas, arguments, and results. Content is redacted before storage, but
+may still contain sensitive code or personal data. `--metadata-only` prevents
+message and tool content from being persisted; metrics remain metadata.
+
+This is span-level delivery, not token-by-token streaming. The exporter reports
+reasoning-token counts when available but does not guarantee raw visible
+thinking text. Sitrails separates explicitly typed reasoning parts only when
+**Capture visible Copilot reasoning** is enabled; exported labels alone do not
+prove editor visibility. See the [VS Code monitoring guide](https://code.visualstudio.com/docs/copilot/monitoring-agents).
 
 For nonstandard installations or deliberate history backfill, the optional
 `--copilot-sessions "/path/to/chatSessions"` override watches only that directory
@@ -143,24 +168,33 @@ The **Agent Glass** tab mirrors sanitized proxy traffic while requests are in
 flight. Each concurrent request has an independent pane labeled with its
 `X-Sitrails-Agent` value and model. OpenAI-compatible SSE fragments are
 assembled into a readable live view with Context, Input, Tool descriptions,
-Engine-reported thoughts, and Output sections. Reasoning appears only when the upstream
-engine explicitly returns it. This is observed output, not access to hidden
-model state.
+provider-reported reasoning, and Output sections. Agent Glass also shows
+in-progress VS Code Copilot session turns when their session files are updated.
+Those are session-reported snapshots, not raw provider traffic; visibility
+depends on when VS Code persists each update and may lag behind its UI. For
+Copilot, enable **Capture visible Copilot reasoning** in Settings to retain
+serialized native `thinking` parts and SDK `think` tool output in both the
+Trail and Agent Glass. This is provider-reported output, not access to
+unexposed model state.
 
 The default presentation uses dark terminal-style panes and intentionally hides
 transport metadata, model IDs, paths, status labels, timestamps, token totals,
 and raw event envelopes. It shows only language-bearing context/instructions,
-user input, tool descriptions, engine-reported thoughts, and model output.
+user input, tool descriptions, explicitly returned reasoning, and model output.
 Sequential requests from the same agent/model/path continue as turns in one
 pane for up to 15 minutes. Concurrent unidentified requests remain separate.
 For deterministic grouping across model changes or concurrency, clients should
 send a stable `X-Sitrails-Agent` or `X-Sitrails-Trail-ID` header.
 
-The live buffer is bounded and exists only in memory. **Save JSONL** downloads
-one buffered session through the browser; no extra server-side log file is
-created automatically. Durable Trail payloads retain the stricter policy that
-omits reasoning fields. Agent Glass content is unavailable in metadata-only
-mode.
+The Agent Glass live buffer is bounded and exists only in memory. **Save JSONL**
+downloads one buffered session through the browser; no extra server-side log
+file is created automatically. Copilot session evidence is also imported into
+its durable Trail, subject to redaction and the capture-content setting.
+Durable Trail payloads omit reasoning by default. The separate Copilot
+reasoning setting opts into serialized native `thinking` parts and SDK
+`think`-tool text only; hidden internal reasoning is never inferred. External
+Copilot sessions that persist metadata only cannot provide body content.
+Agent Glass content is unavailable in metadata-only mode.
 
 ## Trails and inspection
 
@@ -346,6 +380,7 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |
 | `SITRAILS_MAX_CONCURRENT` | `16` | Maximum simultaneous proxy calls |
 | `SITRAILS_CAPTURE_CONTENT` | `true` | Set `false` for metadata-only capture |
+| `SITRAILS_OTEL_ENABLED` | `false` | Enable loopback OTLP/HTTP traces and metrics (or use `sitrails start --otel`) |
 | `SITRAILS_COPILOT_SESSIONS` | unset | Explicit read-only session directory |
 | `SITRAILS_PROXY_ENABLED` | `false` unless upstream set | Explicit proxy override |
 | `SITRAILS_COPILOT_AUTO_DISCOVER` | `true` | Discover supported recently active session stores |
@@ -368,7 +403,7 @@ Prompts and outputs remain sensitive even after filtering. For sensitive work,
 use metadata-only mode. Oversized response captures are omitted entirely while
 forwarding continues. Hidden reasoning fields are excluded from persistence.
 No request/response headers are persisted.
-Passive input files are capped at 32 MiB each. Events exceeding the body capture
+Passive input files are capped at 64 MiB each. Events exceeding the body capture
 limit omit their payload. Unsupported schemas, malformed complete records, and
 unreadable files degrade the collector visibly; unfinished JSONL tails wait for
 the writer. See [the supported session formats and limits](docs/ADAPTERS.md).

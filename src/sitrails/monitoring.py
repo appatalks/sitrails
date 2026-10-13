@@ -46,6 +46,8 @@ def model_of(event: Event) -> str:
 def access_of(event: Event) -> str:
     if event.source.type == "copilot_session":
         return "GitHub Copilot"
+    if event.source.type == "copilot_otel":
+        return "GitHub Copilot"
     if event.source.type == "lmstudio_diagnostics":
         return "LM Studio"
     reported = event.attributes.get("provider")
@@ -79,6 +81,8 @@ def provider_of(event: Event) -> str:
             and model_provider in {"openai", "anthropic", "google"}
             else "unknown"
         )
+    if event.source.type == "copilot_otel":
+        return "copilot"
     if event.source.type == "lmstudio_diagnostics":
         return "local"
     model = event.attributes.get("model")

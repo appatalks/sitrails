@@ -139,6 +139,7 @@ class EventQuery(StrictModel):
 class UserPreferences(StrictModel):
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
+    capture_copilot_reasoning: bool = Field(default=False, strict=True)
     eva_enabled: bool = Field(default=True, strict=True)
     lmstudio_enabled: bool = Field(default=True, strict=True)
     refresh_seconds: Literal[0, 5, 10, 30] = 5
@@ -148,6 +149,12 @@ class UserPreferences(StrictModel):
     default_view: Literal["timeline", "graph"] = "timeline"
     show_details: bool = Field(default=False, strict=True)
     default_window: str = Field(default="", max_length=20)
+
+    @model_validator(mode="after")
+    def reasoning_requires_content(self) -> UserPreferences:
+        if self.capture_copilot_reasoning and not self.capture_content:
+            raise ValueError("Visible Copilot reasoning capture requires payload capture")
+        return self
 
     @field_validator("default_window")
     @classmethod

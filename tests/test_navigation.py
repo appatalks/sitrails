@@ -165,6 +165,31 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
             assert persisted["default_window"] == "-36w"
 
 
+async def test_visible_copilot_reasoning_is_opt_in_and_requires_payloads(settings, monkeypatch):
+    monkeypatch.setattr("sitrails.collector.discovery_roots", lambda: [])
+    app = create_app(
+        replace(settings, proxy_enabled=False, copilot_auto_discover=True, capture_content=True)
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            initial = (await client.get("/api/settings")).json()
+            assert initial["preferences"]["capture_copilot_reasoning"] is False
+            assert initial["capabilities"]["capture_copilot_reasoning"] is True
+            preferences = initial["preferences"]
+            preferences["capture_copilot_reasoning"] = True
+            assert (
+                await client.put("/api/settings", json=preferences)
+            ).status_code == 200
+            assert app.state.collector.capture_reasoning is True
+            assert app.state.agent_glass.capture_copilot_reasoning is True
+            preferences["capture_content"] = False
+            assert (
+                await client.put("/api/settings", json=preferences)
+            ).status_code == 422
+
+
 async def test_api_navigation_windows_and_busy_recording_settings(client):
     http, app = client
     trail, ids = add_events(app.state.store)

@@ -93,6 +93,7 @@ def main() -> None:
         no_eva=False,
         no_lmstudio=False,
         no_discovery=False,
+        otel=False,
     )
     commands = parser.add_subparsers(dest="command")
     start = commands.add_parser("start", help="Run the local recorder; Ctrl-C to stop")
@@ -113,6 +114,9 @@ def main() -> None:
     )
     start.add_argument(
         "--no-discovery", action="store_true", help="Disable automatic Copilot discovery"
+    )
+    start.add_argument(
+        "--otel", action="store_true", help="Enable the local OTLP/HTTP trace receiver"
     )
     commands.add_parser(
         "copilot-paths", help="List candidate session directories, without importing"
@@ -189,6 +193,7 @@ def main() -> None:
                 capture_content=False if args.metadata_only else settings.capture_content,
                 eva_enabled=False if args.no_eva else settings.eva_enabled,
                 lmstudio_enabled=False if args.no_lmstudio else settings.lmstudio_enabled,
+                otel_enabled=settings.otel_enabled or args.otel,
             )
             from sitrails.app import create_app
 
