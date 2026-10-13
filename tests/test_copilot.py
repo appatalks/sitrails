@@ -248,6 +248,7 @@ def test_in_progress_native_updates_reach_trails_and_agent_glass(settings, nativ
     events = store.events(batch.trail_id)["items"]
     assert [event["status"] for event in events] == ["ok", "active"]
     first = glass.snapshot()
+    assert first["sessions"][0]["title"] == "Inspect auth.py; fake key [REDACTED]"
     assert first["sessions"][0]["status"] == "active"
     assert first["sessions"][0]["items"][0]["kind"] == "copilot_snapshot"
     first_input = first["sessions"][0]["items"][0]["payload"]["input"]
@@ -427,6 +428,7 @@ def test_sdk_visible_reasoning_reaches_trails_and_agent_glass(settings, sdk_sour
     assert any(event["kind"] == "assistant.reasoning" for event in exported["events"])
     snapshot = glass.snapshot()["sessions"][0]
     assert snapshot["agent"] == "Copilot SDK"
+    assert snapshot["title"] == "Hello [REDACTED]"
     assert snapshot["status"] == "active"
     assert "Visible SDK reasoning" in snapshot["items"][-1]["payload"]["reasoning"]
     assert "Visible Copilot think segment" in snapshot["items"][-1]["payload"]["reasoning"]

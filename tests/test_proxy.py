@@ -13,6 +13,64 @@ from sitrails.app import create_app
 BODY = {"model": "local-model", "messages": [{"role": "user", "content": "Hello"}]}
 
 
+async def test_agent_glass_title_uses_first_sanitized_user_request(client):
+    http, _ = client
+    body = {
+        "model": "local-model",
+        "messages": [
+            {"role": "system", "content": "System instructions must not name the terminal"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<current_datetime>2026-10-13</current_datetime>\n"
+                        "# Inspect auth sk-syntheticCredential123456789\nMore detail",
+                    }
+                ],
+            },
+        ],
+    }
+    assert (await http.post("/v1/chat/completions", json=body)).is_success
+    snapshot = (await http.get("/api/agent-glass")).json()
+    session = snapshot["sessions"][0]
+    assert session["title"] == "Inspect auth [REDACTED]"
+    assert (await http.post("/v1/chat/completions", json=BODY)).is_success
+    updated = (await http.get("/api/agent-glass")).json()["sessions"][0]
+    assert updated["session_id"] == session["session_id"]
+    assert updated["title"] == session["title"]
+    log = await http.get(f"/api/agent-glass/{session['session_id']}/log")
+    assert json.loads(log.text.splitlines()[0])["title"] == session["title"]
+
+
+async def test_agent_glass_prefers_explicit_agent_labels_and_bounds_titles(client):
+    http, _ = client
+    named = await http.post(
+        "/v1/chat/completions", json=BODY, headers={"x-sitrails-agent": "Code reviewer"}
+    )
+    assert named.is_success
+    snapshot = (await http.get("/api/agent-glass")).json()
+    assert snapshot["sessions"][0]["title"] == "Code reviewer"
+    assert (
+        await http.post(
+            "/v1/chat/completions",
+            json={"model": "other-model", "messages": [{"role": "user", "content": "x" * 200}]},
+        )
+    ).is_success
+    snapshot = (await http.get("/api/agent-glass")).json()
+    assert snapshot["sessions"][1]["title"] == "x" * 61 + "..."
+
+
+async def test_agent_glass_does_not_create_content_titles_in_metadata_mode(client):
+    http, _ = client
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    preferences["capture_content"] = False
+    assert (await http.put("/api/settings", json=preferences)).is_success
+    assert (await http.post("/v1/chat/completions", json=BODY)).is_success
+    session = (await http.get("/api/agent-glass")).json()["sessions"][0]
+    assert session["title"] is None
+
+
 async def use_app(settings, transport, callback):
     app = create_app(settings, transport)
     async with app.router.lifespan_context(app):

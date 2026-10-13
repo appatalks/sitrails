@@ -11,6 +11,7 @@ from pydantic import JsonValue
 
 from sitrails.models import Event, Status, TrailImport
 from sitrails.redaction import parse_json, sanitize
+from sitrails.storage import first_line
 
 FRAME_BOUNDARY = re.compile(rb"(?:\r\n|\r|\n){2}")
 
@@ -62,6 +63,7 @@ class GlassSession:
     model: str
     path: str
     started_at: str
+    title: str | None = None
     group_key: str | None = None
     status: Status = "active"
     active_requests: int = 0
@@ -109,6 +111,30 @@ class AgentGlass:
         return ""
 
     @staticmethod
+    def _user_input(payload: JsonValue) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            for message in reversed(messages):
+                if isinstance(message, dict) and message.get("role") == "user":
+                    content = AgentGlass._otel_content(
+                        message.get("content", message.get("parts"))
+                    )
+                    if content:
+                        return content
+            return ""
+        return AgentGlass._otel_content(payload.get("prompt", payload.get("input")))
+
+    @staticmethod
+    def _short_title(value: str) -> str | None:
+        clean = sanitize(value).value
+        if not isinstance(clean, str):
+            return None
+        title = first_line(clean)
+        return title[:61] + "..." if title and len(title) > 64 else title
+
+    @staticmethod
     def _native_stream(instance: str) -> tuple[str, str]:
         parts = instance.replace("\\", "/").rstrip("/").split("/")
         for index, part in enumerate(parts[:-1]):
@@ -141,6 +167,7 @@ class AgentGlass:
                 model=event.actor.name,
                 path=path,
                 started_at=event.timestamp.isoformat(),
+                title=self._short_title(agent) if agent != "Unidentified client" else None,
                 group_key=group_key,
             )
             self.sessions[event.event_id] = session
@@ -329,7 +356,7 @@ class AgentGlass:
                 text for item in value if (text := AgentGlass._otel_content(item))
             )
         if isinstance(value, dict):
-            for key in ("messages", "content", "text", "reasoning", "arguments", "result"):
+            for key in ("messages", "content", "parts", "text", "reasoning", "arguments", "result"):
                 child = value.get(key)
                 if child is not None:
                     text = AgentGlass._otel_content(child)
@@ -370,6 +397,7 @@ class AgentGlass:
             content = self._otel_content(payload) if self.capture_content else ""
             if event.kind == "model.request":
                 snapshot["input"] = content
+                snapshot["user_input"] = self._user_input(payload) if self.capture_content else ""
             elif event.kind == "assistant.message":
                 snapshot["response"] = content
             elif event.kind == "assistant.reasoning" and self.capture_copilot_reasoning:
@@ -622,6 +650,7 @@ class AgentGlass:
                     "session_id": str(session.session_id),
                     "trail_id": str(session.trail_id),
                     "agent": session.agent,
+                    "title": session.title,
                     "model": session.model,
                     "path": session.path,
                     "started_at": session.started_at,
@@ -650,6 +679,7 @@ class AgentGlass:
             "session_id": str(session.session_id),
             "trail_id": str(session.trail_id),
             "agent": session.agent,
+            "title": session.title,
             "model": session.model,
             "path": session.path,
             "started_at": session.started_at,
@@ -662,6 +692,14 @@ class AgentGlass:
         ) + "\n"
 
     def _append(self, session: GlassSession, kind: str, payload: JsonValue) -> None:
+        if session.title is None and self.capture_content:
+            candidate = ""
+            if kind == "request":
+                candidate = self._user_input(payload)
+            elif kind == "copilot_snapshot" and isinstance(payload, dict):
+                candidate = self._content(payload.get("user_input", payload.get("input")))
+            if candidate:
+                session.title = self._short_title(candidate)
         self.cursor += 1
         item: dict[str, JsonValue] = {
             "seq": self.cursor,

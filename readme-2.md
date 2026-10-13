@@ -202,6 +202,19 @@ pane for up to 15 minutes. Concurrent unidentified requests remain separate.
 For deterministic grouping across model changes or concurrency, clients should
 send a stable `X-Sitrails-Agent` or `X-Sitrails-Trail-ID` header.
 
+Terminals stay in first-seen order rather than moving when another event
+arrives or a request completes. New streams append at the end, and updates
+do not change the current page. **Clear completed** explicitly removes
+completed panes and closes those gaps.
+
+Titles prefer an explicit client label such as `X-Sitrails-Agent`; otherwise,
+they use the first nonblank line of the first captured user request, after
+redaction, capped at 64 characters. That title stays fixed for the buffered
+session, with its source shown beneath it. System instructions and assistant
+output are not used to name terminals. Without captured input, the source
+label or a stable short session identifier is shown instead of page-based
+`agent-03` numbering. Titles appear in saved Agent Glass JSONL headers too.
+
 The Agent Glass live buffer is bounded and exists only in memory. **Save JSONL**
 downloads one buffered session through the browser; no extra server-side log
 file is created automatically. Copilot session evidence is also imported into

@@ -332,6 +332,31 @@ async def test_agent_glass_groups_otlp_traces_by_vscode_window(settings):
     assert all(str(session["agent"]).startswith("VS Code Copilot · ") for session in sessions)
     item_counts = sorted(len(session["items"]) for session in sessions)
     assert item_counts[1] > item_counts[0]
+    assert all(session["title"] == "Inspect [REDACTED]" for session in sessions)
+
+
+@pytest.mark.asyncio
+async def test_otel_title_ignores_system_messages_and_stays_stable(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    trace = trace_request()
+    spans = trace["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    for attribute in spans[0]["attributes"]:
+        if attribute["key"] == "gen_ai.input.messages":
+            attribute["value"]["stringValue"] = json.dumps(
+                [
+                    {"role": "system", "content": "Do not use these system instructions"},
+                    {
+                        "role": "user",
+                        "parts": [{"type": "text", "content": "Fix the login flow"}],
+                    },
+                ]
+            )
+    assert (await post_traces(app, json.dumps(trace).encode())).is_success
+    snapshot = app.state.agent_glass.snapshot()["sessions"][0]
+    assert snapshot["title"] == "Fix the login flow"
+    later = trace_request("4" * 32)
+    assert (await post_traces(app, json.dumps(later).encode())).is_success
+    assert app.state.agent_glass.snapshot()["sessions"][0]["title"] == "Fix the login flow"
 
 
 @pytest.mark.asyncio

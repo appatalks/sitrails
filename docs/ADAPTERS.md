@@ -123,8 +123,11 @@ configured loopback host.
 
 Spans arrive when the exporter flushes them, not token-by-token. Agent Glass
 groups received spans by VS Code's per-window `session.id` resource and shows
-sanitized snapshots in a compact terminal pane. Live streams sort first; at
-most six panes are shown per page. The VS Code exporter documents
+sanitized snapshots in a compact terminal pane. Terminals retain their
+first-seen positions and pages during updates; new streams append at the end.
+At most six panes are shown per page. Titles use a short, sanitized excerpt
+of the first captured user request, not system instructions or output.
+The VS Code exporter documents
 reasoning-token counts, but does not guarantee raw visible-thinking text.
 Explicitly typed reasoning parts in exported output messages are separated and
 stored only when **Capture visible Copilot reasoning** is enabled; their

@@ -8,6 +8,32 @@
   box-shadow: 0 0 0 1px #49c99544, 0 8px 20px #08111d22;
 }
 
+.glass-pane > header > .glass-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.glass-titles {
+  min-width: 0;
+}
+
+.glass-pane h3, .glass-source {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.glass-source {
+  color: #65737e;
+  font-size: 8px;
+  margin-top: 2px;
+}
+
+.glass-controls {
+  flex-shrink: 0;
+}
+
 .glass-stream {
   height: 320px;
   max-height: 42vh;

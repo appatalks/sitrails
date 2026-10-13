@@ -44,6 +44,11 @@ to Sitrails' payload-capture policy and redaction. Metric points are stored as
 metadata even when body capture is off. OTel spans are delivered after exporter
 flushes and are not token-by-token. A reasoning-token count is not reasoning
 text, and exported reasoning-labeled content is not proof of editor visibility.
+Agent Glass terminal titles can contain short excerpts of already-redacted
+captured user input. They are fixed for the buffered session and included in
+its JSONL export header. No prompt excerpts are generated in metadata-only
+mode; existing buffered content and titles are not deleted when capture is
+disabled. Treat terminal titles as potentially sensitive.
 The Linux/macOS installer opts in to the receiver only for the Sitrails process
 it starts; it does not change VS Code settings or the default for later manual
 launches.

@@ -171,12 +171,7 @@ export function createAgentGlass({api, node}) {
     const previous = document.getElementById("glass-previous");
     const next = document.getElementById("glass-next");
     const isLive = (session) => session.status === "active" || session.active_requests > 0;
-    const lastActivity = (session) => Date.parse(session.last_activity || session.started_at) || 0;
-    const ordered = [...sessions.values()].sort((a, b) =>
-      Number(isLive(b)) - Number(isLive(a)) ||
-      lastActivity(b) - lastActivity(a) ||
-      a.session_id.localeCompare(b.session_id)
-    );
+    const ordered = [...sessions.values()];
     const pageCount = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
     page = Math.min(page, pageCount - 1);
     const visible = ordered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
@@ -187,14 +182,23 @@ export function createAgentGlass({api, node}) {
     next.disabled = page + 1 >= pageCount;
     document.getElementById("glass-page-label").textContent = `Page ${page + 1} of ${pageCount}`;
     grid.replaceChildren();
-    visible.forEach((session, index) => {
+    visible.forEach((session) => {
       const pane = node("section", undefined, "glass-pane");
       pane.dataset.status = session.status;
       pane.dataset.sessionId = session.session_id;
       const header = node("header");
-      const identity = node("div");
-      const label = session.agent === "Unidentified client" ? `agent-${String(index + 1).padStart(2, "0")}` : session.agent;
-      identity.append(node("span", "●", "glass-terminal-dot"), node("h3", label));
+      const identity = node("div", undefined, "glass-identity");
+      const fallback = session.agent === "Unidentified client" ? `Model client · ${session.session_id.slice(0, 6)}` :
+        session.agent === "Copilot SDK" ? `Copilot session · ${session.session_id.slice(0, 6)}` : session.agent;
+      const label = session.title || fallback;
+      const titles = node("div", undefined, "glass-titles");
+      const heading = node("h3", label);
+      heading.title = label;
+      titles.append(heading);
+      if (session.title && session.title !== session.agent) {
+        titles.append(node("span", fallback, "glass-source"));
+      }
+      identity.append(node("span", "●", "glass-terminal-dot"), titles);
       const controls = node("div", undefined, "glass-controls");
       const followButton = node("button", "follow output", "glass-follow");
       followButton.type = "button";
@@ -234,7 +238,6 @@ export function createAgentGlass({api, node}) {
     try {
       const result = await api(`/api/agent-glass?since=${cursor}`);
       cursor = result.cursor;
-      if (result.sessions.length) page = 0;
       for (const update of result.sessions) {
         const current = sessions.get(update.session_id);
         const liveTranscript = current?.transcript || transcript();

@@ -12,7 +12,7 @@ from sitrails.app import create_app
 from sitrails.models import Actor, Event, Source
 
 
-def trace(number: int) -> dict:
+def trace(number: int, window_number: int | None = None) -> dict:
     return {
         "resourceSpans": [
             {
@@ -21,7 +21,9 @@ def trace(number: int) -> dict:
                         {"key": "service.name", "value": {"stringValue": "copilot-chat"}},
                         {
                             "key": "session.id",
-                            "value": {"stringValue": f"vscode-window-{number}"},
+                            "value": {
+                                "stringValue": f"vscode-window-{window_number or number}"
+                            },
                         },
                     ]
                 },
@@ -75,7 +77,7 @@ def trace(number: int) -> dict:
     }
 
 
-def test_agent_glass_is_compact_paginated_and_live_first(settings, request):
+def test_agent_glass_keeps_terminals_and_pages_pinned_during_updates(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from playwright.sync_api import expect, sync_playwright
@@ -126,6 +128,7 @@ def test_agent_glass_is_compact_paginated_and_live_first(settings, request):
                 expect(page.locator("#glass-count")).to_have_text("1 live · 8 streams")
                 first_label = page.locator(".glass-pane h3").first
                 expect(first_label).to_have_text("Live test stream")
+                expect(page.locator(".glass-pane h3").nth(1)).to_have_text("Input 1")
                 columns = page.locator("#glass-grid").evaluate(
                     "(grid) => getComputedStyle(grid).gridTemplateColumns.split(' ').length"
                 )
@@ -134,8 +137,50 @@ def test_agent_glass_is_compact_paginated_and_live_first(settings, request):
                 page.locator("#glass-next").click()
                 expect(page.locator(".glass-pane")).to_have_count(2)
                 expect(page.locator("#glass-page-label")).to_have_text("Page 2 of 2")
+                page_two_ids = page.locator(".glass-pane").evaluate_all(
+                    "(panes) => panes.map((pane) => pane.dataset.sessionId)"
+                )
+                response = page.request.post(
+                    base + "/v1/traces",
+                    data=json.dumps(trace(99, window_number=7)),
+                    headers={"content-type": "application/json"},
+                )
+                assert response.status == 200
+                expect(page.locator("#glass-grid")).to_contain_text("Output 99")
+                expect(page.locator("#glass-page-label")).to_have_text("Page 2 of 2")
+                assert page.locator(".glass-pane").evaluate_all(
+                    "(panes) => panes.map((pane) => pane.dataset.sessionId)"
+                ) == page_two_ids
+                expect(page.locator(".glass-pane h3").nth(1)).to_have_text("Input 7")
+
                 page.locator("#glass-previous").click()
                 expect(page.locator(".glass-pane")).to_have_count(6)
                 expect(page.locator(".glass-pane h3").first).to_have_text("Live test stream")
+                first_page_ids = page.locator(".glass-pane").evaluate_all(
+                    "(panes) => panes.map((pane) => pane.dataset.sessionId)"
+                )
+                response = page.request.post(
+                    base + "/v1/traces",
+                    data=json.dumps(trace(100, window_number=4)),
+                    headers={"content-type": "application/json"},
+                )
+                assert response.status == 200
+                expect(page.locator("#glass-grid")).to_contain_text("Output 100")
+                assert page.locator(".glass-pane").evaluate_all(
+                    "(panes) => panes.map((pane) => pane.dataset.sessionId)"
+                ) == first_page_ids
+                expect(page.locator(".glass-pane h3").nth(4)).to_have_text("Input 4")
+                response = page.request.post(
+                    base + "/v1/traces",
+                    data=json.dumps(trace(101)),
+                    headers={"content-type": "application/json"},
+                )
+                assert response.status == 200
+                expect(page.locator("#glass-count")).to_have_text("1 live · 9 streams")
+                assert page.locator(".glass-pane").evaluate_all(
+                    "(panes) => panes.map((pane) => pane.dataset.sessionId)"
+                ) == first_page_ids
+                page.locator("#glass-next").click()
+                expect(page.locator(".glass-pane h3").last).to_have_text("Input 101")
             finally:
                 browser.close()
