@@ -8,6 +8,7 @@ from network import serve
 from test_monitoring import response
 
 from sitrails.app import create_app
+from sitrails.config import Settings
 from sitrails.otel import CopilotOTelCollector
 from sitrails.storage import Store
 
@@ -169,5 +170,35 @@ def test_copilot_otel_monitoring_shows_paired_usage_and_api_equivalent_cost(sett
                 expect(page.locator("#monitor-cost")).to_have_text("$0.000211")
                 expect(unpriced).to_contain_text("Local override")
                 assert not failures
+            finally:
+                browser.close()
+
+
+def test_default_otel_receiver_has_visible_listening_status(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    configured = Settings(
+        home=settings.home,
+        copilot_auto_discover=False,
+        eva_enabled=False,
+        lmstudio_enabled=False,
+    )
+    with serve(lambda port: create_app(replace(configured, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.goto(base)
+                expect(page.locator("#recording")).to_have_text("Listening for Copilot OTLP")
+                expect(page.locator("#capture-source")).to_have_text("Copilot OTLP")
+                page.locator(".recording-panel > summary").click()
+                expect(page.locator("#transparency")).to_contain_text(
+                    "0 spans · 0 metric points received"
+                )
+                expect(page.locator("#transparency")).to_contain_text(
+                    "VS Code export must be enabled separately"
+                )
             finally:
                 browser.close()

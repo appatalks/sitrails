@@ -38,6 +38,7 @@ from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
 from sitrails.storage import Store
+from sitrails.updater import UpdateError, check_for_updates
 
 
 class LocalBoundary:
@@ -320,6 +321,7 @@ def create_app(
             "capabilities": {key: value for key, value in capabilities.items()},
             "fixed": {
                 "proxy_enabled": settings.proxy_enabled,
+                "otel_enabled": settings.otel_enabled,
                 "upstream": settings.upstream,
                 "port": settings.port,
                 "max_body_bytes": settings.max_body_bytes,
@@ -333,6 +335,14 @@ def create_app(
     @app.get("/api/settings")
     async def get_settings() -> dict[str, JsonValue]:
         return settings_response()
+
+    @app.post("/api/updates/check")
+    async def check_updates() -> dict[str, JsonValue]:
+        try:
+            return await anyio.to_thread.run_sync(check_for_updates)
+        except UpdateError as exc:
+            logging.getLogger("sitrails").warning("Update check failed: %s", exc)
+            raise HTTPException(502, str(exc)) from None
 
     @app.get("/api/monitoring")
     async def monitoring_report(

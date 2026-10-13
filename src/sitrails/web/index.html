@@ -193,6 +193,12 @@
         <p>Disabling recording does not delete existing evidence. Startup privacy restrictions cannot be overridden here. Model proxy routing, paths, ports, and size limits are configured at startup.</p>
         <p id="settings-fixed"></p>
       </fieldset>
+      <fieldset><legend>Updates</legend>
+        <p id="settings-version"></p>
+        <p>Checking contacts GitHub for the latest stable release. No recorded activity is sent, and nothing is installed automatically.</p>
+        <button id="settings-check-updates" class="button secondary" type="button">Check for updates</button>
+        <div id="settings-update-result" role="status" aria-live="polite"></div>
+      </fieldset>
       <div id="settings-error" role="alert" hidden></div>
       <button id="settings-save" class="button" type="submit">Save settings</button>
     </form>

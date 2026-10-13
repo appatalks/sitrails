@@ -123,10 +123,11 @@ async function refreshStatus() {
   $("app-version").textContent = status.version;
   const active = [];
   if (status.proxy_enabled) active.push("Model proxy");
+  if (status.otel?.enabled) active.push("Copilot OTLP");
   if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");
   if (status.eva?.status === "watching") active.push("EVA");
   if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
-  $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
+  $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
   $("content-mode").textContent = status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
@@ -139,6 +140,13 @@ async function refreshStatus() {
   const panel = $("transparency");
   panel.replaceChildren(node("p", status.capture_content ? `Redacted payloads enabled · ${Math.round(status.max_body_bytes / 1024)} KiB cap` : "Body capture disabled. Metadata only."));
   if (status.proxy_enabled) panel.append(node("p", `Proxy upstream: ${status.upstream}`));
+  if (status.otel?.enabled) {
+    panel.append(node("h3", "Copilot OpenTelemetry · local receiver"),
+      node("p", `${status.otel.traces.received_spans} spans · ${status.otel.metrics.received_points} metric points received`),
+      node("p", `Listening at ${location.origin}. VS Code export must be enabled separately; zero received signals means no OTLP capture has arrived yet.`));
+  } else {
+    panel.append(node("p", "Copilot OpenTelemetry receiver disabled at startup."));
+  }
   if (status.copilot?.enabled) {
     const collector = status.copilot;
     panel.append(node("h3", collector.mode === "automatic" ? "Automatic Copilot discovery" : "Read-only Copilot collector"),
@@ -413,7 +421,8 @@ async function showSettings() {
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
   $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
-  $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"}`;
+  $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"} · OTLP receiver ${state.settings.fixed.otel_enabled ? "enabled" : "disabled at startup"}`;
+  $("settings-version").textContent = `Running Sitrails ${$("app-version").textContent}`;
   $("settings-error").hidden = true; $("settings-dialog").showModal();
 }
 function bind(id, action) { $(id).addEventListener("click", () => Promise.resolve().then(action).catch((e) => error(e.message))); }
@@ -458,6 +467,34 @@ bind("back-trail", async () => {const previous = state.history.pop(); if (previo
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
 bind("settings-open", showSettings); bind("nav-settings", showSettings);
 bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
+bind("settings-check-updates", async () => {
+  const button = $("settings-check-updates"), result = $("settings-update-result");
+  button.disabled = true;
+  result.className = "";
+  result.textContent = "Checking GitHub for updates...";
+  try {
+    const check = await api("/api/updates/check", {method: "POST"});
+    const message = check.status === "update_available"
+      ? `Sitrails ${check.latest_version} is available (running ${check.current_version}).`
+      : check.status === "ahead"
+        ? `Running ${check.current_version}, which is newer than the latest stable release ${check.latest_version}.`
+        : `Sitrails ${check.current_version} is up to date.`;
+    result.replaceChildren(node("p", message));
+    const link = node("a", `View release ${check.latest_version}`, "button secondary");
+    link.href = check.release_url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    result.append(link);
+    if (check.status === "update_available") {
+      const instruction = node("p", "To install, run ");
+      instruction.append(node("code", check.update_command), node("span", ", then restart Sitrails and refresh the browser."));
+      result.append(instruction);
+    }
+  } catch (failure) {
+    result.className = "redacted";
+    result.textContent = `Update check failed: ${failure.message}. Try again when GitHub is reachable.`;
+  } finally {
+    button.disabled = false;
+  }
+});
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
 bind("nav-agent-glass", () => switchSection("agent-glass"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));

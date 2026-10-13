@@ -33,7 +33,7 @@ inspect, and connect over time.
   estimates, explicitly distinguished from Copilot subscription charges.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
-  top bar.
+  top bar, including a manual check for newer releases.
 
 ## Start with the tools you use
 
@@ -60,6 +60,11 @@ OTLP/HTTP receiver. It does not change VS Code settings; follow the
 to enable VS Code content export.
 
 Open **http://127.0.0.1:8000** and continue using your AI tools normally.
+
+The local OTLP receiver is enabled by default for ordinary Sitrails launches
+too. Use `sitrails start --no-otel` or `SITRAILS_OTEL_ENABLED=false` to disable
+it. VS Code export still needs explicit configuration; Sitrails never enables
+editor content export automatically.
 
 For setup options, supported capture paths, configuration, and troubleshooting,
 see the [technical guide](readme-2.md).

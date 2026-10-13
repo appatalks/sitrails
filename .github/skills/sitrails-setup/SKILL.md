@@ -39,6 +39,10 @@ https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh
 For approved content capture, the installer installs `uv` if necessary and
 starts Sitrails with `--otel` and default body capture. It follows `main`,
 does not configure VS Code, and runs in the foreground.
+Current ordinary launches enable the local OTLP receiver by default too.
+`--no-otel` or `SITRAILS_OTEL_ENABLED=false` disables it; `--otel` explicitly
+overrides the environment opt-out and also supports releases up to v0.3.2.
+Do not override a deliberate opt-out without confirming the user's choice.
 
 For metadata-only capture, do not use the installer's automatic start. Install
 `uv` if needed using its official installer, then install Sitrails without
@@ -115,5 +119,6 @@ or change routing as an unapproved workaround.
 Summarize the installation/version, configured editors, selected capture
 policy, settings backup locations, and observed counters or remaining blockers.
 Provide `http://127.0.0.1:8000` and explain how to stop the process with Ctrl+C
-or its specific background-task handle. Ordinary launches remain OTLP opt-in;
-restart with `sitrails start --otel` and the chosen content policy.
+or its specific background-task handle. Restart with `sitrails start` and the
+chosen content policy; explicitly use `--otel` for releases up to v0.3.2 or
+when the user approves overriding an environment opt-out.

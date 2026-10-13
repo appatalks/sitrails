@@ -93,7 +93,7 @@ def main() -> None:
         no_eva=False,
         no_lmstudio=False,
         no_discovery=False,
-        otel=False,
+        otel=None,
     )
     commands = parser.add_subparsers(dest="command")
     start = commands.add_parser("start", help="Run the local recorder; Ctrl-C to stop")
@@ -115,9 +115,16 @@ def main() -> None:
     start.add_argument(
         "--no-discovery", action="store_true", help="Disable automatic Copilot discovery"
     )
-    start.add_argument(
-        "--otel", action="store_true", help="Enable the local OTLP/HTTP trace receiver"
+    otel_options = start.add_mutually_exclusive_group()
+    otel_options.add_argument(
+        "--otel", dest="otel", action="store_true",
+        help="Enable the local OTLP/HTTP receiver (default; overrides environment opt-out)",
     )
+    otel_options.add_argument(
+        "--no-otel", dest="otel", action="store_false",
+        help="Disable the local OTLP/HTTP receiver",
+    )
+    start.set_defaults(otel=None)
     commands.add_parser(
         "copilot-paths", help="List candidate session directories, without importing"
     )
@@ -173,7 +180,11 @@ def main() -> None:
         if args.command == "update":
             update(check_only=args.check)
             return
-        settings = Settings.from_env()
+        settings = (
+            Settings.from_env()
+            if args.otel is None
+            else Settings.from_env(otel_enabled=args.otel)
+        )
         if args.port is not None:
             settings = replace(settings, port=args.port)
         if args.command == "start":
@@ -193,13 +204,19 @@ def main() -> None:
                 capture_content=False if args.metadata_only else settings.capture_content,
                 eva_enabled=False if args.no_eva else settings.eva_enabled,
                 lmstudio_enabled=False if args.no_lmstudio else settings.lmstudio_enabled,
-                otel_enabled=settings.otel_enabled or args.otel,
             )
             from sitrails.app import create_app
 
             logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
             logging.getLogger("sitrails").setLevel(logging.INFO)
             print(f"Sitrails: http://127.0.0.1:{settings.port} (Ctrl-C to stop)", flush=True)
+            print(
+                f"Local OTLP/HTTP receiver enabled at http://127.0.0.1:{settings.port} "
+                "(VS Code export must be configured separately)."
+                if settings.otel_enabled
+                else "Local OTLP/HTTP receiver disabled.",
+                flush=True,
+            )
             if settings.copilot_sessions is not None:
                 print(
                     "Read-only Copilot collection enabled; client routing is unchanged.", flush=True

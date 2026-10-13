@@ -71,7 +71,7 @@ original source; Sitrails retains already imported evidence.
 | LM Studio | Formatted model inputs and completed outputs across its clients | Requires its running server and `lms`; no per-token output or prediction IDs |
 | Other local endpoints | Model-list discovery and visible coverage gaps | **Detection does not capture traffic** |
 | Optional proxy | Routed OpenAI-compatible JSON/SSE | Must be explicitly configured |
-| Copilot Chat OpenTelemetry | Exported traces, content, and metric points | Requires `--otel` and explicit VS Code exporter settings |
+| Copilot Chat OpenTelemetry | Exported traces, content, and metric points | Local receiver enabled by default; VS Code exporter settings remain explicit |
 | System interception | Investigated, not enabled | Privileged helper and HTTPS plaintext handling remain future work |
 
 EVA's default source is `~/.eva/memory.db` (or `EVA_MEMORY_DB` /
@@ -92,8 +92,13 @@ Sitrails can receive VS Code's supported Copilot Chat telemetry without
 rerouting the model endpoint. Start the local receiver:
 
 ```sh
-sitrails start --otel
+sitrails start
 ```
+
+The local OTLP/HTTP receiver is enabled by default. Disable it with
+`--no-otel` or `SITRAILS_OTEL_ENABLED=false`; `--otel` explicitly enables it
+even when that environment variable is false. CLI switches take precedence.
+For releases up to v0.3.2, explicitly use `sitrails start --otel`.
 
 For assisted setup, paste the [suggested VS Code setup prompt](README.md#set-up-with-your-vs-code-assistant)
 into your assistant. For manual setup, open the Command Palette and choose
@@ -174,8 +179,9 @@ the stored copy is redacted. The Responses API, MCP proxying, independent
 filesystem/shell observation, generic log import, and system interception are
 **not implemented**.
 Supplying `--upstream` enables the optional proxy alongside automatic discovery.
-Use `--no-discovery` for proxy-only operation, or `--copilot-sessions` to restrict
-passive collection to one source.
+To isolate proxy capture, disable other surfaces with `--no-discovery`,
+`--no-eva`, `--no-lmstudio`, and `--no-otel`; use `--copilot-sessions` to restrict
+persisted Copilot collection to one source.
 Proxy and passive Trails remain separate because no cross-source correlation is assumed.
 
 ### Agent Glass
@@ -337,6 +343,12 @@ documented last-activity semantics.
 Open Settings from the sidebar or the top-bar button. Both open the same
 preferences dialog; the top-bar button remains available on mobile.
 
+**Check for updates** contacts GitHub only when clicked and compares the running
+version with the latest stable release. It shows the release link, an update
+command when needed, or a visible failure if the check cannot complete. It never
+installs software or restarts the recorder automatically; no recorded activity
+is sent. Run `sitrails update` to install a newer release, then restart Sitrails.
+
 The Settings menu persists preferences in the local recorder database:
 refresh paused/5/10/30 seconds, 25/50/100 events per page, local/UTC display,
 default timeline/activity-columns view, default relative window, and recording
@@ -462,7 +474,7 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |
 | `SITRAILS_MAX_CONCURRENT` | `16` | Maximum simultaneous proxy calls |
 | `SITRAILS_CAPTURE_CONTENT` | `true` | Set `false` for metadata-only capture |
-| `SITRAILS_OTEL_ENABLED` | `false` | Enable loopback OTLP/HTTP traces and metrics (or use `sitrails start --otel`) |
+| `SITRAILS_OTEL_ENABLED` | `true` | Loopback OTLP/HTTP traces and metrics; set `false` or use `--no-otel` to disable, `--otel` to explicitly enable |
 | `SITRAILS_COPILOT_SESSIONS` | unset | Explicit read-only session directory |
 | `SITRAILS_PROXY_ENABLED` | `false` unless upstream set | Explicit proxy override |
 | `SITRAILS_COPILOT_AUTO_DISCOVER` | `true` | Discover supported recently active session stores |
@@ -472,7 +484,8 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_LMSTUDIO_PORT` | `1234` | Explicit local LM Studio port |
 
 `--no-eva` and `--no-lmstudio` disable those collectors. `--no-discovery`
-disables broad Copilot discovery. At least one capture surface must remain enabled.
+disables broad Copilot discovery; `--no-otel` disables the local OTLP receiver.
+At least one capture surface must remain enabled.
 
 HTTP upstreams must be loopback; remote upstreams require HTTPS and explicit
 configuration. Remote URLs send the client's traffic to that endpoint; Sitrails

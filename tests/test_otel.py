@@ -188,10 +188,25 @@ async def post_metrics(app, body, content_type="application/json"):
 
 
 @pytest.mark.asyncio
-async def test_otlp_receiver_disabled_by_default(settings):
+async def test_otlp_receiver_explicitly_disabled(settings):
     app = create_app(settings)
     response = await post_traces(app, b"{}")
     assert response.status_code == 404
+    assert (await post_metrics(app, b"{}")).status_code == 404
+
+
+async def test_otlp_receiver_is_available_with_default_settings(tmp_path):
+    from sitrails.config import Settings
+
+    configured = Settings(
+        home=tmp_path / "data",
+        copilot_auto_discover=False,
+        eva_enabled=False,
+        lmstudio_enabled=False,
+    )
+    app = create_app(configured)
+    assert (await post_traces(app, b"{}")).is_success
+    assert (await post_metrics(app, b"{}")).is_success
 
 
 @pytest.mark.asyncio

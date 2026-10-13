@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 
 import httpx
+from pydantic import JsonValue
 
 from sitrails import __version__
 
@@ -67,6 +68,24 @@ def install_release(release: Release) -> None:
     )
     if result.returncode != 0:
         raise UpdateError("uv could not install the release")
+
+
+def check_for_updates() -> dict[str, JsonValue]:
+    with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+        release = latest_release(client)
+    current = parse_version(__version__)
+    status = (
+        "update_available" if release.version > current
+        else "up_to_date" if release.version == current
+        else "ahead"
+    )
+    return {
+        "current_version": __version__,
+        "latest_version": release.tag[1:],
+        "status": status,
+        "release_url": f"https://github.com/appatalks/sitrails/releases/tag/{release.tag}",
+        "update_command": "sitrails update",
+    }
 
 
 def update(check_only: bool = False) -> None:

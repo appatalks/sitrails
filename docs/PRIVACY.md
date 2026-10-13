@@ -35,9 +35,11 @@ editor. Those Copilot events are also imported into durable Trails under the
 normal redaction and capture-content policy. When **Capture visible Copilot
 reasoning** is enabled, serialized native `thinking` parts and SDK `think` tool
 text are included in both the Trail and Agent Glass; they may be sensitive.
-The optional VS Code OpenTelemetry receiver is disabled by default and accepts
-loopback OTLP/HTTP traces and metrics only when started with `--otel` or
-`SITRAILS_OTEL_ENABLED=true`. VS Code's separate `captureContent` option must
+The VS Code OpenTelemetry receiver is enabled by default and accepts loopback
+OTLP/HTTP traces and metrics. Use `--no-otel` or `SITRAILS_OTEL_ENABLED=false`
+to disable it; `--otel` explicitly overrides an environment opt-out.
+This enables only the local receiver, not VS Code export. VS Code's separate
+`captureContent` option must
 also be enabled to export message/tool content. Exported content may include
 system prompts, code, tool schemas, arguments, and results; it remains subject
 to Sitrails' payload-capture policy and redaction. Metric points are stored as
@@ -49,9 +51,9 @@ captured user input. They are fixed for the buffered session and included in
 its JSONL export header. No prompt excerpts are generated in metadata-only
 mode; existing buffered content and titles are not deleted when capture is
 disabled. Treat terminal titles as potentially sensitive.
-The Linux/macOS installer opts in to the receiver only for the Sitrails process
-it starts; it does not change VS Code settings or the default for later manual
-launches.
+The Linux/macOS installer explicitly starts the receiver; ordinary manual
+launches also enable it by default. The installer does not change VS Code
+settings.
 Agent Glass can also display
 reasoning fields explicitly returned by a proxy upstream, but does not infer or
 access hidden model state. Live values use credential and sensitive-field
@@ -107,6 +109,10 @@ payloads. OTLP responses and receipts are paired by reported trace/span
 identity without rewriting old evidence. Copilot API-equivalent cost estimates
 use bundled model rates, not account charges or subscription usage, and do not
 send recorded content to pricing providers.
+The Settings **Check for updates** button makes an explicit request to GitHub's
+latest-release API, sending the Sitrails version as a user-agent but no recorded
+activity or account credentials. It does not install anything, run on a timer,
+or check automatically when Settings opens. Network failures are shown visibly.
 
 EVA collection includes existing ordinary conversation/memory history, never
 protected vaults or backups. LM Studio collection includes formatted model I/O

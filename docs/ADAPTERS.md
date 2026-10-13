@@ -95,8 +95,10 @@ counters are not model token counts or USD spend.
 
 ## VS Code Copilot Chat OpenTelemetry receiver
 
-`sitrails start --otel` or `SITRAILS_OTEL_ENABLED=true` enables local OTLP/HTTP
-ingestion at `/v1/traces` and `/v1/metrics`. The receiver accepts OTLP JSON and
+Local OTLP/HTTP ingestion is enabled by default at `/v1/traces` and `/v1/metrics`.
+Use `--no-otel` or `SITRAILS_OTEL_ENABLED=false` to disable it; `--otel`
+explicitly enables it and overrides an environment opt-out. The receiver accepts
+OTLP JSON and
 protobuf, applies the request-size limit, and imports trace spans as a Trail
 with span-parent relationships. Tool spans remain reported tool activity, not
 independently verified execution. Metric points are recorded as metadata-only

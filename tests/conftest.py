@@ -20,6 +20,7 @@ def settings(tmp_path):
     return Settings(
         home=tmp_path / "data",
         proxy_enabled=True,
+        otel_enabled=False,
         copilot_auto_discover=False,
         eva_enabled=False,
         lmstudio_enabled=False,

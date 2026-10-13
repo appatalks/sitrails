@@ -6,11 +6,13 @@ import sys
 from dataclasses import replace
 
 import httpx
+import pytest
 from network import serve
 
 from sitrails import __version__
 from sitrails.app import create_app
 from sitrails.cli import doctor, main
+from sitrails.config import Settings
 from sitrails.updater import Release, UpdateError, install_release, latest_release
 
 
@@ -40,6 +42,62 @@ def test_bare_command_starts_recorder(settings, monkeypatch, capsys):
     assert started["host"] == "127.0.0.1"
     assert started["port"] == settings.port
     assert "Sitrails: http://127.0.0.1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "arguments,environment,expected",
+    [
+        ([], None, True),
+        (["start"], None, True),
+        (["start", "--no-otel"], None, False),
+        (["start"], "false", False),
+        (["start", "--otel"], "false", True),
+        (["start", "--no-otel"], "true", False),
+    ],
+)
+def test_cli_otel_default_and_explicit_opt_out(
+    settings, monkeypatch, capsys, arguments, environment, expected
+):
+    monkeypatch.setenv("SITRAILS_HOME", str(settings.home))
+    monkeypatch.delenv("SITRAILS_OTEL_ENABLED", raising=False)
+    if environment is not None:
+        monkeypatch.setenv("SITRAILS_OTEL_ENABLED", environment)
+    configured = []
+    monkeypatch.setattr("sitrails.app.create_app", lambda value: configured.append(value))
+    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["sitrails", *arguments])
+    main()
+    assert configured[0].otel_enabled is expected
+    output = capsys.readouterr().out
+    assert f"receiver {'enabled' if expected else 'disabled'}" in output
+
+
+def test_otel_settings_default_environment_and_source_validation(monkeypatch):
+    monkeypatch.delenv("SITRAILS_OTEL_ENABLED", raising=False)
+    assert Settings().otel_enabled
+    assert Settings.from_env().otel_enabled
+    monkeypatch.setenv("SITRAILS_OTEL_ENABLED", "false")
+    assert not Settings.from_env().otel_enabled
+    assert Settings.from_env(otel_enabled=True).otel_enabled
+    monkeypatch.setenv("SITRAILS_OTEL_ENABLED", "invalid")
+    with pytest.raises(ValueError, match="SITRAILS_OTEL_ENABLED"):
+        Settings.from_env()
+    only_otel = Settings(
+        proxy_enabled=False,
+        copilot_auto_discover=False,
+        eva_enabled=False,
+        lmstudio_enabled=False,
+    )
+    assert only_otel.otel_enabled
+    with pytest.raises(ValueError, match="capture source"):
+        replace(only_otel, otel_enabled=False)
+
+
+def test_cli_otel_switches_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["sitrails", "start", "--otel", "--no-otel"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
 
 
 def test_version_and_update_commands(monkeypatch, capsys):
