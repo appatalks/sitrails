@@ -95,7 +95,10 @@ rerouting the model endpoint. Start the local receiver:
 sitrails start --otel
 ```
 
-Then opt in from VS Code's `settings.json`:
+For assisted setup, paste the [suggested VS Code setup prompt](README.md#set-up-with-your-vs-code-assistant)
+into your assistant. For manual setup, open the Command Palette and choose
+**Preferences: Open User Settings (JSON)**, then merge these keys into the
+existing settings object without replacing unrelated preferences:
 
 ```json
 {
@@ -105,6 +108,19 @@ Then opt in from VS Code's `settings.json`:
   "github.copilot.chat.otel.captureContent": true
 }
 ```
+
+Save the settings and run **Developer: Reload Window**. Configure and reload
+**Stable VS Code and Insiders separately** if you use both. Once the window
+reloads, complete a short Copilot Chat turn and open Sitrails at
+**http://127.0.0.1:8000**. The installer does not edit VS Code settings or reload
+editor windows.
+
+To verify delivery, compare the `otel.traces.received_spans` and
+`otel.metrics.received_points` counters at `/api/status` before and after the
+test turn, allowing time for exporter flushes. Trace receipt verifies OTLP
+delivery; saved-session activity alone does not. A received trace does not
+guarantee that every content field is present. Keep the Sitrails process running
+while capturing.
 
 The receiver accepts local OTLP/HTTP JSON or protobuf at `/v1/traces` and
 `/v1/metrics`. With content capture enabled in VS Code and payload capture
