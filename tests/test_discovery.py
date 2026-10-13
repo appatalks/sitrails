@@ -134,7 +134,7 @@ async def test_automatic_passive_api_with_no_source_selection(settings, discover
     )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
             status = (await client.get("/api/status")).json()
             assert not status["proxy_enabled"] and status["copilot"]["mode"] == "automatic"

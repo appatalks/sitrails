@@ -47,7 +47,7 @@ uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/
 sitrails
 ```
 
-Open **http://127.0.0.1:7400** and **keep using Copilot normally**. No client
+Open **http://127.0.0.1:8000** and **keep using Copilot normally**. No client
 base URL, API key, model configuration, routing changes, or session-path
 selection are needed. The model proxy is disabled unless explicitly configured.
 **Redacted payload capture is on by default**, including saved message content,
@@ -107,29 +107,22 @@ or configured proxy.
 sitrails start --upstream http://127.0.0.1:1234/v1
 ```
 
-Open **http://127.0.0.1:7400**. Point your application's OpenAI base URL at
-**http://127.0.0.1:7400/v1**. Authentication is forwarded to the configured
+Open **http://127.0.0.1:8000**. Point your application's OpenAI base URL at
+**http://127.0.0.1:8000/v1**. Authentication is forwarded to the configured
 upstream in memory, never stored. LM Studio needs its local server running.
 Ollama can use `http://127.0.0.1:11434/v1`.
 
 For Strata's default endpoint, start Sitrails with
 `sitrails start --upstream http://127.0.0.1:8080/v1`, then change the agent or
 chat application's base URL from Strata's port to
-`http://127.0.0.1:7400/v1`. Sitrails forwards the request to Strata unchanged
+`http://127.0.0.1:8000/v1`. Sitrails forwards the request to Strata unchanged
 while Agent Glass observes the sanitized response stream.
 
-Clients that restrict local model ports can run Sitrails on an allowed port.
-`--port` is a global option and therefore appears before the subcommand:
+To override the listener, place the global option before the subcommand, for
+example `sitrails --port 9000 start --upstream http://127.0.0.1:8080/v1`.
 
 ```sh
-sitrails --port 8000 start --upstream http://127.0.0.1:8080/v1
-```
-
-Then use `http://127.0.0.1:8000/v1` as the client base URL and open the GUI at
-`http://127.0.0.1:8000`.
-
-```sh
-curl http://127.0.0.1:7400/v1/chat/completions \
+curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"your-loaded-model","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
@@ -347,7 +340,7 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `SITRAILS_UPSTREAM` | unset | Set a fixed upstream base URL to enable the optional proxy |
-| `SITRAILS_PORT` | `7400` | Loopback listener |
+| `SITRAILS_PORT` | `8000` | Loopback listener |
 | `SITRAILS_HOME` | `~/.sitrails` | Private database and objects |
 | `SITRAILS_MAX_BODY_BYTES` | `2097152` | Request limit and response capture limit |
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |

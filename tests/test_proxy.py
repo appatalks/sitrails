@@ -47,7 +47,7 @@ async def test_roundtrip_api_search_export_and_security(client):
         {"sec-fetch-site": "cross-site"},
     ]:
         assert (await http.get("/api/status", headers=headers)).status_code == 403
-    assert (await http.get("/api/status", headers={"origin": "http://127.0.0.1:7400"})).is_success
+    assert (await http.get("/api/status", headers={"origin": "http://127.0.0.1:8000"})).is_success
     page = await http.get("/")
     assert "Sitrails" in page.text
     assert "script-src 'self'" in page.headers["content-security-policy"]

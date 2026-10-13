@@ -41,7 +41,7 @@ def upstream_url(value: str) -> str:
 class Settings:
     home: Path = Path.home() / ".sitrails"
     upstream: str = "http://127.0.0.1:1234/v1"
-    port: int = 7400
+    port: int = 8000
     max_body_bytes: int = 2 * 1024 * 1024
     timeout_seconds: float = 120
     max_concurrent: int = 16
@@ -111,7 +111,7 @@ class Settings:
                 "SITRAILS_CAPTURE_EVA and SITRAILS_CAPTURE_LMSTUDIO must be true or false"
             )
         try:
-            port = int(os.getenv("SITRAILS_PORT", "7400"))
+            port = int(os.getenv("SITRAILS_PORT", "8000"))
             body_limit = int(os.getenv("SITRAILS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
             timeout = float(os.getenv("SITRAILS_TIMEOUT_SECONDS", "120"))
             concurrent = int(os.getenv("SITRAILS_MAX_CONCURRENT", "16"))

@@ -9,7 +9,7 @@ The backend serves UI assets directly; reload the browser after editing them.
 For backend reload during development:
 
 ```sh
-uv run uvicorn sitrails.app:create_app --factory --host 127.0.0.1 --port 7400 --reload --no-access-log --no-proxy-headers
+uv run uvicorn sitrails.app:create_app --factory --host 127.0.0.1 --port 8000 --reload --no-access-log --no-proxy-headers
 ```
 
 Tests use deterministic upstream fixtures, not provider keys or a real model.

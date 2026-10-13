@@ -419,7 +419,7 @@ async def test_passive_api_initial_scan_without_upstream(settings, sdk_source):
     )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
             status = (await client.get("/api/status")).json()
             assert status["recording"] and not status["proxy_enabled"]
@@ -515,7 +515,7 @@ async def test_combined_proxy_and_passive_capture_remain_separate(settings, sdk_
     )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
             result = await client.post("/v1/chat/completions", json={"model": "fixture"})
             assert result.status_code == 200

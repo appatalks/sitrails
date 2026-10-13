@@ -204,7 +204,7 @@ async def test_eva_api_cross_trail_inspection(settings, eva_db):
     app = create_app(replace(settings, eva_enabled=True, eva_db=eva_db, proxy_enabled=False))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
             status = (await client.get("/api/status")).json()
             assert status["eva"]["status"] == "watching"

@@ -56,7 +56,7 @@ def test_config_defaults_and_endpoints(monkeypatch):
         with pytest.raises(ValueError):
             Settings(**kwargs)
     with pytest.raises(ValueError, match="own port"):
-        Settings(upstream="http://localhost:7400/v1")
+        Settings(upstream="http://localhost:8000/v1")
     with pytest.raises(ValueError, match="dedicated"):
         Settings(home=Settings().home.parent)
 

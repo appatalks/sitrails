@@ -82,7 +82,7 @@ def doctor(settings: Settings) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sitrails - local-first AI provenance")
-    parser.add_argument("--port", type=int, help="Local service port (default 7400)")
+    parser.add_argument("--port", type=int, help="Local service port (default 8000)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.set_defaults(
         upstream=None,

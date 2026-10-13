@@ -53,7 +53,7 @@ uv tool install --force https://github.com/appatalks/sitrails/archive/refs/tags/
 sitrails
 ```
 
-Open **http://127.0.0.1:7400** and continue using your AI tools normally.
+Open **http://127.0.0.1:8000** and continue using your AI tools normally.
 Permanent installs can be updated to the latest stable release with
 `sitrails update`.
 
@@ -70,34 +70,23 @@ upstream:
 sitrails start --upstream http://127.0.0.1:8080/v1
 ```
 
-If a client only permits selected local model ports, choose an allowed listener
-port with Sitrails' global `--port` option. Global options must come before the
-subcommand:
-
-```sh
-sitrails --port 8000 start --upstream http://127.0.0.1:8080/v1
-```
-
-In that configuration, use `http://127.0.0.1:8000/v1` as the client base URL
-and open the Sitrails interface at `http://127.0.0.1:8000`.
-
-Open the Sitrails interface at **http://127.0.0.1:7400**, then configure your
+Open the Sitrails interface at **http://127.0.0.1:8000**, then configure your
 agent or chat application to use this OpenAI-compatible base URL:
 
 ```text
-http://127.0.0.1:7400/v1
+http://127.0.0.1:8000/v1
 ```
 
 For clients that require the full chat-completions URL, use:
 
 ```text
-http://127.0.0.1:7400/v1/chat/completions
+http://127.0.0.1:8000/v1/chat/completions
 ```
 
 Traffic then follows this local path:
 
 ```text
-AI client -> Sitrails :7400 -> Strata :8080
+AI client -> Sitrails :8000 -> Strata :8080
 ```
 
 Open the **Agent Glass** tab to watch sanitized language-bearing context,

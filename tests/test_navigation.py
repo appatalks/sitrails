@@ -123,7 +123,7 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
     )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
             initial = (await client.get("/api/settings")).json()
             assert initial["capabilities"]["capture_content"] is False
@@ -157,7 +157,7 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
     )
     async with reopened.router.lifespan_context(reopened):
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=reopened), base_url="http://127.0.0.1:7400"
+            transport=httpx.ASGITransport(app=reopened), base_url="http://127.0.0.1:8000"
         ) as client:
             persisted = (await client.get("/api/settings")).json()["preferences"]
             assert persisted["timezone"] == "utc" and persisted["refresh_seconds"] == 0
