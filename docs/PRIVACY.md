@@ -44,6 +44,9 @@ to Sitrails' payload-capture policy and redaction. Metric points are stored as
 metadata even when body capture is off. OTel spans are delivered after exporter
 flushes and are not token-by-token. A reasoning-token count is not reasoning
 text, and exported reasoning-labeled content is not proof of editor visibility.
+The Linux/macOS installer opts in to the receiver only for the Sitrails process
+it starts; it does not change VS Code settings or the default for later manual
+launches.
 Agent Glass can also display
 reasoning fields explicitly returned by a proxy upstream, but does not infer or
 access hidden model state. Live values use credential and sensitive-field

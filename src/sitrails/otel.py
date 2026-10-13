@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import math
 from collections import defaultdict
@@ -299,6 +300,24 @@ def _positive_int(value: JsonValue) -> int | None:
     return None
 
 
+def _stream_identity(resource: dict[str, JsonValue]) -> tuple[str, str]:
+    raw_id = resource.get("session.id")
+    if not isinstance(raw_id, str) or not raw_id:
+        raw_id = resource.get("service.instance.id")
+    if not isinstance(raw_id, str) or not raw_id:
+        process_id = resource.get("process.pid")
+        raw_id = str(process_id) if isinstance(process_id, int) else ""
+    if not raw_id:
+        raw_id = ":".join(
+            (
+                _attribute_text(resource, "service.name", "copilot-chat"),
+                _attribute_text(resource, "service.version"),
+            )
+        )
+    digest = hashlib.sha256(raw_id.encode()).hexdigest()[:16]
+    return digest, f"VS Code Copilot · {digest[:6]}"
+
+
 def _decode_messages(value: JsonValue) -> JsonValue:
     if isinstance(value, str) and value.lstrip().startswith(("[", "{")):
         try:
@@ -396,6 +415,7 @@ def _trace_batch(spans: list[Span], capture_reasoning: bool) -> TrailImport:
         raise OTelFormatError("OTLP trace batch contains multiple trace identifiers")
     trail_id = UUID(hex=trace_id)
     service_name = _attribute_text(spans[0].resource, "service.name", "copilot-chat")
+    stream_id, stream_label = _stream_identity(spans[0].resource)
     source = Source(type="copilot_otel", name="Copilot OpenTelemetry", instance=service_name)
     events: list[tuple[Event, JsonValue]] = []
     primary: dict[str, Event] = {}
@@ -432,6 +452,8 @@ def _trace_batch(spans: list[Span], capture_reasoning: bool) -> TrailImport:
             "provider": provider,
             "operation": operation,
             "span_name": span.name,
+            "stream_id": stream_id,
+            "stream_label": stream_label,
         }
         if conversation:
             event_attributes["conversation_id"] = conversation

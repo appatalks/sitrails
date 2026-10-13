@@ -1,7 +1,9 @@
 export function createAgentGlass({api, node}) {
+  const PAGE_SIZE = 6;
   const sessions = new Map();
   const scrollStates = new Map();
   let cursor = 0;
+  let page = 0;
   let timer = null;
   let running = false;
 
@@ -103,6 +105,7 @@ export function createAgentGlass({api, node}) {
         snapshot.reasoning = text(payload.reasoning);
         snapshot.tools = Array.isArray(payload.tools) ? payload.tools : [];
         if (typeof payload.error === "string") snapshot.errors.push(payload.error);
+        if (Array.isArray(payload.errors)) snapshot.errors.push(...payload.errors.map(text).filter(Boolean));
         const index = target.turns.findIndex((item) => item.request_id === payload.request_id);
         if (index === -1) target.turns.push(snapshot);
         else target.turns[index] = snapshot;
@@ -164,11 +167,27 @@ export function createAgentGlass({api, node}) {
   function render() {
     const grid = document.getElementById("glass-grid");
     const empty = document.getElementById("glass-empty");
-    const ordered = [...sessions.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+    const pagination = document.getElementById("glass-pagination");
+    const previous = document.getElementById("glass-previous");
+    const next = document.getElementById("glass-next");
+    const isLive = (session) => session.status === "active" || session.active_requests > 0;
+    const lastActivity = (session) => Date.parse(session.last_activity || session.started_at) || 0;
+    const ordered = [...sessions.values()].sort((a, b) =>
+      Number(isLive(b)) - Number(isLive(a)) ||
+      lastActivity(b) - lastActivity(a) ||
+      a.session_id.localeCompare(b.session_id)
+    );
+    const pageCount = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
+    page = Math.min(page, pageCount - 1);
+    const visible = ordered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
     rememberScrollPositions();
     empty.hidden = ordered.length > 0;
+    pagination.hidden = ordered.length <= PAGE_SIZE;
+    previous.disabled = page === 0;
+    next.disabled = page + 1 >= pageCount;
+    document.getElementById("glass-page-label").textContent = `Page ${page + 1} of ${pageCount}`;
     grid.replaceChildren();
-    ordered.forEach((session, index) => {
+    visible.forEach((session, index) => {
       const pane = node("section", undefined, "glass-pane");
       pane.dataset.status = session.status;
       pane.dataset.sessionId = session.session_id;
@@ -206,7 +225,8 @@ export function createAgentGlass({api, node}) {
         scrollStates.set(session.session_id, scrollState);
       });
     });
-    document.getElementById("glass-count").textContent = `${ordered.filter((item) => item.status === "active").length} live · ${ordered.length} buffered`;
+    document.getElementById("glass-count").textContent =
+      `${ordered.filter(isLive).length} live · ${ordered.length} streams`;
   }
 
   async function poll() {
@@ -214,6 +234,7 @@ export function createAgentGlass({api, node}) {
     try {
       const result = await api(`/api/agent-glass?since=${cursor}`);
       cursor = result.cursor;
+      if (result.sessions.length) page = 0;
       for (const update of result.sessions) {
         const current = sessions.get(update.session_id);
         const liveTranscript = current?.transcript || transcript();
@@ -257,6 +278,14 @@ export function createAgentGlass({api, node}) {
         scrollStates.delete(id);
       }
     }
+    render();
+  });
+  document.getElementById("glass-previous").addEventListener("click", () => {
+    page = Math.max(0, page - 1);
+    render();
+  });
+  document.getElementById("glass-next").addEventListener("click", () => {
+    page += 1;
     render();
   });
 

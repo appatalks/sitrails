@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import JsonValue
 
@@ -84,6 +85,7 @@ class AgentGlass:
         self.sessions: dict[UUID, GlassSession] = {}
         self.request_sessions: dict[UUID, UUID] = {}
         self.copilot_active: dict[UUID, set[str]] = {}
+        self.copilot_group_by_trail: dict[UUID, str] = {}
         self.copilot_snapshots: dict[tuple[UUID, str], str] = {}
         self.otel_snapshots: dict[tuple[UUID, str], str] = {}
         self.cursor = 0
@@ -105,6 +107,27 @@ class AgentGlass:
             if isinstance(value, list):
                 return "\n".join(part for part in value if isinstance(part, str))
         return ""
+
+    @staticmethod
+    def _native_stream(instance: str) -> tuple[str, str]:
+        parts = instance.replace("\\", "/").rstrip("/").split("/")
+        for index, part in enumerate(parts[:-1]):
+            if (
+                part.lower() == "user"
+                and index > 0
+                and index + 2 < len(parts)
+                and parts[index + 1].lower() == "workspacestorage"
+                and parts[index - 1] in {"Code", "Code - Insiders"}
+            ):
+                product = parts[index - 1]
+                workspace = parts[index + 2]
+                label = "VS Code Insiders" if product == "Code - Insiders" else "VS Code"
+                return (
+                    f"vscode:{product.lower()}:{workspace}",
+                    f"{label} / Copilot · {workspace[:6]}",
+                )
+        identity = hashlib.sha256(instance.encode()).hexdigest()[:16]
+        return f"vscode-source:{identity}", f"VS Code Copilot · {identity[:6]}"
 
     def start(self, event: Event, payload: JsonValue, group_key: str | None = None) -> None:
         agent = str(event.attributes.get("agent", "Unidentified client"))
@@ -193,23 +216,33 @@ class AgentGlass:
         if not changed:
             return
 
-        session_id = uuid5(batch.trail_id, "sitrails:agent-glass:copilot")
+        source = batch.events[0][0].source
+        stream_key, label = self._native_stream(source.instance)
+        session_id = uuid5(NAMESPACE_URL, f"sitrails:agent-glass:{stream_key}")
         session = self.sessions.get(session_id)
         if session is None:
             session = GlassSession(
                 session_id=session_id,
                 trail_id=batch.trail_id,
-                agent="VS Code / Copilot",
+                agent=label,
                 model=batch.model,
                 path="VS Code Copilot Chat",
                 started_at=batch.started_at.isoformat(),
-                group_key=f"copilot:{batch.trail_id}",
+                group_key=stream_key,
             )
             self.sessions[session_id] = session
 
+        self.copilot_group_by_trail[batch.trail_id] = stream_key
+        session.trail_id = batch.trail_id
         session.model = batch.model
-        session.active_requests = len(active)
-        session.status = "active" if active else batch.status
+        session.agent = label
+        session.started_at = min(session.started_at, batch.started_at.isoformat())
+        session.active_requests = sum(
+            len(request_ids)
+            for trail_id, request_ids in self.copilot_active.items()
+            if self.copilot_group_by_trail.get(trail_id) == stream_key
+        )
+        session.status = "active" if session.active_requests else batch.status
         session.last_activity = datetime.now(UTC)
         for request_id, items in requests.items():
             if request_id not in changed:
@@ -244,7 +277,8 @@ class AgentGlass:
 
             status = "active" if request_id in active else assistant_status
             snapshot: dict[str, JsonValue] = {
-                "request_id": request_id,
+                "request_id": f"{batch.trail_id}:{request_id}",
+                "trail_id": str(batch.trail_id),
                 "status": status,
             }
             if self.capture_content:
@@ -277,6 +311,13 @@ class AgentGlass:
             self.copilot_active[batch.trail_id] = active
         else:
             self.copilot_active.pop(batch.trail_id, None)
+            self.copilot_group_by_trail.pop(batch.trail_id, None)
+        session.active_requests = sum(
+            len(request_ids)
+            for trail_id, request_ids in self.copilot_active.items()
+            if self.copilot_group_by_trail.get(trail_id) == stream_key
+        )
+        session.status = "active" if session.active_requests else batch.status
         self._trim_sessions()
 
     @staticmethod
@@ -299,22 +340,14 @@ class AgentGlass:
     def _sync_copilot_otel(self, batch: TrailImport) -> None:
         if not batch.events:
             return
-        session_id = uuid5(batch.trail_id, "sitrails:agent-glass:copilot-otel")
-        session = self.sessions.get(session_id)
-        if session is None:
-            session = GlassSession(
-                session_id=session_id,
-                trail_id=batch.trail_id,
-                agent="VS Code / Copilot Chat (OpenTelemetry)",
-                model=batch.model,
-                path="VS Code Copilot Chat",
-                started_at=batch.started_at.isoformat(),
-                group_key=f"copilot-otel:{batch.trail_id}",
-            )
-            self.sessions[session_id] = session
-        session.model = batch.model
-        session.status = batch.status
-        session.last_activity = datetime.now(UTC)
+        first = batch.events[0][0]
+        stream_id = first.attributes.get("stream_id")
+        stream_label = first.attributes.get("stream_label")
+        if not isinstance(stream_id, str):
+            stream_id = first.source.instance
+        if not isinstance(stream_label, str):
+            stream_label = "VS Code Copilot"
+        session_id = uuid5(NAMESPACE_URL, f"sitrails:agent-glass:copilot-otel:{stream_id}")
 
         spans: dict[str, dict[str, JsonValue]] = {}
         for event, payload in batch.events:
@@ -323,12 +356,15 @@ class AgentGlass:
             snapshot = spans.setdefault(
                 event.span_id,
                 {
-                    "request_id": event.span_id,
+                    "request_id": f"{event.trace_id}:{event.span_id}",
+                    "trail_id": str(batch.trail_id),
+                    "trace_id": event.trace_id or "",
                     "operation": event.attributes.get("operation", "unknown"),
                     "status": event.status,
                     "input": "",
                     "response": "",
                     "tools": [],
+                    "errors": [],
                 },
             )
             content = self._otel_content(payload) if self.capture_content else ""
@@ -348,11 +384,51 @@ class AgentGlass:
                     if self.capture_content and payload is not None:
                         tool["details"] = payload
                     tools.append(tool)
+            elif event.status == "error":
+                errors = snapshot["errors"]
+                error_type = event.attributes.get("error_type")
+                if isinstance(errors, list):
+                    errors.append(str(error_type or event.subject))
 
-        for span_id, snapshot in spans.items():
+        snapshots = [
+            (span_id, snapshot)
+            for span_id, snapshot in spans.items()
+            if any(
+                snapshot.get(key)
+                for key in ("input", "response", "reasoning", "tools", "errors")
+            )
+        ]
+        if not snapshots:
+            return
+
+        session = self.sessions.get(session_id)
+        if session is None:
+            session = GlassSession(
+                session_id=session_id,
+                trail_id=batch.trail_id,
+                agent=stream_label,
+                model=batch.model,
+                path="VS Code Copilot Chat",
+                started_at=batch.started_at.isoformat(),
+                group_key=f"copilot-otel:{stream_id}",
+            )
+            self.sessions[session_id] = session
+        session.trail_id = batch.trail_id
+        session.agent = stream_label
+        session.model = batch.model
+        session.started_at = min(session.started_at, batch.started_at.isoformat())
+        session.status = batch.status
+        session.active_requests = sum(
+            1
+            for _, snapshot in snapshots
+            if snapshot["status"] == "active"
+        )
+        session.last_activity = datetime.now(UTC)
+
+        for span_id, snapshot in snapshots:
             clean = sanitize(snapshot, omit_reasoning=False).value
             signature = json.dumps(clean, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-            snapshot_key = (batch.trail_id, "otel:" + span_id)
+            snapshot_key = (session_id, f"otel:{batch.trail_id}:{span_id}")
             if self.otel_snapshots.get(snapshot_key) != signature:
                 self._append(session, "copilot_snapshot", clean)
                 self.otel_snapshots[snapshot_key] = signature
@@ -549,6 +625,8 @@ class AgentGlass:
                     "model": session.model,
                     "path": session.path,
                     "started_at": session.started_at,
+                    "last_activity": session.last_activity.isoformat(),
+                    "active_requests": session.active_requests,
                     "status": session.status,
                     "truncated": session.truncated,
                     "viewer_truncated": len(items) > item_limit,

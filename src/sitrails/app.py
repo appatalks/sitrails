@@ -701,7 +701,13 @@ def create_app(
 
     @app.get("/assets/{name}")
     async def asset(name: str) -> Response:
-        if name not in {"agent-glass.js", "app.js", "style.css", "monitoring.js"}:
+        if name not in {
+            "agent-glass.css",
+            "agent-glass.js",
+            "app.js",
+            "style.css",
+            "monitoring.js",
+        }:
             raise HTTPException(404, "Asset not found")
         return FileResponse(
             str(assets.joinpath(name)),

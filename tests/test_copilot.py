@@ -285,6 +285,29 @@ def test_in_progress_native_updates_reach_trails_and_agent_glass(settings, nativ
     assert store.trail(batch.trail_id)["status"] == "ok"
 
 
+def test_agent_glass_groups_native_sessions_by_vscode_install(settings, tmp_path):
+    glass = AgentGlass(True, settings.max_body_bytes)
+    installs = [
+        ("Code", "workspace-a", "stable-a"),
+        ("Code", "workspace-a", "stable-b"),
+        ("Code - Insiders", "workspace-c", "insiders-c"),
+    ]
+    for product, workspace, session_id in installs:
+        directory = tmp_path / product / "User/workspaceStorage" / workspace / "chatSessions"
+        request = native_request(0)
+        request["response"] = []
+        document = native_document([request])
+        document["sessionId"] = session_id
+        adapter = CopilotAdapter(directory, True, settings.max_body_bytes)
+        glass.sync_copilot(adapter.native(document))
+
+    sessions = list(glass.sessions.values())
+    assert len(sessions) == 2
+    stable = next(session for session in sessions if session.agent.startswith("VS Code / Copilot"))
+    assert any(session.agent.startswith("VS Code Insiders / Copilot") for session in sessions)
+    assert stable.active_requests == 2
+
+
 def test_visible_copilot_reasoning_is_opt_in_redacted_and_live(settings, native_source):
     request = native_request(0)
     request["response"][1]["value"] = ["Visible Copilot reasoning ", CANARY]

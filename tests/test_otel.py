@@ -35,9 +35,9 @@ def int_attr(key, value):
     return {"key": key, "value": {"intValue": str(value)}}
 
 
-def span(span_id, name, operation, attributes, parent=""):
+def span(span_id, name, operation, attributes, parent="", trace_id=TRACE_ID):
     result = {
-        "traceId": TRACE_ID,
+        "traceId": trace_id,
         "spanId": span_id,
         "name": name,
         "startTimeUnixNano": TIMESTAMP,
@@ -56,11 +56,16 @@ def span(span_id, name, operation, attributes, parent=""):
     return result
 
 
-def trace_request():
+def trace_request(trace_id=TRACE_ID, window_id="fixture-window"):
     return {
         "resourceSpans": [
             {
-                "resource": {"attributes": [attr("service.name", "copilot-chat")]},
+                "resource": {
+                    "attributes": [
+                        attr("service.name", "copilot-chat"),
+                        attr("session.id", window_id),
+                    ]
+                },
                 "scopeSpans": [
                     {
                         "spans": [
@@ -76,6 +81,7 @@ def trace_request():
                                         ),
                                     ),
                                 ],
+                                trace_id=trace_id,
                             ),
                             span(
                                 CHAT_SPAN,
@@ -95,6 +101,7 @@ def trace_request():
                                     ),
                                 ],
                                 ROOT_SPAN,
+                                trace_id,
                             ),
                             span(
                                 TOOL_SPAN,
@@ -112,6 +119,7 @@ def trace_request():
                                     ),
                                 ],
                                 ROOT_SPAN,
+                                trace_id,
                             ),
                         ]
                     }
@@ -302,6 +310,40 @@ async def test_otlp_metrics_are_persisted_and_retry_safe(settings):
     duplicate = await post_metrics(app, proto.SerializeToString(), "application/x-protobuf")
     assert duplicate.status_code == 200
     assert app.state.store.trail(trail_id)["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_glass_groups_otlp_traces_by_vscode_window(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    for trace_id, window_id in (
+        ("1" * 32, "stable-window"),
+        ("2" * 32, "insiders-window"),
+        ("3" * 32, "stable-window"),
+    ):
+        response = await post_traces(
+            app,
+            json.dumps(trace_request(trace_id, window_id)).encode(),
+        )
+        assert response.status_code == 200
+
+    glass = app.state.agent_glass.snapshot()
+    sessions = glass["sessions"]
+    assert len(sessions) == 2
+    assert all(str(session["agent"]).startswith("VS Code Copilot · ") for session in sessions)
+    item_counts = sorted(len(session["items"]) for session in sessions)
+    assert item_counts[1] > item_counts[0]
+
+
+@pytest.mark.asyncio
+async def test_agent_glass_does_not_create_empty_otel_sessions(settings):
+    app = create_app(replace(settings, otel_enabled=True, capture_content=False))
+    trace = trace_request()
+    trace["resourceSpans"][0]["scopeSpans"][0]["spans"] = [
+        trace["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    ]
+    response = await post_traces(app, json.dumps(trace).encode())
+    assert response.status_code == 200
+    assert app.state.agent_glass.snapshot()["sessions"] == []
 
 
 @pytest.mark.asyncio

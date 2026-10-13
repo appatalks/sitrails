@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Sitrails · AI provenance</title>
   <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/agent-glass.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body data-section="trails">
@@ -120,10 +121,15 @@
     <section id="agent-glass-section" aria-label="Agent Glass live model activity" hidden>
       <div class="glass-heading">
         <div><div class="eyebrow">LIVE SESSION ACTIVITY</div><h2>Agent Glass</h2><p id="glass-policy"></p></div>
-        <div><span id="glass-count" class="mini-label">0 live · 0 buffered</span><button id="glass-clear" class="button secondary" type="button">Clear completed</button></div>
+        <div><span id="glass-count" class="mini-label">0 live · 0 streams</span><button id="glass-clear" class="button secondary" type="button">Clear completed</button></div>
       </div>
       <div id="glass-error" role="alert" hidden></div>
-      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through Sitrails, or use VS Code Copilot Chat. Persisted Copilot session updates appear as VS Code writes them.</p></div>
+      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through Sitrails or enable VS Code Copilot Chat's OTLP exporter. Streams are grouped by VS Code window; persisted session-file updates appear as VS Code saves them.</p></div>
+      <div id="glass-pagination" class="glass-pagination" hidden>
+        <button id="glass-previous" class="button secondary" type="button">Previous</button>
+        <span id="glass-page-label" aria-live="polite"></span>
+        <button id="glass-next" class="button secondary" type="button">Next</button>
+      </div>
       <div id="glass-grid"></div>
     </section>
     <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · Hidden internal reasoning is not captured</footer>
