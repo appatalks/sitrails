@@ -118,6 +118,16 @@ chat application's base URL from Strata's port to
 `http://127.0.0.1:7400/v1`. Sitrails forwards the request to Strata unchanged
 while Agent Glass observes the sanitized response stream.
 
+Clients that restrict local model ports can run Sitrails on an allowed port.
+`--port` is a global option and therefore appears before the subcommand:
+
+```sh
+sitrails --port 8000 start --upstream http://127.0.0.1:8080/v1
+```
+
+Then use `http://127.0.0.1:8000/v1` as the client base URL and open the GUI at
+`http://127.0.0.1:8000`.
+
 ```sh
 curl http://127.0.0.1:7400/v1/chat/completions \
   -H 'Content-Type: application/json' \
