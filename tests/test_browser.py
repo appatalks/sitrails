@@ -113,6 +113,7 @@ def test_gui_critical_path_and_xss(settings, request):
                 stream = page.locator(".glass-stream")
                 stream.evaluate(
                     """(element) => {
+                        element.style.minHeight = '0';
                         element.style.height = '80px';
                         element.scrollTop = 0;
                         element.dispatchEvent(new Event('scroll'));

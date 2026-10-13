@@ -21,7 +21,9 @@ Sitrails organizes that evidence into **Trails**: activity you can explore,
 inspect, and connect over time.
 
 - **Understand what happened.** Readable Trail names, focused timelines, and
-  activity columns help you find the steps that matter.
+  activity columns help you find the steps that matter. Use 20 common-search
+  presets in Trails for recent activity, failures, capture sources, and workflow
+  mentions, then edit the query to narrow your results.
 - **Follow information to its source.** Inspect recorded relationships,
   conversation evidence, and memory origins across Trails.
 - **Monitor model usage.** Explore activity trends, reported tokens, and
@@ -108,7 +110,7 @@ Read the [privacy guide](docs/PRIVACY.md) and
 
 ## Built in the open
 
-Sitrails is an **early v0.2 release**. Contributions, bug reports, and feedback
+Sitrails is an **early v0.3 release**. Contributions, bug reports, and feedback
 are welcome.
 
 [Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)

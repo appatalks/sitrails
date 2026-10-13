@@ -212,6 +212,22 @@ filters return a visible error rather than quietly matching everything.
 Text search covers event metadata and the first 64 KiB of each sanitized
 payload. It is not yet a full-content search index.
 
+The **Common searches** dropdown offers 20 editable Trail searches: last
+15 minutes, 24 hours, or 7 days; in-progress, completed, failed, or cancelled
+Trails; failures in the last 24 hours; conversations/model calls, memory
+snapshots, or capture issues; Copilot Chat telemetry, saved Copilot sessions,
+EVA, LM Studio, or proxied traffic; recorded tool activity; and testing,
+commit, or timeout mentions.
+
+Selecting a preset runs it immediately, replaces the search text, clears the
+Trail source/status/type/model/agent filters and time window, restores
+recent-activity sorting, and returns to the first page. The query remains
+visible and editable. Recent presets use `after:` and the Trail's **last
+activity**, not individual event times; use the time-window controls for
+event-level bounds. Workflow mentions search names and recorded evidence, not
+independently observed execution. Presets do not alter saved preferences or
+delete evidence.
+
 ### Finding and following Trails
 
 Trail names use the first nonblank line of the earliest recorded user input,

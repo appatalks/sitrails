@@ -50,8 +50,42 @@
     <form id="search-form" class="search">
       <label for="query" class="search-symbol">⌕</label>
       <input id="query" name="q" aria-label="Search Trails" placeholder='Search evidence… model:local-model status:error' autocomplete="off" maxlength="1000">
+      <select id="search-preset" aria-label="Common Trail searches" aria-describedby="search-preset-help">
+        <option value="">Common searches…</option>
+        <optgroup label="Recent activity">
+          <option value="after:-15m">Active in the last 15 minutes</option>
+          <option value="after:-24h">Active in the last 24 hours</option>
+          <option value="after:-7d">Active in the last 7 days</option>
+        </optgroup>
+        <optgroup label="Status">
+          <option value="status:active">In-progress Trails</option>
+          <option value="status:ok">Completed Trails</option>
+          <option value="status:error">Failed Trails</option>
+          <option value="status:cancelled">Cancelled Trails</option>
+          <option value="status:error after:-24h">Failed Trails in the last 24 hours</option>
+        </optgroup>
+        <optgroup label="Trail type">
+          <option value="type:activity">Conversations and model calls</option>
+          <option value="type:memory">Memory snapshots</option>
+          <option value="type:issues">Capture gaps and issues</option>
+        </optgroup>
+        <optgroup label="Capture source">
+          <option value="source:copilot_otel">Copilot Chat telemetry</option>
+          <option value="source:copilot_session">Saved Copilot sessions</option>
+          <option value="source:eva_sqlite">EVA conversations and memory</option>
+          <option value="source:lmstudio_diagnostics">LM Studio diagnostics</option>
+          <option value="source:openai_proxy">Proxied model traffic</option>
+        </optgroup>
+        <optgroup label="Workflow mentions">
+          <option value="tool.">Recorded tool activity</option>
+          <option value="test">Testing mentions</option>
+          <option value="commit">Commit mentions</option>
+          <option value="timeout">Timeout mentions</option>
+        </optgroup>
+      </select>
       <button class="button" type="submit">Search</button>
     </form>
+    <p id="search-preset-help" class="search-help">Presets run immediately and replace Trail filters and the time window. Edit the query to refine it. Recent presets use the Trail's last activity.</p>
     <section class="trail-controls" aria-label="Organize Trails">
       <label>Source<select id="source-filter" aria-label="Filter by source"><option value="">All sources</option></select></label>
       <label>Status<select id="status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="active">Active</option><option value="ok">Completed</option><option value="error">Errors</option><option value="cancelled">Cancelled</option></select></label>

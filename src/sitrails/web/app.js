@@ -388,14 +388,30 @@ async function showSettings() {
   $("settings-error").hidden = true; $("settings-dialog").showModal();
 }
 function bind(id, action) { $(id).addEventListener("click", () => Promise.resolve().then(action).catch((e) => error(e.message))); }
-$("search-form").addEventListener("submit", (event) => {event.preventDefault(); state.query = $("query").value; state.offset = 0; refreshTrails().then(() => error("")).catch((e) => error(e.message));});
+function resetTrailFilters() {
+  state.query = ""; $("query").value = ""; $("search-preset").value = "";
+  for (const id of ["source-filter", "status-filter", "type-filter", "model-filter", "agent-filter"]) $(id).value = "";
+  $("sort-trails").value = "recent:desc"; $("relative-window").value = ""; $("window-start").value = ""; $("window-end").value = "";
+}
+$("search-form").addEventListener("submit", (event) => {
+  event.preventDefault(); state.query = $("query").value; state.offset = 0;
+  $("search-preset").value = state.query;
+  refreshTrails().then(() => error("")).catch((e) => error(e.message));
+});
+$("query").addEventListener("input", () => {$("search-preset").value = $("query").value;});
+$("search-preset").addEventListener("change", () => {
+  const query = $("search-preset").value;
+  if (!query) return;
+  resetTrailFilters();
+  state.query = query; $("query").value = query; $("search-preset").value = query;
+  applyWindow().catch((e) => error(e.message));
+});
 for (const id of ["source-filter", "status-filter", "type-filter", "sort-trails", "model-filter", "agent-filter"]) $(id).addEventListener("change", () => {state.offset = 0; refreshTrails().catch((e) => error(e.message));});
 bind("previous", () => {state.offset = Math.max(0, state.offset - 25); return refreshTrails();});
 bind("next", () => {state.offset += 25; return refreshTrails();});
 bind("refresh", refresh);
 bind("reset-filters", async () => {
-  state.query = ""; $("query").value = ""; for (const id of ["source-filter", "status-filter", "type-filter", "model-filter", "agent-filter"]) $(id).value = "";
-  $("sort-trails").value = "recent:desc"; $("relative-window").value = ""; $("window-start").value = ""; $("window-end").value = ""; await applyWindow();
+  resetTrailFilters(); await applyWindow();
 });
 $("window-form").addEventListener("submit", (event) => {event.preventDefault(); applyWindow().catch((e) => error(e.message));});
 document.querySelectorAll("[data-window]").forEach((button) => button.addEventListener("click", () => {$("relative-window").value = button.dataset.window; $("window-start").value = ""; $("window-end").value = ""; applyWindow().catch((e) => error(e.message));}));
