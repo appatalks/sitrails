@@ -73,16 +73,17 @@ def access_of(event: Event) -> str:
 
 
 def provider_of(event: Event) -> str:
-    if event.source.type == "copilot_session":
-        model_provider = event.attributes.get("model_provider")
+    if event.source.type in {"copilot_session", "copilot_otel"}:
+        model_provider = event.attributes.get(
+            "model_provider",
+            event.attributes.get("provider") if event.source.type == "copilot_otel" else None,
+        )
         return (
             model_provider
             if isinstance(model_provider, str)
             and model_provider in {"openai", "anthropic", "google"}
             else "unknown"
         )
-    if event.source.type == "copilot_otel":
-        return "copilot"
     if event.source.type == "lmstudio_diagnostics":
         return "local"
     model = event.attributes.get("model")
@@ -134,16 +135,30 @@ class Usage:
     output: int | None = None
     total: int | None = None
     cached: int | None = None
+    reasoning: int | None = None
     cache_write_5m: int = 0
     cache_write_1h: int = 0
     invalid: bool = False
     usage_only: bool = False
 
 
+def reported_usage(event: Event) -> dict[str, JsonValue] | None:
+    usage = event.attributes.get("usage")
+    if isinstance(usage, dict):
+        return usage
+    if event.source.type == "copilot_otel":
+        fields = (
+            "input_tokens", "output_tokens", "cached_input_tokens",
+            "unclassified_cache_write_tokens", "reasoning_tokens",
+        )
+        return {key: event.attributes[key] for key in fields if key in event.attributes}
+    return None
+
+
 def usage_for(event: Event) -> Usage:
     attributes = event.attributes
     result = Usage(event, model_of(event), provider_of(event), access_of(event))
-    usage = attributes.get("usage")
+    usage = reported_usage(event)
     stats = attributes.get("stats")
     if isinstance(usage, dict):
         for key in (
@@ -152,12 +167,16 @@ def usage_for(event: Event) -> Usage:
             "completion_tokens",
             "output_tokens",
             "total_tokens",
+            "cached_input_tokens",
+            "reasoning_tokens",
+            "unclassified_cache_write_tokens",
         ):
             if usage.get(key) is not None and counter(usage[key]) is None:
                 result.invalid = True
         result.input = counter(usage.get("prompt_tokens", usage.get("input_tokens")))
         result.output = counter(usage.get("completion_tokens", usage.get("output_tokens")))
         result.total = counter(usage.get("total_tokens"))
+        result.reasoning = counter(usage.get("reasoning_tokens"))
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict):
             result.cached = counter(details.get("cached_tokens"))
@@ -167,7 +186,10 @@ def usage_for(event: Event) -> Usage:
             result.cached = counter(usage.get("cached_input_tokens"))
             if result.cached is None:
                 result.invalid = True
-        if result.provider == "anthropic":
+        if result.provider == "anthropic" and any(
+            key in usage
+            for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "cache_creation")
+        ):
             read = counter(usage.get("cache_read_input_tokens"))
             creation = usage.get("cache_creation")
             result.cache_write_5m = (
@@ -200,9 +222,25 @@ def usage_for(event: Event) -> Usage:
         result.total = calculated
     if result.cached is not None and result.input is not None and result.cached > result.input:
         result.invalid = True
+    if isinstance(usage, dict):
+        write_count = counter(usage.get("unclassified_cache_write_tokens"))
+        if (
+            write_count is not None
+            and result.input is not None
+            and (result.cached or 0) + write_count > result.input
+        ):
+            result.invalid = True
+    if (
+        result.reasoning is not None
+        and result.output is not None
+        and result.reasoning > result.output
+    ):
+        result.invalid = True
     if result.invalid:
-        result.input = result.output = result.total = result.cached = None
-    result.usage_only = event.kind == "usage.reported"
+        result.input = result.output = result.total = result.cached = result.reasoning = None
+    result.usage_only = (
+        event.kind == "usage.reported" and event.source.type != "copilot_otel"
+    )
     return result
 
 
@@ -217,20 +255,35 @@ def money(value: Decimal | None) -> str | None:
     return str(value.quantize(Decimal("0.000001"))) if value is not None else None
 
 
+def rate_matches(rate: dict[str, JsonValue], candidates: list[str]) -> bool:
+    aliases = rate.get("aliases")
+    return any(
+        candidate == rate["model"]
+        or (isinstance(aliases, list) and candidate in aliases)
+        for candidate in candidates
+    )
+
+
 def estimate(usage: Usage, overrides: PricingOverrides) -> tuple[Decimal | None, str]:
-    if usage.invalid or usage.input is None or usage.output is None:
+    if usage.invalid:
+        return None, "Invalid reported token counters"
+    if usage.input is None or usage.output is None:
         return None, "Token breakdown unavailable"
     tier = usage.event.attributes.get("service_tier")
     if tier is not None and (not isinstance(tier, str) or tier not in {"default", "standard"}):
         return None, "Non-standard service tier is outside this estimate"
-    raw_usage = usage.event.attributes.get("usage")
+    raw_usage = reported_usage(usage.event)
     if isinstance(raw_usage, dict) and counter(raw_usage.get("unclassified_cache_write_tokens")):
         return None, "Cache-write pricing duration is not reported"
     candidates = [usage.model]
     requested = usage.event.attributes.get("model")
     if isinstance(requested, str) and requested not in candidates:
         candidates.append(requested)
-    for provider in (usage.provider, "*"):
+    copilot = usage.access == "GitHub Copilot"
+    override_providers = (
+        ("copilot", usage.provider, "*") if copilot else (usage.provider, "*")
+    )
+    for provider in override_providers:
         for model in candidates:
             match = next(
                 (
@@ -252,20 +305,23 @@ def estimate(usage: Usage, overrides: PricingOverrides) -> tuple[Decimal | None,
                 )
                 return cost / 1000000, "Local override" + (
                     "; cache discount unspecified" if cached and match.cached_input is None else ""
+                ) + (
+                    "; not Copilot subscription billing" if copilot else ""
                 )
     catalog = price_catalog()
     rates = catalog["rates"]
     assert isinstance(rates, list)
-    rate = next(
-        (
-            rate
-            for rate in rates
-            if isinstance(rate, dict)
-            and rate["provider"] == usage.provider
-            and rate["model"] in candidates
-        ),
-        None,
-    )
+    matches = [
+        rate
+        for rate in rates
+        if isinstance(rate, dict)
+        and (
+            rate["provider"] == usage.provider
+            or (copilot and usage.provider in {"copilot", "unknown"})
+        )
+        and rate_matches(rate, candidates)
+    ]
+    rate = matches[0] if len(matches) == 1 else None
     if not isinstance(rate, dict):
         return None, "No verified matching rate"
     if usage.input > 200000:
@@ -287,7 +343,15 @@ def estimate(usage: Usage, overrides: PricingOverrides) -> tuple[Decimal | None,
             if rate.get(field) is None:
                 return None, "Cache-write rate unavailable"
             cost += Decimal(count) * Decimal(str(rate[field]))
-    return cost / 1000000, f"Official snapshot {catalog['verified_at']}; standard text rates"
+    basis = f"Official snapshot {catalog['verified_at']}; standard text rates"
+    if rate["model"] not in candidates and rate.get("aliases_verified_at"):
+        basis += f"; exact model alias verified {rate['aliases_verified_at']}"
+    if copilot:
+        basis += (
+            f"; API-equivalent {rate['provider']}/{rate['model']}"
+            " (not Copilot billing)"
+        )
+    return cost / 1000000, basis
 
 
 def bucket_start(at: datetime, bucket: str) -> datetime:
@@ -321,7 +385,8 @@ class Monitoring:
             rows = db.execute(
                 "SELECT seq,envelope FROM events WHERE kind IN "
                 "('model.response','model.error','model.cancelled','assistant.message',"
-                "'eva.turn.assistant','usage.reported','usage.checkpoint','usage.response') "
+                "'eva.turn.assistant','usage.reported','usage.checkpoint','usage.response',"
+                "'model.call') "
                 "ORDER BY seq LIMIT ?",
                 (MAX_RECORDS + 1,),
             ).fetchall()
@@ -350,9 +415,18 @@ class Monitoring:
                 ):
                     checkpoints[str(event.trail_id)] = event
                 continue
+            if (
+                event.source.type == "copilot_otel"
+                and event.attributes.get("operation") != "chat"
+            ):
+                continue
+            if event.kind == "model.call" and event.source.type != "copilot_otel":
+                continue
             usage = usage_for(event)
             attributes = event.attributes
-            if event.source.type == "eva_sqlite":
+            if event.source.type == "copilot_otel" and event.span_id is not None:
+                identity = f"{event.trace_id or event.trail_id.hex}:{event.span_id}"
+            elif event.source.type == "eva_sqlite":
                 identity = str(attributes.get("source_row_id", event.event_id))
             else:
                 identity = str(
@@ -415,17 +489,24 @@ class Monitoring:
                     "access": usage.access,
                     "model": usage.model,
                     "responses": 0,
+                    "usage_observations": 0,
                     "token_records": 0,
                     "priced_records": 0,
                     "input_tokens": 0,
                     "output_tokens": 0,
                     "input_records": 0,
                     "output_records": 0,
+                    "cached_input_tokens": 0,
+                    "cached_input_records": 0,
+                    "reasoning_tokens": 0,
+                    "reasoning_records": 0,
+                    "invalid_usage_records": 0,
                     "total_tokens": 0,
                     "estimated_cost_usd": None,
                     "rate_basis": [],
                 }
             model = models[model_key]
+            model["usage_observations"] = int(str(model["usage_observations"])) + 1
             responses += int(not usage.usage_only)
             model["responses"] = int(str(model["responses"])) + int(not usage.usage_only)
             trails.add(str(usage.event.trail_id))
@@ -455,12 +536,22 @@ class Monitoring:
             model["output_records"] = int(str(model["output_records"])) + int(
                 usage.output is not None
             )
+            for field, value, count_field in (
+                ("cached_input_tokens", usage.cached, "cached_input_records"),
+                ("reasoning_tokens", usage.reasoning, "reasoning_records"),
+            ):
+                if value is not None:
+                    model[field] = int(str(model[field])) + value
+                    model[count_field] = int(str(model[count_field])) + 1
             input_sum += usage.input or 0
             output_sum += usage.output or 0
             total_sum += usage.total or 0
             input_records += int(usage.input is not None)
             output_records += int(usage.output is not None)
             invalid += int(usage.invalid)
+            model["invalid_usage_records"] = int(str(model["invalid_usage_records"])) + int(
+                usage.invalid
+            )
             if usage.total is not None:
                 token_records += 1
                 model["token_records"] = int(str(model["token_records"])) + 1
@@ -491,6 +582,13 @@ class Monitoring:
                 model["output_tokens"] = None
             if not model["token_records"]:
                 model["total_tokens"] = None
+            if not model["cached_input_records"]:
+                model["cached_input_tokens"] = None
+            if not model["reasoning_records"]:
+                model["reasoning_tokens"] = None
+            observations = int(str(model["usage_observations"]))
+            model["missing_token_records"] = observations - int(str(model["token_records"]))
+            model["unpriced_records"] = observations - int(str(model["priced_records"]))
         checkpoint_total = Decimal(0)
         for checkpoint in checkpoints.values():
             amount = checkpoint.attributes.get("premium_requests_total")
@@ -541,6 +639,7 @@ class Monitoring:
                 "Missing usage/rates are not zero. Independent capture sources may overlap; "
                 "filter by source instead of assuming billing-call deduplication. "
                 "Estimates use the selected current rate snapshot, not historical invoices, "
+                "Copilot estimates use verified model API-equivalent rates, not Copilot charges, "
                 "and exclude "
                 "subscriptions, non-token fees and unsupported pricing modes."
             ),

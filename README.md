@@ -28,7 +28,9 @@ inspect, and connect over time.
 - **Follow information to its source.** Inspect recorded relationships,
   conversation evidence, and memory origins across Trails.
 - **Monitor model usage.** Explore activity trends, reported tokens, and
-  estimated costs with clear coverage and pricing information.
+  estimated costs with clear coverage and pricing information. Copilot OTLP
+  usage is paired per model call; verified models can show API-equivalent
+  estimates, explicitly distinguished from Copilot subscription charges.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
   top bar.

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
+
+import pytest
 
 from sitrails.models import Actor, Event, MonitoringQuery, PriceOverride, PricingOverrides, Source
 from sitrails.monitoring import Monitoring, estimate, model_of, provider_of, usage_for
@@ -71,8 +74,12 @@ def test_copilot_and_local_models_are_not_charged_as_openai(settings):
     )
     assert provider_of(copied) == "unknown" and provider_of(local) == "local"
     report = Monitoring(store).report(MonitoringQuery())
-    assert report["summary"]["estimated_cost_usd"] is None
-    assert report["summary"]["unpriced_records"] == 2
+    assert report["summary"]["estimated_cost_usd"] == "0.003500"
+    assert report["summary"]["unpriced_records"] == 1
+    copied_row = next(row for row in report["models"] if row["access"] == "GitHub Copilot")
+    assert copied_row["provider"] == "unknown"
+    assert "API-equivalent openai/gpt-4o" in copied_row["rate_basis"][0]
+    assert "not Copilot billing" in copied_row["rate_basis"][0]
     override = PricingOverrides(
         rates=[
             PriceOverride(provider="*", model="gpt-4o", input=Decimal(2), output=Decimal(4)),
@@ -322,3 +329,242 @@ async def test_monitoring_and_pricing_api_validation_and_origin(client):
             "/api/pricing", json={"rates": []}, headers={"origin": "https://evil.example"}
         )
     ).status_code == 403
+
+
+def test_existing_otel_receipts_deduplicate_and_fill_usage_without_rewriting(settings):
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(),
+        source=Source(type="copilot_otel", name="Copilot OpenTelemetry", instance="local"),
+        actor=Actor(type="model", name="gpt-4o-mini-2024-07-18"),
+        kind="assistant.message",
+        subject="OTLP response",
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        attributes={
+            "model": "gpt-4o-mini-2024-07-18",
+            "operation": "chat",
+            "provider": "copilot",
+            "input_tokens": 1000,
+            "output_tokens": 100,
+        },
+    )
+    store.append(event)
+    store.append(
+        event.model_copy(
+            update={
+                "event_id": uuid4(),
+                "kind": "usage.reported",
+                "attributes": {
+                    **event.attributes,
+                    "usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+                },
+            }
+        )
+    )
+    # Agent totals and cumulative metric snapshots must not be counted as calls.
+    store.append(
+        event.model_copy(
+            update={
+                "event_id": uuid4(),
+                "span_id": "c" * 16,
+                "attributes": {**event.attributes, "operation": "invoke_agent"},
+            }
+        )
+    )
+    store.append(event.model_copy(update={"event_id": uuid4(), "kind": "metric.reported"}))
+    with store.connection() as db:
+        before = list(db.execute("SELECT envelope FROM events ORDER BY seq"))
+    monitor = Monitoring(store)
+    report = monitor.report(MonitoringQuery(source="copilot_otel"))
+    summary = report["summary"]
+    assert summary["responses"] == summary["usage_observations"] == 1
+    assert summary["token_records"] == summary["priced_records"] == 1
+    assert summary["missing_token_records"] == 0
+    assert summary["reported_input_tokens"] == 1000
+    assert summary["reported_output_tokens"] == 100
+    assert summary["reported_total_tokens"] == 1100
+    assert summary["estimated_cost_usd"] == "0.000210"
+    row = report["models"][0]
+    assert row["usage_observations"] == 1
+    assert "exact model alias verified" in row["rate_basis"][0]
+    assert "API-equivalent openai/gpt-4o-mini" in row["rate_basis"][0]
+    assert sum(point["total_tokens"] for point in report["trend"]) == 1100
+    assert monitor.report(MonitoringQuery(model="gpt-4o-mini-2024-07-18"))["summary"] == summary
+    with store.connection() as db:
+        assert [row[0] for row in db.execute("SELECT envelope FROM events ORDER BY seq")] == [
+            row[0] for row in before
+        ]
+
+
+@pytest.mark.parametrize("capture_content", [True, False])
+def test_otel_call_usage_cache_reasoning_cost_and_retry_coverage(settings, capture_content):
+    from test_otel import int_attr, trace_request
+
+    from sitrails.otel import CopilotOTelCollector
+
+    store = Store(settings.home)
+    collector = CopilotOTelCollector(store, capture_content, settings.max_body_bytes)
+    trace = trace_request()
+    spans = trace["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    chat = spans[1]
+    for item in chat["attributes"]:
+        if item["key"] == "gen_ai.request.model":
+            item["value"]["stringValue"] = "gpt-4o-mini-2024-07-18"
+        elif item["key"] == "gen_ai.usage.input_tokens":
+            item["value"]["intValue"] = "1000"
+        elif item["key"] == "gen_ai.usage.output_tokens":
+            item["value"]["intValue"] = "100"
+    chat["attributes"].extend(
+        [
+            int_attr("gen_ai.usage.cache_read.input_tokens", 200),
+            int_attr("gen_ai.usage.reasoning.output_tokens", 20),
+        ]
+    )
+    body = json.dumps(trace).encode()
+    collector.ingest(body, "application/json")
+    collector.ingest(body, "application/json")
+    report = Monitoring(store).report(MonitoringQuery(source="copilot_otel"))
+    assert report["summary"]["usage_observations"] == 1
+    assert report["summary"]["responses"] == 1
+    assert report["summary"]["priced_records"] == 1
+    assert report["summary"]["estimated_cost_usd"] == "0.000195"
+    row = report["models"][0]
+    assert row["input_tokens"] == 1000
+    assert row["output_tokens"] == 100
+    assert row["total_tokens"] == 1100
+    assert row["cached_input_tokens"] == 200
+    assert row["reasoning_tokens"] == 20
+    assert row["missing_token_records"] == row["unpriced_records"] == 0
+
+
+@pytest.mark.parametrize(
+    "counts,priced,basis",
+    [
+        ({"input_tokens": 1000, "output_tokens": 100}, True, "API-equivalent"),
+        ({"output_tokens": 100}, False, "Token breakdown unavailable"),
+        ({"input_tokens": 1000}, False, "Token breakdown unavailable"),
+        (
+            {"input_tokens": 1000, "output_tokens": 100, "unclassified_cache_write_tokens": 50},
+            False,
+            "Cache-write pricing duration is not reported",
+        ),
+        ({"input_tokens": True, "output_tokens": 100}, False, "Invalid reported token counters"),
+    ],
+)
+def test_historic_otel_scalar_usage_pricing_guards(settings, counts, priced, basis):
+    store = Store(settings.home)
+    event = response(
+        store,
+        source="copilot_otel",
+        attrs={"operation": "chat", **counts},
+    )
+    cost, reason = estimate(usage_for(event), PricingOverrides())
+    assert (cost is not None) == priced
+    assert basis in reason
+
+
+def test_otel_unknown_models_and_overrides_remain_explicit(settings):
+    store = Store(settings.home)
+    event = response(
+        store,
+        source="copilot_otel",
+        model="gpt-4o-mini-unknown-snapshot",
+        attrs={"operation": "chat"},
+        usage={"input_tokens": 1000, "output_tokens": 100},
+    )
+    assert estimate(usage_for(event), PricingOverrides()) == (None, "No verified matching rate")
+    overrides = PricingOverrides(
+        rates=[
+            PriceOverride(
+                provider="*", model=event.actor.name, input=Decimal(9), output=Decimal(9)
+            ),
+            PriceOverride(
+                provider="copilot", model=event.actor.name, input=Decimal(1), output=Decimal(2)
+            ),
+        ]
+    )
+    cost, basis = estimate(usage_for(event), overrides)
+    assert cost == Decimal("0.0012")
+    assert "Local override" in basis and "not Copilot subscription billing" in basis
+
+
+def test_otel_reported_provider_and_unsupported_cache_details_are_not_guessed(settings):
+    store = Store(settings.home)
+    event = response(
+        store,
+        source="copilot_otel",
+        model="gpt-4o-mini-2024-07-18",
+        attrs={"provider": "anthropic", "operation": "chat"},
+        usage={"input_tokens": 1000, "output_tokens": 100},
+    )
+    assert provider_of(event) == "anthropic"
+    assert estimate(usage_for(event), PricingOverrides())[0] is None
+    for invalid_usage in (
+        {"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 1001},
+        {"input_tokens": 1000, "output_tokens": 100, "reasoning_tokens": 101},
+        {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cached_input_tokens": 800,
+            "unclassified_cache_write_tokens": 300,
+        },
+    ):
+        invalid = event.model_copy(
+            update={"attributes": {**event.attributes, "usage": invalid_usage}}
+        )
+        assert usage_for(invalid).invalid
+        assert estimate(usage_for(invalid), PricingOverrides())[0] is None
+
+
+def test_otel_calls_without_content_or_tokens_still_count_as_missing(settings):
+    from test_otel import trace_request
+
+    from sitrails.otel import CopilotOTelCollector
+
+    store = Store(settings.home)
+    trace = trace_request()
+    chat = trace["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    chat["attributes"] = [
+        item for item in chat["attributes"] if item["key"].startswith(
+            ("gen_ai.operation.", "gen_ai.provider.", "gen_ai.request.")
+        )
+    ]
+    trace["resourceSpans"][0]["scopeSpans"][0]["spans"] = [chat]
+    CopilotOTelCollector(store, False, settings.max_body_bytes).ingest(
+        json.dumps(trace).encode(), "application/json"
+    )
+    report = Monitoring(store).report(MonitoringQuery(source="copilot_otel"))
+    summary = report["summary"]
+    assert summary["responses"] == summary["usage_observations"] == 1
+    assert summary["missing_token_records"] == summary["unpriced_records"] == 1
+    assert summary["reported_total_tokens"] is None
+    assert summary["estimated_cost_usd"] is None
+
+
+def test_otel_input_only_chat_counts_as_a_completed_call(settings):
+    from test_otel import trace_request
+
+    from sitrails.otel import CopilotOTelCollector
+
+    store = Store(settings.home)
+    trace = trace_request()
+    chat = trace["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    chat["attributes"] = [
+        item for item in chat["attributes"] if item["key"] != "gen_ai.output.messages"
+    ]
+    chat["attributes"].append(
+        {
+            "key": "gen_ai.input.messages",
+            "value": {"stringValue": '[{"role":"user","content":"Hi"}]'},
+        }
+    )
+    trace["resourceSpans"][0]["scopeSpans"][0]["spans"] = [chat]
+    CopilotOTelCollector(store, True, settings.max_body_bytes).ingest(
+        json.dumps(trace).encode(), "application/json"
+    )
+    summary = Monitoring(store).report(MonitoringQuery(source="copilot_otel"))["summary"]
+    assert summary["responses"] == summary["usage_observations"] == 1
+    assert summary["reported_total_tokens"] == 12
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events WHERE kind='model.call'").fetchone()[0] == 1

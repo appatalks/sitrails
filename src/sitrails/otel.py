@@ -295,9 +295,33 @@ def _attribute_text(attributes: dict[str, JsonValue], key: str, default: str = "
 
 
 def _positive_int(value: JsonValue) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**64 - 1:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 10**12:
         return value
     return None
+
+
+def _usage_attributes(attributes: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    usage: dict[str, JsonValue] = {}
+    for source, target in (
+        ("gen_ai.usage.input_tokens", "input_tokens"),
+        ("gen_ai.usage.output_tokens", "output_tokens"),
+        ("gen_ai.usage.cache_read.input_tokens", "cached_input_tokens"),
+        ("gen_ai.usage.cache_creation.input_tokens", "unclassified_cache_write_tokens"),
+        ("gen_ai.usage.reasoning.output_tokens", "reasoning_tokens"),
+    ):
+        value = attributes.get(source)
+        if source not in attributes and target == "reasoning_tokens":
+            value = attributes.get("gen_ai.usage.reasoning_tokens")
+        if value is not None:
+            count = _positive_int(value)
+            if count is None:
+                raise OTelFormatError("Invalid OTLP token counter")
+            usage[target] = count
+    input_count = usage.get("input_tokens")
+    output_count = usage.get("output_tokens")
+    if isinstance(input_count, int) and isinstance(output_count, int):
+        usage["total_tokens"] = input_count + output_count
+    return usage
 
 
 def _stream_identity(resource: dict[str, JsonValue]) -> tuple[str, str]:
@@ -454,7 +478,17 @@ def _trace_batch(spans: list[Span], capture_reasoning: bool) -> TrailImport:
             "span_name": span.name,
             "stream_id": stream_id,
             "stream_label": stream_label,
+            "api_call_id": f"{span.trace_id}:{span.span_id}",
         }
+        usage = _usage_attributes(attributes) if operation == "chat" else {}
+        if operation == "chat":
+            event_attributes["usage"] = usage
+            event_attributes["usage_evidence"] = "reported"
+        if "gen_ai.response.model" in attributes:
+            event_attributes["response_model"] = model
+        service_tier = attributes.get("gen_ai.request.service_tier")
+        if isinstance(service_tier, str):
+            event_attributes["service_tier"] = service_tier
         if conversation:
             event_attributes["conversation_id"] = conversation
         if tool_name and operation in {"execute_tool", "execute_hook"}:
@@ -591,7 +625,10 @@ def _trace_batch(spans: list[Span], capture_reasoning: bool) -> TrailImport:
                     tool_payload,
                 )
             )
-        if not content_events:
+        if not content_events or (
+            operation == "chat"
+            and not any(event.kind == "assistant.message" for event, _ in content_events)
+        ):
             kind = {
                 "invoke_agent": "agent.invocation",
                 "chat": "model.call",
@@ -620,17 +657,10 @@ def _trace_batch(spans: list[Span], capture_reasoning: bool) -> TrailImport:
 
         if operation == "chat":
             chat_spans += 1
-            input_tokens = _positive_int(attributes.get("gen_ai.usage.input_tokens"))
-            output_tokens = _positive_int(attributes.get("gen_ai.usage.output_tokens"))
+            input_tokens = _positive_int(usage.get("input_tokens"))
+            output_tokens = _positive_int(usage.get("output_tokens"))
             token_total += (input_tokens or 0) + (output_tokens or 0)
-            if input_tokens is not None or output_tokens is not None:
-                usage: dict[str, JsonValue] = {}
-                if input_tokens is not None:
-                    usage["input_tokens"] = input_tokens
-                if output_tokens is not None:
-                    usage["output_tokens"] = output_tokens
-                if input_tokens is not None and output_tokens is not None:
-                    usage["total_tokens"] = input_tokens + output_tokens
+            if usage:
                 usage_attributes = {
                     **event_attributes,
                     "usage": usage,

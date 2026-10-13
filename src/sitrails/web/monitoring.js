@@ -77,9 +77,9 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
     $("monitor-tokens").textContent = number(summary.reported_total_tokens);
     $("monitor-token-split").textContent = `Input ${number(summary.reported_input_tokens)} · Output ${number(summary.reported_output_tokens)}`;
     $("monitor-cost").textContent = dollars(summary.estimated_cost_usd);
-    $("monitor-priced").textContent = `${summary.priced_records} priced / ${summary.usage_observations} usage observations`;
+    $("monitor-priced").textContent = `${summary.priced_records}/${summary.usage_observations} priced · ${summary.unpriced_records} unpriced`;
     $("monitor-coverage").textContent = summary.usage_observations ? `${Math.round(100 * summary.token_records / summary.usage_observations)}%` : "No data";
-    $("monitor-missing").textContent = `${summary.missing_token_records} missing token reports`;
+    $("monitor-missing").textContent = `${summary.token_records}/${summary.usage_observations} token reports · ${summary.missing_token_records} missing · ${summary.invalid_usage_records} invalid`;
     $("monitor-notice").textContent = report.notice;
     $("monitor-rate-date").textContent = `Provider snapshot verified ${report.pricing.verified_at}`;
     const table = $("monitor-models").querySelector("tbody"); table.replaceChildren();
@@ -90,7 +90,16 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
         ? `Provider not reported · via ${row.access}`
         : `${row.provider} · via ${row.access}`;
       name.append(button, node("small", identity));
-      tr.append(name, node("td", number(row.responses)), node("td", number(row.input_tokens)), node("td", number(row.output_tokens)), node("td", number(row.total_tokens)), node("td", dollars(row.estimated_cost_usd)), node("td", `${row.token_records} token / ${row.priced_records} priced · ${row.rate_basis.join("; ")}`));
+      const input = node("td", number(row.input_tokens)), output = node("td", number(row.output_tokens));
+      if (row.cached_input_tokens !== null) input.append(node("small", `${number(row.cached_input_tokens)} cached (included)`));
+      if (row.reasoning_tokens !== null) output.append(node("small", `${number(row.reasoning_tokens)} reasoning (included)`));
+      const coverage = node("td");
+      coverage.append(
+        node("div", `${row.token_records}/${row.usage_observations} token reports · ${row.priced_records}/${row.usage_observations} priced`),
+        node("small", `Input ${row.input_records}/${row.usage_observations} · Output ${row.output_records}/${row.usage_observations} · ${row.missing_token_records} missing totals · ${row.invalid_usage_records} invalid`),
+        node("small", row.rate_basis.join("; "))
+      );
+      tr.append(name, node("td", number(row.responses)), input, output, node("td", number(row.total_tokens)), node("td", dollars(row.estimated_cost_usd)), coverage);
       table.append(tr);
     }
     if (!report.models.length) {const tr = node("tr"), td = node("td", "No model responses or usage observations in this window."); td.colSpan = 7; tr.append(td); table.append(tr);}
@@ -107,7 +116,7 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
   }
   function renderOverrides() {
     const list = $("price-overrides"); list.replaceChildren();
-    if (!overrides.length) list.append(node("p", "No local overrides. Only matching verified provider rates apply.", "monitor-notice"));
+    if (!overrides.length) list.append(node("p", "No local overrides. Verified model rates apply; Copilot estimates are API-equivalent, not subscription charges.", "monitor-notice"));
     overrides.forEach((rate, index) => {
       const row = node("div", undefined, "price-row"), remove = node("button", "Remove", "button secondary");
       remove.type = "button"; remove.addEventListener("click", () => {overrides.splice(index, 1); renderOverrides();});
@@ -120,7 +129,7 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
     const sources = $("pricing-sources"); sources.replaceChildren();
     for (const [provider, url] of Object.entries(catalog.sources)) {const link = node("a", `${provider} official pricing`); link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer"; sources.append(link);}
     const rates = $("pricing-catalog"); rates.replaceChildren();
-    catalog.rates.forEach((rate) => rates.append(node("p", `${rate.provider} · ${rate.model} · input $${rate.input} / output $${rate.output} / cached $${rate.cached_input ?? "not supplied"}`)));
+    catalog.rates.forEach((rate) => rates.append(node("p", `${rate.provider} · ${rate.model} · input $${rate.input} / output $${rate.output} / cached $${rate.cached_input ?? "not supplied"}${rate.aliases?.length ? ` · verified aliases: ${rate.aliases.join(", ")}` : ""}`)));
     renderOverrides(); $("pricing-error").hidden = true; $("pricing-dialog").showModal();
   }
   $("monitor-measure").addEventListener("change", () => {if (report) {renderTrend(); renderMix();}});

@@ -288,6 +288,13 @@ async def test_otlp_protobuf_http_export(settings):
     assert response.content == b""
     exported = app.state.store.export(UUID(TRACE_ID))
     assert "Visible answer" in json.dumps(exported)
+    receipt = next(event for event in exported["events"] if event["kind"] == "usage.reported")
+    assert receipt["attributes"]["api_call_id"] == f"{TRACE_ID}:{CHAT_SPAN}"
+    assert receipt["attributes"]["usage"] == {
+        "input_tokens": 8,
+        "output_tokens": 4,
+        "total_tokens": 12,
+    }
 
 
 @pytest.mark.asyncio
@@ -379,3 +386,28 @@ async def test_otlp_rejects_oversize_and_invalid_payload(settings):
     assert too_large.status_code == 413
     malformed = await post_traces(app, b"{")
     assert malformed.status_code == 400
+
+
+@pytest.mark.parametrize("count", [True, -1, 1.5, 10**12 + 1, "123"])
+async def test_otlp_rejects_invalid_token_counters_without_persisting(settings, count):
+    app = create_app(replace(settings, otel_enabled=True))
+    request = trace_request()
+    chat = request["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    chat["attributes"].append(
+        {
+            "key": "gen_ai.usage.cache_read.input_tokens",
+            "value": {
+                "boolValue": count
+            } if isinstance(count, bool) else {
+                "doubleValue": count
+            } if isinstance(count, float) else {
+                "stringValue": count
+            } if isinstance(count, str) else {
+                "intValue": str(count)
+            },
+        }
+    )
+    response = await post_traces(app, json.dumps(request).encode())
+    assert response.status_code == 400
+    assert "Invalid OTLP token counter" in response.text
+    assert app.state.store.trails()["total"] == 0

@@ -368,12 +368,24 @@ word-count `TokenEstimate` is deliberately not counted as billable model tokens.
 Copilot subscription checkpoints are cumulative session units, not token counts
 or per-window dollar spend.
 
+For Copilot OTLP, responses and token receipts from the same chat span count
+as one usage observation. This also corrects coverage for previously stored
+OTLP records without rewriting evidence. Chat spans without message content
+still count as recorded calls; missing counters remain unavailable. Agent
+orchestration totals and cumulative metric snapshots are not added to chat
+token totals. The model table shows input/output coverage, token reports, and
+priced observations with explicit denominators.
+
 **Pricing & overrides** contains an offline, dated snapshot of verified official
 [OpenAI](https://developers.openai.com/api/docs/pricing) and
 [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) standard text
-rates, with source links. Matching requires provider/model identity: a GPT model
-hosted by Copilot is not treated as direct OpenAI API billing. Exact locally
-configured model rates override the catalog; explicit zero is a free rate.
+rates, with source links. Direct-provider estimates require provider/model
+identity. For Copilot, verified exact model names and explicitly verified
+aliases (including `gpt-4o-mini-2024-07-18`) can use **API-equivalent** rates;
+the rate basis names the provider/model and explicitly says this is **not
+Copilot billing**. Unknown model names are not guessed from prefixes. Exact
+locally configured model rates override the catalog; Copilot-specific overrides
+take priority for Copilot access, and explicit zero is a free rate.
 
 Estimates require a usable token breakdown. Supported cached-input/cache-write
 counts use their matching rates; unknown pricing modes remain unpriced. Bundled
@@ -382,6 +394,13 @@ Sitrails support boundary, not a universal provider threshold. Batch/priority,
 tools, audio/images, regional adjustments, subscriptions, and historical invoices
 are outside these estimates. Rates are not automatically refreshed from the
 internet, and monitoring sends no recorded data to pricing providers.
+
+Cached-input and reasoning-token counts are displayed when reported and are
+already included in input/output totals; reasoning tokens are never added a
+second time. Cache-creation counts with no reported pricing duration remain
+unpriced. Missing token reports, invalid counters, unsupported service tiers,
+and unmatched rates are distinguished in coverage and rate-basis explanations.
+Partial aggregate USD values cover only priced observations, not all activity.
 
 Charts render locally with accessible SVG, with no external chart service.
 Monitoring scans at most 50,000 candidate metadata records and exposes its limits

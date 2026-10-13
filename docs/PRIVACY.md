@@ -101,8 +101,12 @@ not prompt bodies, search phrases, upstream credentials, or arbitrary source pat
 Monitoring aggregates normalized metadata and never sends recorded activity or
 account information to external chart/pricing services. Provider rates are
 bundled dated facts. Local overrides contain only sanitized provider/model/rate
-configuration. Numeric usage receipts exclude reasoning, cache contents,
-credentials, and quota payloads.
+configuration. Numeric usage receipts can include cache and reasoning-token
+counts, but exclude reasoning text, cache contents, credentials, and quota
+payloads. OTLP responses and receipts are paired by reported trace/span
+identity without rewriting old evidence. Copilot API-equivalent cost estimates
+use bundled model rates, not account charges or subscription usage, and do not
+send recorded content to pricing providers.
 
 EVA collection includes existing ordinary conversation/memory history, never
 protected vaults or backups. LM Studio collection includes formatted model I/O

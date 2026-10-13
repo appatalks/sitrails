@@ -102,6 +102,21 @@ with span-parent relationships. Tool spans remain reported tool activity, not
 independently verified execution. Metric points are recorded as metadata-only
 events. Duplicate exported spans and metric points are idempotent.
 
+Monitoring pairs completed chat spans and usage receipts by trace/span identity,
+including older OTLP records without a normalized API-call ID. This is a
+read-time projection; stored evidence is not rewritten. Agent orchestration
+totals and exported cumulative metric snapshots are excluded from call totals
+to avoid double-counting. A chat span with no content still contributes a
+recorded call, with missing usage explicitly reported.
+
+The adapter preserves reported input/output counts, cached-input counts,
+cache-creation counts, and reasoning-token counts in metadata-only mode too.
+Cached and reasoning tokens are subsets of input and output respectively,
+not extra totals. Non-integer, negative, or excessive token counters reject
+the OTLP request explicitly. Cache-write usage without a reported pricing
+duration is unpriced, not guessed. Copilot cost estimates use verified exact
+model/API-rate matches and are labeled API-equivalent, not subscription billing.
+
 Configure VS Code's supported exporter explicitly; Sitrails does not edit
 editor settings:
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -7,6 +8,7 @@ from network import serve
 from test_monitoring import response
 
 from sitrails.app import create_app
+from sitrails.otel import CopilotOTelCollector
 from sitrails.storage import Store
 
 
@@ -53,7 +55,7 @@ def test_monitoring_graphs_prices_filters_and_mobile(settings, request):
                 expect(page.locator("#price-overrides")).to_contain_text("local-fixture")
                 page.locator("#pricing-save").click()
                 expect(page.locator("#pricing-dialog")).not_to_be_visible()
-                expect(page.locator("#monitor-priced")).to_contain_text("2 priced")
+                expect(page.locator("#monitor-priced")).to_contain_text("2/3 priced")
                 page.locator("#monitor-measure").select_option("cost")
                 expect(page.locator("#monitor-mix-label")).to_have_text("Share of priced estimates")
                 page.locator("#nav-trails").click()
@@ -90,5 +92,82 @@ def test_unknown_usage_has_honest_empty_charts(settings, request):
                 expect(page.locator("#monitor-trend")).to_contain_text(
                     "Missing usage or prices are not zero"
                 )
+            finally:
+                browser.close()
+
+
+def test_copilot_otel_monitoring_shows_paired_usage_and_api_equivalent_cost(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+    from test_otel import int_attr, trace_request
+
+    store = Store(settings.home)
+    collector = CopilotOTelCollector(store, False, settings.max_body_bytes)
+    trace = trace_request()
+    chat = trace["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    for item in chat["attributes"]:
+        if item["key"] == "gen_ai.request.model":
+            item["value"]["stringValue"] = "gpt-4o-mini-2024-07-18"
+        elif item["key"] == "gen_ai.usage.input_tokens":
+            item["value"]["intValue"] = "1000"
+        elif item["key"] == "gen_ai.usage.output_tokens":
+            item["value"]["intValue"] = "100"
+    chat["attributes"].extend(
+        [
+            int_attr("gen_ai.usage.cache_read.input_tokens", 200),
+            int_attr("gen_ai.usage.reasoning.output_tokens", 20),
+        ]
+    )
+    collector.ingest(json.dumps(trace).encode(), "application/json")
+    opaque = trace_request(trace_id="1" * 32)
+    chat = opaque["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    for item in chat["attributes"]:
+        if item["key"] == "gen_ai.request.model":
+            item["value"]["stringValue"] = "unpriced-fixture"
+    collector.ingest(json.dumps(opaque).encode(), "application/json")
+    with serve(
+        lambda port: create_app(replace(settings, port=port, otel_enabled=True))
+    ) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                failures = []
+                page.on("pageerror", lambda error: failures.append(str(error)))
+                page.goto(base)
+                page.locator("#nav-monitoring").click()
+                expect(page.locator("#monitor-responses")).to_have_text("2")
+                expect(page.locator("#monitor-tokens")).to_have_text("1,112")
+                expect(page.locator("#monitor-coverage")).to_have_text("100%")
+                expect(page.locator("#monitor-cost")).to_have_text("$0.000195")
+                expect(page.locator("#monitor-priced")).to_have_text("1/2 priced · 1 unpriced")
+                row = page.locator("#monitor-models tbody tr").filter(
+                    has_text="gpt-4o-mini-2024-07-18"
+                )
+                expect(row).to_contain_text("via GitHub Copilot")
+                expect(row).to_contain_text("API-equivalent openai/gpt-4o-mini")
+                expect(row).to_contain_text("not Copilot billing")
+                expect(row).to_contain_text("1/1 token reports · 1/1 priced")
+                expect(row).to_contain_text("200 cached (included)")
+                expect(row).to_contain_text("20 reasoning (included)")
+                expect(page.locator("#monitor-notice")).to_contain_text("not Copilot charges")
+                unpriced = page.locator("#monitor-models tbody tr").filter(
+                    has_text="unpriced-fixture"
+                )
+                expect(unpriced).to_contain_text("1/1 token reports · 0/1 priced")
+                expect(unpriced).to_contain_text("No verified matching rate")
+
+                page.locator("#pricing-open").click()
+                page.locator("#price-provider").select_option("copilot")
+                page.locator("#price-model").fill("unpriced-fixture")
+                page.locator("#price-input").fill("1")
+                page.locator("#price-output").fill("2")
+                page.locator("#price-entry button").click()
+                page.locator("#pricing-save").click()
+                expect(page.locator("#monitor-priced")).to_have_text("2/2 priced · 0 unpriced")
+                expect(page.locator("#monitor-cost")).to_have_text("$0.000211")
+                expect(unpriced).to_contain_text("Local override")
+                assert not failures
             finally:
                 browser.close()
