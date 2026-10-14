@@ -510,6 +510,37 @@ def test_limits_unsupported_versions_and_symlinks(settings, native_source, tmp_p
         assert "Symlinked" in collector.state.errors[0]
 
 
+def test_oversized_source_is_rejected_before_body_read(tmp_path, monkeypatch):
+    import os
+
+    from sitrails.copilot import read_session
+
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"x" * 2048)
+    monkeypatch.setattr("sitrails.copilot.MAX_SESSION_BYTES", 1024)
+    real_fdopen = os.fdopen
+
+    class Guard:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.handle.close()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def read(self, *args):
+            raise AssertionError("Oversized source must not be loaded into memory")
+
+    monkeypatch.setattr("sitrails.copilot.os.fdopen", lambda *args: Guard(real_fdopen(*args)))
+    with pytest.raises(SessionFormatError, match="1024 bytes"):
+        read_session(path)
+
+
 def test_oversized_event_content_is_omitted(settings, native_source):
     request = native_request()
     request["message"]["text"] = "large synthetic content" * 200

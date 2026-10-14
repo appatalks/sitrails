@@ -568,3 +568,40 @@ def test_otel_input_only_chat_counts_as_a_completed_call(settings):
     assert summary["reported_total_tokens"] == 12
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM events WHERE kind='model.call'").fetchone()[0] == 1
+
+
+def test_missing_usage_is_tracked_per_source_without_hiding_reported_subset(settings):
+    store = Store(settings.home)
+    response(store, source="copilot_session", model="gpt-4o-mini")
+    response(
+        store,
+        source="copilot_otel",
+        model="gpt-4o-mini",
+        attrs={"operation": "chat"},
+        usage={"input_tokens": 1000, "output_tokens": 100},
+    )
+    response(
+        store,
+        source="copilot_session",
+        model="partial-fixture",
+        usage={"output_tokens": 12},
+    )
+    response(
+        store,
+        source="copilot_session",
+        model="invalid-fixture",
+        usage={"input_tokens": True},
+    )
+    rows = {
+        row["model"]: row for row in Monitoring(store).report(MonitoringQuery())["models"]
+    }
+    mixed = rows["gpt-4o-mini"]
+    assert mixed["usage_observations"] == 2
+    assert mixed["reported_usage_records"] == mixed["missing_usage_records"] == 1
+    assert mixed["missing_usage_sources"] == {"copilot_session": 1}
+    assert set(mixed["source_types"]) == {"copilot_session", "copilot_otel"}
+    assert mixed["total_tokens"] == 1100
+    assert rows["partial-fixture"]["reported_usage_records"] == 1
+    assert rows["partial-fixture"]["missing_usage_records"] == 0
+    assert rows["invalid-fixture"]["reported_usage_records"] == 0
+    assert rows["invalid-fixture"]["invalid_usage_records"] == 1

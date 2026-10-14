@@ -120,6 +120,29 @@ reloads, complete a short Copilot Chat turn and open Sitrails at
 **http://127.0.0.1:8000**. The installer does not edit VS Code settings or reload
 editor windows.
 
+Native **Agent Host** sessions use a separate exporter from the extension-host
+Copilot Chat pipeline above. If only auxiliary models appear in OTLP while
+the selected model appears only in saved sessions, configure the Agent Host
+exporter too:
+
+```json
+{
+  "chat.agentHost.otel.enabled": true,
+  "chat.agentHost.otel.exporterType": "otlp-http",
+  "chat.agentHost.otel.otlpEndpoint": "http://127.0.0.1:8000",
+  "chat.agentHost.otel.captureContent": false
+}
+```
+
+Metadata-only export is sufficient to test token coverage. Enable Agent Host
+content capture only with explicit consent. Its configuration is bound at
+process startup; use **Restart Local Agent Host** when available, after finishing
+active agent work, or restart the editor. A window reload may leave an existing
+shared runtime alive. Verify the selected model's received usage, not merely
+an increase in auxiliary-model counters. See the
+[Agent Host OTel pipeline](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/OTEL.md)
+and [extension-host exporter guide](https://github.com/microsoft/vscode/blob/main/extensions/copilot/docs/monitoring/agent_monitoring.md).
+
 To verify delivery, compare the `otel.traces.received_spans` and
 `otel.metrics.received_points` counters at `/api/status` before and after the
 test turn, allowing time for exporter flushes. Trace receipt verifies OTLP
@@ -138,7 +161,7 @@ This is span-level delivery, not token-by-token streaming. The exporter reports
 reasoning-token counts when available but does not guarantee raw visible
 thinking text. Sitrails separates explicitly typed reasoning parts only when
 **Capture visible Copilot reasoning** is enabled; exported labels alone do not
-prove editor visibility. See the [VS Code monitoring guide](https://code.visualstudio.com/docs/copilot/monitoring-agents).
+prove editor visibility. See the [Copilot monitoring guide](https://github.com/microsoft/vscode/blob/main/extensions/copilot/docs/monitoring/agent_monitoring.md).
 
 For nonstandard installations or deliberate history backfill, the optional
 `--copilot-sessions "/path/to/chatSessions"` override watches only that directory
@@ -413,6 +436,67 @@ second time. Cache-creation counts with no reported pricing duration remain
 unpriced. Missing token reports, invalid counters, unsupported service tiers,
 and unmatched rates are distinguished in coverage and rate-basis explanations.
 Partial aggregate USD values cover only priced observations, not all activity.
+
+**Cumulative session usage** is a separate table populated from saved Copilot
+SDK `session.shutdown.modelMetrics` snapshots. Only the latest snapshot per
+session/model within the selected window is used; repeated or growing snapshots
+are not added together. Totals can be combined across distinct sessions, with
+the contributing session count shown. Input/output, request counts, and cache
+or reasoning counters are shown when reported, including in metadata-only mode.
+
+These values cover each whole session up to its snapshot, **not usage during
+the selected time window**. They do not fill the per-call table or enter the
+charts, headline token/cost totals, or usage-coverage denominator. Active sessions
+may not emit a saved shutdown snapshot until their lifecycle ends or changes.
+Unknown counters remain unavailable; cumulative costs remain unpriced because
+per-call pricing/context details are not available. Ambiguous `requests.cost`
+values are not treated as USD. Existing eligible session logs can supply past
+snapshots when reread by the updated collector; previously omitted fields cannot
+be recovered from stored message events alone.
+
+Monitoring separates three evidence categories: **Reported per-call usage
+evidence**, **Cumulative session usage**, and **Activity without token reports**.
+The first contains models with at least one usable reported counter and shows
+source labels and coverage for the reported subset. A partial report can show
+an output count while its input remains **Not reported by source**. Records
+with no usable counters are listed separately, including source-specific counts
+and invalid-report explanations. They are not additional calls.
+
+Missing pricing is distinguished from missing tokens: **No verified pricing
+rate**, **Needs input/output breakdown**, or unsupported pricing details.
+**No cumulative snapshot in this window** means the filter did not select a
+saved snapshot; it does not imply a zero session total. Waiting cannot recreate
+missing per-call counters.
+
+Recording transparency and `/api/status` expose accepted and rejected OTLP
+batch counts for traces and metrics, plus the last payload-free rejection
+reason. Known format, body-limit, and storage failures are counted. These
+transient diagnostics reset on recorder restart; accepted batches can contain
+auxiliary activity or no spans, so they do not prove selected-model coverage.
+Zero received/rejected counts also do not prove that an exporter is correctly
+configured or sending traffic.
+
+For native VS Code sessions, enable **Observe VS Code numeric usage metadata**
+in Settings to collect the host's retained numeric usage. This is opt-in,
+read-only, and works with payload capture off. It does not depend on parsing
+an increasingly large SDK event archive.
+
+**Reported turn usage · numeric metadata** shows whole-turn model totals and
+a separate reported Copilot-credit ledger. It does not use the latest-call
+context snapshot as a whole-turn total. Credits are provider-reported units,
+scaled from nano-AIU, not USD; the amount covers the inclusive turn across
+models/agents, not each model row. Receipt observation times drive this section's
+window filter because the source usage table has no per-row call timestamp.
+Exact SDK IDs can link a receipt to its recorded input when available.
+
+The original **per-call** and **cumulative session** tables remain separate.
+Some sessions can have reliable turn totals but no replayable per-call usage
+events, because live SDK usage notifications are ephemeral.
+
+For the large-log limit, see the [bounded ingestion plan](docs/ADAPTERS.md#bounded-log-ingestion-plan).
+The cap is not being raised again. The current reader rejects already oversized
+files before loading them; the planned replacement tails complete SDK records
+with durable cursors and bounded batches.
 
 Charts render locally with accessible SVG, with no external chart service.
 Monitoring scans at most 50,000 candidate metadata records and exposes its limits

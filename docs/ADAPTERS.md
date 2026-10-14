@@ -44,8 +44,8 @@ particular agent process is currently running.
 An optional `--copilot-sessions` override selects one `chatSessions` directory
 or SDK session directory and disables broad discovery in favor of that source.
 Only direct UUID-named JSON/JSONL native files or the SDK
-`events.jsonl` are read. No recursive collection, source SQLite access, attachment
-reads, or changes to VS Code/Copilot configuration. When native JSON and JSONL
+`events.jsonl` are read by the transcript collector. It does not access source
+SQLite or attachments, or change VS Code/Copilot configuration. When native JSON and JSONL
 coexist, JSONL takes precedence, matching VS Code.
 
 Native capture includes user text, in-progress and terminal assistant markdown,
@@ -92,6 +92,98 @@ original evidence.
 numeric cumulative subscription counters. Fractional premium units are valid.
 Cache/prompt state, account/quota payloads, and reasoning are not copied. These
 counters are not model token counts or USD spend.
+
+SDK `session.shutdown.modelMetrics` is normalized separately as `usage.session`
+metadata evidence, with per-model input/output/cache/reasoning counts and
+`requests.count`. Raw `tokenDetails`, prompt/cache state, and unverified
+`requests.cost` values are not imported. Invalid numeric counters are explicit
+schema errors. Snapshot evidence remains immutable; Monitoring selects the
+latest reported snapshot per session/model within the chosen window and
+displays whole-session totals separately from call/window totals and USD.
+No per-call usage is fabricated from those aggregates.
+
+Monitoring labels per-call reports, cumulative snapshots, and activity without
+token counters separately. Partial input/output reports remain partial; records
+without usable counters are attributed to their capture sources, not silently
+turned into estimates or additional calls.
+
+## Opt-in VS Code numeric usage collector
+
+Verified against the installed Stable VS Code 1.141.0 source and shipped SDK,
+plus local numeric-only schema/receipt inspection. The SDK's `assistant.usage`
+event is ephemeral; native Agent Host preserves usage separately in
+`agentSessionData/<UUID>/session.db`.
+
+Enable **Observe VS Code numeric usage metadata** in Settings. It is off by
+default and independent of body capture. Startup `--no-discovery` restricts its
+availability. Standard Stable/Insiders data roots are supported on the same
+platform layouts as transcript discovery.
+
+The reader opens existing databases `mode=ro`, uses `query_only`, validates the
+`turn_usage`/`turns` schema, and authorizes reads only from numeric-usage and
+correlation-ID columns. SQL projects allowlisted fields; raw usage JSON,
+context attribution, quota snapshots, transcript/draft/file/terminal and
+credential tables are not read into the collector. JSON receipt size, query
+time, discovery, turn, and event budgets are bounded. One bad database degrades
+its source without preventing other numeric sources from being read.
+
+`usage.turn` captures `_meta.turnTokenTotals` per model, not the root
+`inputTokens`/`outputTokens` context snapshot, which describes only the latest
+call. Root UUID databases are collected; prefixed child/subagent scopes are
+excluded to avoid counting both inclusive parent and child usage. A receipt is
+linked to a recorded SDK user event only through an exact reported event-ID
+match. Receipt time is observation time, with a correlated turn-start time
+when known; it is not a fabricated provider call timestamp.
+
+`usage.credit` captures `_meta.copilotUsage.totalNanoAiu` once per turn. Verified
+VS Code accounting uses **1,000,000,000 nano-AIU per Copilot credit**. Credits
+are whole-turn, inclusive reported units across models/agents, not USD or
+per-model prices. Ambiguous legacy `cost` and quota fields are not interpreted
+as monetary charges.
+Credit receipts require the inclusive `_meta.turnTokenTotals` parent-scope
+marker; child/direct-only or legacy credit-only rows are not assumed to be
+independent parent turns. This avoids adding both parent and child billing.
+
+Changed numeric rows produce immutable revisions, including decreases/rewinds.
+Unchanged rows and restarted scans deduplicate. Monitoring selects the latest
+receipt per turn/model and a separate latest credit receipt per turn. These
+ledgers do not inflate per-call or cumulative-session totals.
+SQLite `data_version` is checked on persistent read-only connections in addition
+to file identity/WAL metadata, so rapid changes with identical file signatures
+are not missed. Connections close when capture is disabled, sources disappear,
+or the recorder stops.
+
+Primary references: [session database contract](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/common/sessionDataService.ts),
+[usage handling](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts),
+and [credit scaling](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/node/copilot/copilotAgent.ts).
+
+### Bounded log-ingestion plan
+
+The 64 MiB whole-file limit remains an interim transcript-reader guard. Files
+already over it are rejected by file metadata before loading their body.
+Numeric SQLite usage and OTLP do not depend on reading that SDK archive.
+
+Replace the SDK whole-file reread path in stages:
+
+1. Persist a per-source file identity and committed byte offset. On each scan,
+   read only new complete JSONL records, within fixed byte/event/time budgets.
+2. Bound individual record size separately from total log size. Preserve
+   supported metadata and explicit oversized/gap notices; never silently discard
+   an entire growing session.
+3. Normalize and persist in batches before advancing the durable cursor.
+   Resume after restart, keep partial tails pending, and handle truncation,
+   replacement, rotation, and compaction without duplicate evidence.
+4. Replace full-history SDK reconstruction with bounded session/turn state and
+   recorded-ID lookup; do not retain the complete raw log in memory.
+5. Keep native JSON/JSONL mutation-document handling separate, with bounded
+   checkpoints/replay rather than assuming native snapshots are append-only SDK
+   events.
+
+Acceptance tests should cover logs larger than the current cap, oversized
+single events, partial writes, crashes between batch commit/cursor advance,
+rotation/truncation, and numeric-collector independence. The incremental SDK
+reader is **not implemented yet**; increasing the whole-file cap again is not
+the planned solution.
 
 ## VS Code Copilot Chat OpenTelemetry receiver
 
@@ -153,8 +245,17 @@ reasoning is inferred.
 
 The OTel source is independent from the persisted-file collector and may overlap
 with it. Compare source filters and trace/session identifiers when reviewing
-activity. See the [VS Code monitoring guide](https://code.visualstudio.com/docs/copilot/monitoring-agents)
+activity. See the [Copilot monitoring guide](https://github.com/microsoft/vscode/blob/main/extensions/copilot/docs/monitoring/agent_monitoring.md)
 for exporter settings and content-capture details.
+
+Extension-host `github.copilot.chat.otel.*` settings do not configure native
+Agent Host sessions. Those use `chat.agentHost.otel.*` settings and process-start
+configuration; restarting the Agent Host may be required even after a window
+reload. See the [native Agent Host pipeline](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/OTEL.md).
+Receiving auxiliary-model telemetry does not prove selected-model coverage.
+Receiver disclosure includes accepted/rejected batch counts and the last
+payload-free reason for format, size-limit, or storage rejection. Counters are
+in-memory diagnostics, not a measurement of all provider requests or billing.
 
 ## EVA ordinary-store adapter
 

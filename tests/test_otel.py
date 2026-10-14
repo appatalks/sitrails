@@ -426,3 +426,56 @@ async def test_otlp_rejects_invalid_token_counters_without_persisting(settings, 
     assert response.status_code == 400
     assert "Invalid OTLP token counter" in response.text
     assert app.state.store.trails()["total"] == 0
+
+
+async def test_otlp_rejections_are_visible_without_payload_or_secret_content(settings):
+    app = create_app(replace(settings, otel_enabled=True, max_body_bytes=1024))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            assert (
+                await client.post(
+                    "/v1/traces", content=b'{"password":"synthetic-secret"', headers={
+                        "content-type": "application/json"
+                    }
+                )
+            ).status_code == 400
+            assert (
+                await client.post("/v1/metrics", content=b"x" * 1025)
+            ).status_code == 413
+            assert (
+                await client.post("/v1/traces", json={})
+            ).is_success
+            status = (await client.get("/api/status")).json()["otel"]
+            assert status["traces"]["received_batches"] == 1
+            assert status["traces"]["rejected_batches"] == 1
+            assert status["traces"]["last_error"] == "Malformed OTLP trace payload"
+            assert status["metrics"]["received_batches"] == 0
+            assert status["metrics"]["rejected_batches"] == 1
+            assert "body limit" in status["metrics"]["last_error"]
+            assert "synthetic-secret" not in json.dumps(status)
+
+
+async def test_otlp_storage_failure_is_reported_in_receiver_diagnostics(settings, monkeypatch):
+    import sqlite3
+
+    app = create_app(replace(settings, otel_enabled=True))
+
+    def unavailable(_):
+        raise sqlite3.OperationalError("synthetic-private-path")
+
+    monkeypatch.setattr(app.state.store, "import_session", unavailable)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            response = await client.post("/v1/traces", json=trace_request())
+            assert response.status_code == 503
+            status = (await client.get("/api/status")).json()["otel"]["traces"]
+            assert status["rejected_batches"] == 1
+            assert status["received_batches"] == 0
+            assert status["last_error"] == "Recorder storage failed during trace export"
+            assert "synthetic-private-path" not in json.dumps(status)

@@ -152,7 +152,22 @@
       <div class="monitor-metrics"><div><span>Recorded responses</span><strong id="monitor-responses">—</strong><small id="monitor-model-count"></small></div><div><span>Reported tokens</span><strong id="monitor-tokens">—</strong><small id="monitor-token-split"></small></div><div><span>Estimated cost · USD</span><strong id="monitor-cost">—</strong><small id="monitor-priced"></small></div><div><span>Token coverage</span><strong id="monitor-coverage">—</strong><small id="monitor-missing"></small></div></div>
       <p id="monitor-notice" class="monitor-notice"></p>
       <div class="monitor-charts"><figure class="chart-panel"><figcaption><h3 id="monitor-trend-title">Activity over time</h3><span id="monitor-bucket-label"></span></figcaption><div id="monitor-trend"></div></figure><figure class="chart-panel"><figcaption><h3>Model usage breakdown</h3><span id="monitor-mix-label"></span></figcaption><div class="donut-layout"><div id="monitor-donut"></div><div id="monitor-legend"></div></div></figure></div>
-      <section class="monitor-table-panel"><div class="monitor-table-heading"><h3>Models and usage evidence</h3><span id="monitor-rate-date"></span></div><div class="monitor-table-scroll"><table id="monitor-models"><thead><tr><th>Model / provider / access</th><th>Responses</th><th>Input</th><th>Output</th><th>Total</th><th>Est. USD</th><th>Coverage / rate basis</th></tr></thead><tbody></tbody></table></div></section>
+      <section class="monitor-table-panel"><div class="monitor-table-heading"><h3>Reported per-call usage evidence</h3><span id="monitor-rate-date"></span></div><p class="monitor-notice monitor-scope">Values cover the reported subset, not every recorded response. Sources and coverage are shown for each model; a response is not proof of one inference call.</p><div class="monitor-table-scroll"><table id="monitor-models"><thead><tr><th>Model / provider / access</th><th>Responses</th><th>Input</th><th>Output</th><th>Total</th><th>Est. USD</th><th>Coverage / rate basis</th></tr></thead><tbody></tbody></table></div></section>
+      <section class="monitor-table-panel" aria-label="Reported turn usage">
+        <div class="monitor-table-heading"><h3>Reported turn usage · numeric metadata</h3><span id="monitor-turn-credits"></span></div>
+        <p id="monitor-turn-scope" class="monitor-notice monitor-scope"></p>
+        <div class="monitor-table-scroll"><table id="monitor-turn-models" class="numeric-usage-table"><thead><tr><th>Model</th><th>Turn receipts</th><th>Input</th><th>Output</th><th>Total</th><th>Scope / latest receipt</th></tr></thead><tbody></tbody></table></div>
+      </section>
+      <section class="monitor-table-panel" aria-label="Cumulative session usage">
+        <div class="monitor-table-heading"><h3>Cumulative session usage</h3><span id="monitor-session-count"></span></div>
+        <p id="monitor-session-scope" class="monitor-notice"></p>
+        <div class="monitor-table-scroll"><table id="monitor-session-models"><thead><tr><th>Model / access</th><th>Sessions</th><th>Requests</th><th>Input</th><th>Output</th><th>Total</th><th>Scope / pricing</th></tr></thead><tbody></tbody></table></div>
+      </section>
+      <section class="monitor-table-panel" aria-label="Activity without token reports">
+        <div class="monitor-table-heading"><h3>Activity without token reports</h3><span id="monitor-activity-count"></span></div>
+        <p class="monitor-notice monitor-scope">These records are already included in recorded activity, not additional calls. Some models also have reported usage above. Missing counters are not zero or pending estimates.</p>
+        <div class="monitor-table-scroll"><table id="monitor-activity-models"><thead><tr><th>Model / access</th><th>Records</th><th>Capture source</th><th>Why no usage?</th></tr></thead><tbody></tbody></table></div>
+      </section>
       <p id="monitor-subscription" class="monitor-notice"></p>
     </section>
     <section id="agent-glass-section" aria-label="Agent Glass live model activity" hidden>
@@ -186,6 +201,8 @@
       <fieldset><legend>Recording</legend>
         <label><input id="setting-payloads" type="checkbox"> Persist redacted payloads</label>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
+        <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>
+        <p>Reads only token totals, Copilot credit units, and correlation IDs from the host's usage tables. No transcript, file, terminal, or credential tables are read; this works with body capture off.</p>
         <label><input id="setting-copilot-reasoning" type="checkbox"> Capture visible Copilot reasoning (opt-in)</label>
         <p>Captures only supported, persisted Copilot thinking parts from native session files or SDK events. It is sensitive and stored in Trails when payload capture is enabled; hidden internal reasoning is never inferred.</p>
         <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>

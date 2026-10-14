@@ -1,7 +1,16 @@
 const $ = (id) => document.getElementById(id);
 const COLORS = ["#526fed", "#48adab", "#9b7cdb", "#e8aa58", "#dc748e", "#6e9ed2", "#91b96a", "#8390a8"];
-const number = (value) => value === null ? "Unavailable" : Number(value).toLocaleString();
-const dollars = (value) => value === null ? "Unpriced" : `$${Number(value).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 6})}`;
+const number = (value) => value === null ? "Not reported" : Number(value).toLocaleString();
+const dollars = (value) => value === null ? "Not estimated" : `$${Number(value).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 6})}`;
+const SOURCE_NAMES = {copilot_session: "Saved Copilot sessions", copilot_otel: "Copilot OTLP", vscode_usage: "VS Code numeric usage", openai_proxy: "Model proxy", eva_sqlite: "EVA saved conversations", lmstudio_diagnostics: "LM Studio diagnostics"};
+function costLabel(row) {
+  if (row.estimated_cost_usd !== null) return dollars(row.estimated_cost_usd);
+  if (row.rate_basis.includes("No verified matching rate")) return "No verified pricing rate";
+  if (row.rate_basis.includes("Invalid reported token counters")) return "Invalid token report";
+  if (row.rate_basis.includes("Token breakdown unavailable")) return "Needs input/output breakdown";
+  return "Pricing details unsupported";
+}
+const tokenLabel = (value) => value === null ? "Not reported by source" : number(value);
 function svgNode(tag, attributes = {}, text) {
   const item = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [name, value] of Object.entries(attributes)) item.setAttribute(name, String(value));
@@ -15,7 +24,7 @@ function chartSvg(label, width, height) {
 function valueOf(row, measure) {
   return measure === "tokens" ? Number(row.total_tokens || 0) : measure === "cost" ? Number(row.estimated_cost_usd || 0) : row.responses;
 }
-export function createMonitoring({api, node, windowParams, showTrails}) {
+export function createMonitoring({api, node, windowParams, formatTimestamp, showTrails}) {
   let report = null, generation = 0, overrides = [], catalog = null;
   function message(text) {$("monitor-error").textContent = text; $("monitor-error").hidden = !text;}
   function renderTrend() {
@@ -71,10 +80,15 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
     svg.append(svgNode("text", {x: 110, y: 127, "text-anchor": "middle", class: "chart-axis"}, label)); holder.append(svg);
   }
   function render() {
+    if (!report.cumulative_usage || !report.turn_usage || report.models.some((row) =>
+      typeof row.reported_usage_records !== "number" || typeof row.missing_usage_records !== "number"
+    )) {
+      throw new Error("Restart Sitrails after updating to load the new Monitoring coverage support.");
+    }
     const summary = report.summary;
     $("monitor-responses").textContent = number(summary.responses);
     $("monitor-model-count").textContent = `${summary.models} models · ${summary.trails} Trails`;
-    $("monitor-tokens").textContent = number(summary.reported_total_tokens);
+    $("monitor-tokens").textContent = summary.reported_total_tokens === null ? "No token reports" : number(summary.reported_total_tokens);
     $("monitor-token-split").textContent = `Input ${number(summary.reported_input_tokens)} · Output ${number(summary.reported_output_tokens)}`;
     $("monitor-cost").textContent = dollars(summary.estimated_cost_usd);
     $("monitor-priced").textContent = `${summary.priced_records}/${summary.usage_observations} priced · ${summary.unpriced_records} unpriced`;
@@ -83,14 +97,16 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
     $("monitor-notice").textContent = report.notice;
     $("monitor-rate-date").textContent = `Provider snapshot verified ${report.pricing.verified_at}`;
     const table = $("monitor-models").querySelector("tbody"); table.replaceChildren();
-    for (const row of report.models) {
+    const reportedModels = report.models.filter((row) => row.reported_usage_records > 0);
+    for (const row of reportedModels) {
       const tr = node("tr"), name = node("td"), button = node("button", row.model, "model-trail-link");
       button.addEventListener("click", () => showTrails(row.model));
       const identity = row.provider === "unknown"
         ? `Provider not reported · via ${row.access}`
         : `${row.provider} · via ${row.access}`;
       name.append(button, node("small", identity));
-      const input = node("td", number(row.input_tokens)), output = node("td", number(row.output_tokens));
+      name.append(node("small", row.source_types.map((source) => SOURCE_NAMES[source] || source).join(" + ")));
+      const input = node("td", tokenLabel(row.input_tokens)), output = node("td", tokenLabel(row.output_tokens));
       if (row.cached_input_tokens !== null) input.append(node("small", `${number(row.cached_input_tokens)} cached (included)`));
       if (row.reasoning_tokens !== null) output.append(node("small", `${number(row.reasoning_tokens)} reasoning (included)`));
       const coverage = node("td");
@@ -99,10 +115,80 @@ export function createMonitoring({api, node, windowParams, showTrails}) {
         node("small", `Input ${row.input_records}/${row.usage_observations} · Output ${row.output_records}/${row.usage_observations} · ${row.missing_token_records} missing totals · ${row.invalid_usage_records} invalid`),
         node("small", row.rate_basis.join("; "))
       );
-      tr.append(name, node("td", number(row.responses)), input, output, node("td", number(row.total_tokens)), node("td", dollars(row.estimated_cost_usd)), coverage);
+      tr.append(name, node("td", number(row.responses)), input, output, node("td", tokenLabel(row.total_tokens)), node("td", costLabel(row)), coverage);
       table.append(tr);
     }
-    if (!report.models.length) {const tr = node("tr"), td = node("td", "No model responses or usage observations in this window."); td.colSpan = 7; tr.append(td); table.append(tr);}
+    if (!reportedModels.length) {const tr = node("tr"), td = node("td", "No per-call token reports in this window. Activity without token counters is listed separately below."); td.colSpan = 7; tr.append(td); table.append(tr);}
+    const turns = report.turn_usage;
+    $("monitor-turn-scope").textContent = turns.scope;
+    $("monitor-turn-credits").textContent = turns.reported_copilot_credits === null
+      ? "No reported Copilot credits in this window"
+      : `${Number(turns.reported_copilot_credits).toLocaleString(undefined, {maximumFractionDigits: 9})} reported Copilot credits · ${turns.credit_reports} turn receipts · not USD`;
+    const turnTable = $("monitor-turn-models").querySelector("tbody");
+    turnTable.replaceChildren();
+    for (const row of turns.models) {
+      const tr = node("tr"), model = node("td"), button = node("button", row.model, "model-trail-link");
+      button.addEventListener("click", () => showTrails(row.model)); model.append(button);
+      const input = node("td", tokenLabel(row.input_tokens));
+      if (row.cached_input_tokens !== null) input.append(node("small", `${number(row.cached_input_tokens)} cached (included)`));
+      const scope = node("td", `Observed ${formatTimestamp(row.latest_receipt)}`);
+      scope.append(node("small", `Whole-turn reported totals · ${row.invalid_reports} invalid · no per-call USD estimate`));
+      tr.append(model, node("td", number(row.turns)), input, node("td", tokenLabel(row.output_tokens)),
+        node("td", tokenLabel(row.total_tokens)), scope);
+      turnTable.append(tr);
+    }
+    if (!turns.models.length) {
+      const explanation = turns.credit_reports
+        ? "Copilot credits are reported, but no model token totals are present in these turn receipts."
+        : "No numeric turn receipts in this window. Enable VS Code numeric usage metadata in Settings to collect them.";
+      const tr = node("tr"), td = node("td", explanation);
+      td.colSpan = 6; tr.append(td); turnTable.append(tr);
+    }
+    const cumulative = report.cumulative_usage;
+    $("monitor-session-count").textContent = `${cumulative.sessions} session${cumulative.sessions === 1 ? "" : "s"} with saved snapshots`;
+    $("monitor-session-scope").textContent = cumulative.scope;
+    const sessionTable = $("monitor-session-models").querySelector("tbody");
+    sessionTable.replaceChildren();
+    for (const row of cumulative.models) {
+      const tr = node("tr"), name = node("td"), button = node("button", row.model, "model-trail-link");
+      button.addEventListener("click", () => showTrails(row.model));
+      name.append(button, node("small", `Session-reported · via ${row.access}`));
+      const input = node("td", number(row.input_tokens)), output = node("td", number(row.output_tokens));
+      if (row.cached_input_tokens !== null) input.append(node("small", `${number(row.cached_input_tokens)} cache read (included)`));
+      if (row.cache_write_tokens !== null) input.append(node("small", `${number(row.cache_write_tokens)} cache write (included)`));
+      if (row.reasoning_tokens !== null) output.append(node("small", `${number(row.reasoning_tokens)} reasoning (included)`));
+      const scope = node("td", `Snapshot ${formatTimestamp(row.latest_snapshot)}`);
+      scope.append(node("small", `${row.reported_snapshots}/${row.sessions} token reports · ${row.invalid_snapshots} invalid`),
+        node("small", `Cost not estimated: ${row.rate_basis}`));
+      tr.append(name, node("td", number(row.sessions)), node("td", number(row.requests_total)),
+        input, output, node("td", number(row.total_tokens)), scope);
+      sessionTable.append(tr);
+    }
+    if (!cumulative.models.length) {
+      const tr = node("tr"), td = node("td", "No cumulative snapshot in this window. Older snapshots may appear with All time selected; active sessions may not have emitted a shutdown snapshot yet.");
+      td.colSpan = 7; tr.append(td); sessionTable.append(tr);
+    }
+    const missingModels = report.models.filter((row) => row.missing_usage_records > 0);
+    $("monitor-activity-count").textContent = `${missingModels.reduce((total, row) => total + row.missing_usage_records, 0)} records without usable token counters`;
+    const activityTable = $("monitor-activity-models").querySelector("tbody");
+    activityTable.replaceChildren();
+    for (const row of missingModels) {
+      const tr = node("tr"), name = node("td"), button = node("button", row.model, "model-trail-link");
+      button.addEventListener("click", () => showTrails(row.model));
+      name.append(button, node("small", `via ${row.access}`));
+      const sources = Object.entries(row.missing_usage_sources).map(([source, count]) =>
+        `${SOURCE_NAMES[source] || source}: ${number(count)}`
+      ).join(" · ");
+      const explanation = row.invalid_usage_records
+        ? `${row.invalid_usage_records} invalid token reports; other missing counters were not reported by the source.`
+        : "Token counters not reported by this source. Waiting does not reconstruct missing per-call usage.";
+      tr.append(name, node("td", number(row.missing_usage_records)), node("td", sources), node("td", explanation));
+      activityTable.append(tr);
+    }
+    if (!missingModels.length) {
+      const tr = node("tr"), td = node("td", "No recorded activity without token counters in this window.");
+      td.colSpan = 4; tr.append(td); activityTable.append(tr);
+    }
     $("monitor-subscription").textContent = report.subscription.sessions ? `Copilot: ${report.subscription.latest_premium_requests_total} latest cumulative premium-request units across ${report.subscription.sessions} sessions. ${report.subscription.scope}.` : "No subscription checkpoints in this window. API-rate estimates do not represent subscription billing.";
     renderTrend(); renderMix();
   }

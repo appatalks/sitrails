@@ -43,6 +43,7 @@ def test_monitoring_graphs_prices_filters_and_mobile(settings, request):
                 expect(page.locator("#monitor-trend svg")).to_have_count(1)
                 expect(page.locator("#monitor-donut svg")).to_have_count(1)
                 assert page.locator("#monitor-models img").count() == 0
+                assert page.locator("#monitor-activity-models img").count() == 0
                 page.locator("#monitor-measure").select_option("tokens")
                 expect(page.locator("#monitor-trend-title")).to_contain_text("Reported tokens")
                 page.locator("#pricing-open").click()
@@ -85,9 +86,18 @@ def test_unknown_usage_has_honest_empty_charts(settings, request):
                 page = browser.new_page()
                 page.goto(base)
                 page.locator("#nav-monitoring").click()
-                expect(page.locator("#monitor-tokens")).to_have_text("Unavailable")
-                expect(page.locator("#monitor-cost")).to_have_text("Unpriced")
+                expect(page.locator("#monitor-tokens")).to_have_text("No token reports")
+                expect(page.locator("#monitor-cost")).to_have_text("Not estimated")
                 expect(page.locator("#monitor-missing")).to_contain_text("1 missing")
+                expect(page.locator("#monitor-models")).to_contain_text(
+                    "No per-call token reports"
+                )
+                expect(page.locator("#monitor-activity-models")).to_contain_text(
+                    "Token counters not reported by this source"
+                )
+                expect(page.locator("#monitor-activity-models")).to_contain_text(
+                    "Saved Copilot sessions: 1"
+                )
                 page.locator("#monitor-measure").select_option("tokens")
                 expect(page.locator("#monitor-trend svg")).to_have_count(0)
                 expect(page.locator("#monitor-trend")).to_contain_text(
@@ -200,5 +210,62 @@ def test_default_otel_receiver_has_visible_listening_status(settings, request):
                 expect(page.locator("#transparency")).to_contain_text(
                     "VS Code export must be enabled separately"
                 )
+                response = page.request.post(
+                    base + "/v1/traces",
+                    data="{",
+                    headers={"content-type": "application/json"},
+                )
+                assert response.status == 400
+                page.reload()
+                expect(page.locator("#recording")).to_have_text("Listening for Copilot OTLP")
+                page.locator(".recording-panel > summary").click()
+                expect(page.locator("#transparency")).to_contain_text(
+                    "Traces: 0 accepted batches · 1 rejected batches"
+                )
+                expect(page.locator("#transparency")).to_contain_text(
+                    "Traces last rejection: Malformed OTLP trace payload"
+                )
+            finally:
+                browser.close()
+
+
+def test_monitoring_distinguishes_partial_reports_unknown_rates_and_absent_usage(
+    settings, request
+):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    response(
+        store, model="rate-unknown", usage={"input_tokens": 1000, "output_tokens": 100}
+    )
+    response(store, model="partial-report", usage={"output_tokens": 12})
+    response(store, model="activity-only", source="copilot_session")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                page.goto(base)
+                page.locator("#nav-monitoring").click()
+                table = page.locator("#monitor-models")
+                expect(table.locator("tbody tr")).to_have_count(2)
+                expect(table).not_to_contain_text("activity-only")
+                partial = table.locator("tbody tr").filter(has_text="partial-report")
+                expect(partial).to_contain_text("Not reported by source")
+                expect(partial).to_contain_text("Needs input/output breakdown")
+                unknown = table.locator("tbody tr").filter(has_text="rate-unknown")
+                expect(unknown).to_contain_text("No verified pricing rate")
+                activity = page.locator("#monitor-activity-models")
+                expect(activity).to_contain_text("activity-only")
+                expect(activity).to_contain_text("Saved Copilot sessions: 1")
+                expect(activity).to_contain_text("Waiting does not reconstruct")
+                expect(page.locator("#monitor-session-models")).to_contain_text(
+                    "No cumulative snapshot in this window"
+                )
+                expect(page.locator("#monitoring-section")).not_to_contain_text("Unavailable")
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
             finally:
                 browser.close()

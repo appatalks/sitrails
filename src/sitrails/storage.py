@@ -59,7 +59,7 @@ FROM trails t
 DETAIL_KINDS = (
     "'capture.payload','capture.coverage','assistant.turn_start','assistant.turn_end',"
     "'session.start','session.resume','session.idle','session.shutdown',"
-    "'usage.response','usage.reported','usage.checkpoint'"
+    "'usage.response','usage.reported','usage.checkpoint','usage.session','usage.turn','usage.credit'"
 )
 EVENT_LANE = """CASE
  WHEN kind IN ('user.message','eva.turn.user','model.request') THEN 'input'

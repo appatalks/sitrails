@@ -39,6 +39,7 @@ from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
 from sitrails.storage import Store
 from sitrails.updater import UpdateError, check_for_updates
+from sitrails.vscode_usage import VSCodeUsageCollector
 
 
 class LocalBoundary:
@@ -101,6 +102,7 @@ def create_app(
     capabilities = {
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
+        "vscode_usage_enabled": settings.copilot_auto_discover,
         "capture_copilot_reasoning": defaults.copilot_enabled and settings.capture_content,
         "eva_enabled": settings.eva_enabled,
         "lmstudio_enabled": settings.lmstudio_enabled,
@@ -190,11 +192,14 @@ def create_app(
         if settings.otel_enabled
         else None
     )
+    vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
 
     async def scan() -> None:
         async with collector_lock:
             if collector is not None:
                 await anyio.to_thread.run_sync(collector.scan)
+            if vscode_usage is not None:
+                await anyio.to_thread.run_sync(vscode_usage.scan)
             if eva is not None:
                 await anyio.to_thread.run_sync(eva.scan)
             if lmstudio is not None:
@@ -229,6 +234,8 @@ def create_app(
                 finally:
                     if eva is not None:
                         eva.close()
+                    if vscode_usage is not None:
+                        vscode_usage.close()
                     await client.aclose()
                     store.release()
 
@@ -246,12 +253,17 @@ def create_app(
     app.state.collector = collector
     app.state.eva = eva
     app.state.lmstudio = lmstudio
+    app.state.vscode_usage = vscode_usage
 
     app.add_middleware(LocalBoundary, port=settings.port)
 
     @app.exception_handler(sqlite3.Error)
     async def database_error(request: Request, exc: sqlite3.Error) -> Response:
         logging.getLogger("sitrails").error("Database operation failed (%s)", type(exc).__name__)
+        if request.url.path == "/v1/traces" and otel is not None:
+            otel.record_rejection("Recorder storage failed during trace export")
+        elif request.url.path == "/v1/metrics" and otel_metrics is not None:
+            otel_metrics.record_rejection("Recorder storage failed during metric export")
         return JSONResponse({"detail": "Database operation failed; check recorder storage"}, 503)
 
     @app.get("/api/status")
@@ -261,12 +273,15 @@ def create_app(
             or (collector is not None and collector.state.status == "degraded")
             or (eva is not None and eva.status == "degraded")
             or (lmstudio is not None and lmstudio.status == "degraded")
+            or (vscode_usage is not None and vscode_usage.status == "degraded")
         )
         observing: list[JsonValue] = []
         if settings.proxy_enabled:
             observing.extend(["Model requests and responses", "Tool-call declarations"])
         if collector is not None:
             observing.append("Copilot persisted messages and tool reports (read-only)")
+        if vscode_usage is not None:
+            observing.append("VS Code numeric turn usage and reported Copilot credits (read-only)")
         if eva is not None and eva.status == "watching":
             observing.append("EVA saved conversations, memory snapshots and source lineage")
         if lmstudio is not None and lmstudio.status in {"subscribed", "degraded"}:
@@ -281,6 +296,7 @@ def create_app(
             or eva is not None
             or lmstudio is not None
             or otel is not None
+            or vscode_usage is not None
         )
         return {
             "version": __version__,
@@ -291,6 +307,7 @@ def create_app(
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
+            "vscode_usage": vscode_usage.disclosure() if vscode_usage else {"enabled": False},
             "otel": {
                 "enabled": True,
                 "traces": otel.disclosure(),
@@ -379,7 +396,7 @@ def create_app(
 
     @app.put("/api/settings")
     async def update_settings(request: Request) -> dict[str, JsonValue]:
-        nonlocal preferences, collector, eva, lmstudio
+        nonlocal preferences, collector, eva, lmstudio, vscode_usage
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -442,7 +459,12 @@ def create_app(
                         await lmstudio.close()
                     if eva is not None:
                         eva.close()
+                    if vscode_usage is not None:
+                        vscode_usage.close()
                     collector = new_collector
+                    vscode_usage = (
+                        VSCodeUsageCollector(store) if desired.vscode_usage_enabled else None
+                    )
                     eva = (
                         EvaCollector(
                             settings.eva_db,
@@ -477,6 +499,7 @@ def create_app(
                     app.state.collector = collector
                     app.state.eva = eva
                     app.state.lmstudio = lmstudio
+                    app.state.vscode_usage = vscode_usage
                 preferences = desired
             finally:
                 recorder.configuration_transition = False
@@ -623,6 +646,7 @@ def create_app(
             async for chunk in request.stream():
                 body.extend(chunk)
                 if len(body) > settings.max_body_bytes:
+                    otel.record_rejection("OTLP request exceeds the configured body limit")
                     raise HTTPException(413, "OTLP request exceeds the configured body limit")
             try:
                 await anyio.to_thread.run_sync(
@@ -633,6 +657,7 @@ def create_app(
                     )
                 )
             except OTelFormatError as exc:
+                otel.record_rejection(str(exc))
                 raise HTTPException(400, str(exc)) from None
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
                 "application/json"
@@ -646,6 +671,7 @@ def create_app(
             async for chunk in request.stream():
                 body.extend(chunk)
                 if len(body) > settings.max_body_bytes:
+                    otel_metrics.record_rejection("OTLP request exceeds the configured body limit")
                     raise HTTPException(413, "OTLP request exceeds the configured body limit")
             try:
                 await anyio.to_thread.run_sync(
@@ -656,6 +682,7 @@ def create_app(
                     )
                 )
             except OTelFormatError as exc:
+                otel_metrics.record_rejection(str(exc))
                 raise HTTPException(400, str(exc)) from None
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
                 "application/json"

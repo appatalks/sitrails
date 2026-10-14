@@ -30,21 +30,28 @@ MAX_FILES = 1000
 AGENT = "VS Code / Copilot"
 
 
+def session_size_error() -> SessionFormatError:
+    limit = (
+        f"{MAX_SESSION_BYTES // (1024 * 1024)} MiB"
+        if MAX_SESSION_BYTES % (1024 * 1024) == 0
+        else f"{MAX_SESSION_BYTES} bytes"
+    )
+    return SessionFormatError(f"Session file exceeds the {limit} read limit")
+
+
 def read_session(path: Path) -> bytes:
     if path.is_symlink():
         raise SessionFormatError("Symlinked session files are not collected")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise SessionFormatError("Session source must be a regular file")
+        if info.st_size > MAX_SESSION_BYTES:
+            raise session_size_error()
         raw = handle.read(MAX_SESSION_BYTES + 1)
     if len(raw) > MAX_SESSION_BYTES:
-        limit = (
-            f"{MAX_SESSION_BYTES // (1024 * 1024)} MiB"
-            if MAX_SESSION_BYTES % (1024 * 1024) == 0
-            else f"{MAX_SESSION_BYTES} bytes"
-        )
-        raise SessionFormatError(f"Session file exceeds the {limit} read limit")
+        raise session_size_error()
     if not raw:
         raise SessionFormatError("Session file is empty or being rewritten")
     return raw
@@ -132,6 +139,23 @@ def reconstruct(entries: list[dict[str, JsonValue]]) -> dict[str, JsonValue]:
     if state is None:
         raise SessionFormatError("Missing session document")
     return state
+
+
+def sdk_usage(values: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    usage: dict[str, JsonValue] = {}
+    for source_key, target_key in (
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("cacheReadTokens", "cached_input_tokens"),
+        ("cacheWriteTokens", "unclassified_cache_write_tokens"),
+        ("reasoningTokens", "reasoning_tokens"),
+    ):
+        count = values.get(source_key)
+        if count is not None:
+            if type(count) is not int or not 0 <= count <= 10**12:
+                raise SessionFormatError("Invalid reported SDK token counter")
+            usage[target_key] = count
+    return usage
 
 
 class CopilotAdapter:
@@ -596,19 +620,7 @@ class CopilotAdapter:
             elif kind == "assistant.usage":
                 output_kind = "usage.reported"
                 subject = "Reported model token usage"
-                usage: dict[str, JsonValue] = {}
-                for source_key, target_key in (
-                    ("inputTokens", "input_tokens"),
-                    ("outputTokens", "output_tokens"),
-                    ("cacheReadTokens", "cached_input_tokens"),
-                    ("cacheWriteTokens", "unclassified_cache_write_tokens"),
-                ):
-                    count = values.get(source_key)
-                    if count is not None:
-                        if type(count) is not int or not 0 <= count <= 10**12:
-                            raise SessionFormatError("Invalid reported SDK token counter")
-                        usage[target_key] = count
-                attrs["usage"] = usage
+                attrs["usage"] = sdk_usage(values)
                 attrs["usage_evidence"] = "reported"
                 attrs["is_byok"] = values.get("isByok") is True
                 if isinstance(values.get("modelProvider"), str):
@@ -653,6 +665,47 @@ class CopilotAdapter:
                 preserve_reasoning=preserve_reasoning,
             )
             events.append((event, payload))
+            model_metrics = values.get("modelMetrics")
+            if kind == "session.shutdown" and model_metrics is not None:
+                metrics = object_value(model_metrics)
+                if len(metrics) > 200:
+                    raise SessionFormatError("SDK usage snapshot exceeds 200 models")
+                for model_name, raw_metrics in metrics.items():
+                    model_label = string_value(model_name)
+                    metric = object_value(raw_metrics)
+                    counts = sdk_usage(object_value(metric.get("usage", {})))
+                    requests = object_value(metric.get("requests", {}))
+                    request_total = requests.get("count")
+                    if request_total is not None and (
+                        type(request_total) is not int or not 0 <= request_total <= 10**12
+                    ):
+                        raise SessionFormatError("Invalid cumulative SDK request counter")
+                    snapshot_attrs: dict[str, JsonValue] = {
+                        "model": model_label,
+                        "model_evidence": "reported",
+                        "original_event_id": original_id,
+                        "usage": counts,
+                        "usage_scope": "cumulative_session_model",
+                        "usage_evidence": "reported",
+                        "snapshot_source": "session.shutdown.modelMetrics",
+                        "session_started_at": created.isoformat(),
+                    }
+                    if request_total is not None:
+                        snapshot_attrs["requests_total"] = request_total
+                    snapshot, _ = self.event(
+                        trail,
+                        source,
+                        "usage.session",
+                        "Copilot cumulative model usage",
+                        at,
+                        Actor(type="model", name=model_label),
+                        snapshot_attrs,
+                        None,
+                        f"sdk:usage-session:{original_id}:{model_label}",
+                        revision=False,
+                    )
+                    events.append((snapshot, None))
+                    edges.append(relation(snapshot, event, "derived_from"))
             if visible_reasoning:
                 reasoning_event, reasoning_payload = self.event(
                     trail,

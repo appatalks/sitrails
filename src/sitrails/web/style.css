@@ -82,6 +82,30 @@ html[data-theme=dark] #monitor-models th,html[data-theme=dark] #monitor-models t
 html[data-theme=dark] .monitor-svg line,html[data-theme=dark] .monitor-svg circle[stroke="#edf1f8"]{stroke:#344158}
 html[data-theme=dark] .chart-axis,html[data-theme=dark] .donut-total{fill:#aebbd0}
 html[data-theme=dark] dialog::backdrop{background:#05080dcc}
+#monitor-session-scope{margin:10px 17px}
+.monitor-scope{margin:10px 17px}
+#monitor-activity-models{width:100%;border-collapse:collapse;text-align:left;font-size:10px}
+#monitor-activity-models th,#monitor-activity-models td{padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+#monitor-activity-models th{position:sticky;top:0;background:#f9fbff;color:#8a9eba;font-weight:550}
+#monitor-activity-models td{color:#7188aa}
+#monitor-activity-models small{display:block;color:#a4b3c7;font-size:9px;margin-top:4px}
+html[data-theme=dark] #monitor-activity-models th{background:#141c29;color:#aebbd0}
+html[data-theme=dark] #monitor-activity-models td{color:#aebbd0}
+.numeric-usage-table{width:100%;border-collapse:collapse;text-align:left;font-size:10px}
+.numeric-usage-table th,.numeric-usage-table td{padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+.numeric-usage-table th{position:sticky;top:0;background:#f9fbff;color:#8a9eba;font-weight:550}
+.numeric-usage-table td{color:#7188aa}
+.numeric-usage-table small{display:block;color:#a4b3c7;font-size:9px;margin-top:4px}
+html[data-theme=dark] .numeric-usage-table th{background:#141c29;color:#aebbd0}
+html[data-theme=dark] .numeric-usage-table td{color:#aebbd0}
+#monitor-session-models{width:100%;border-collapse:collapse;text-align:left;font-size:10px}
+#monitor-session-models th{position:sticky;top:0;background:#f9fbff;color:#8a9eba;font-weight:550;font-size:9px}
+#monitor-session-models th,#monitor-session-models td{padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+#monitor-session-models td{color:#7188aa}
+#monitor-session-models td:last-child{max-width:260px;font-size:9px;line-height:1.8}
+#monitor-session-models small{display:block;color:#a4b3c7;font-size:9px;margin-top:4px}
+html[data-theme=dark] #monitor-session-models th{background:#141c29;color:#aebbd0}
+html[data-theme=dark] #monitor-session-models td{color:#aebbd0}
 html[data-theme=dark] .trail-icon{background:#25365a;color:#adc4ff}
 html[data-theme=dark] .trail-icon.memory{background:#37294b;color:#d3b5f4}
 html[data-theme=dark] .trail-icon.issues{background:#41311f;color:#f0c081}

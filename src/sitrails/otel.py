@@ -739,10 +739,17 @@ class CopilotOTelCollector:
         self.on_trace_update = on_trace_update
         self.received_spans = 0
         self.received_batches = 0
+        self.rejected_batches = 0
+        self.last_error: str | None = None
 
     def configure(self, capture_content: bool, capture_reasoning: bool) -> None:
         self.capture_content = capture_content
         self.capture_reasoning = capture_content and capture_reasoning
+
+    def record_rejection(self, reason: str) -> None:
+        self.rejected_batches += 1
+        self.last_error = reason
+        logger.warning("OTLP trace export rejected: %s", reason)
 
     def ingest(self, raw: bytes, content_type: str) -> dict[str, int]:
         if len(raw) > self.max_body_bytes:
@@ -777,6 +784,8 @@ class CopilotOTelCollector:
             "protocol": "OTLP/HTTP",
             "received_spans": self.received_spans,
             "received_batches": self.received_batches,
+            "rejected_batches": self.rejected_batches,
+            "last_error": self.last_error,
             "max_body_bytes": self.max_body_bytes,
             "capture_content": self.capture_content,
         }

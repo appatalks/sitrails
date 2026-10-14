@@ -2,9 +2,9 @@ import {createMonitoring} from "./monitoring.js";
 import {createAgentGlass} from "./agent-glass.js";
 import {initializeWorkspace} from "./workspace.js";
 const $ = (id) => document.getElementById(id);
-const SOURCE_NAMES = {copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
+const SOURCE_NAMES = {copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
-const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown"]);
+const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown", "usage.session"]);
 const state = {
   offset: 0, total: 0, query: "", trail: null, events: [], eventTotal: 0, eventOffset: 0,
   edges: [], selected: null, view: "timeline", history: [], groups: [], groupOffset: 0,
@@ -102,7 +102,7 @@ function eventParams(extra = {}) {
     order: "time", ...windowParams(true), ...extra,
   };
 }
-const monitoring = createMonitoring({api, node, windowParams, showTrails(model) {
+const monitoring = createMonitoring({api, node, windowParams, formatTimestamp: stamp, showTrails(model) {
   const select = $("model-filter");
   if (![...select.options].some((option) => option.value === model)) {const option = node("option", model); option.value = model; select.append(option);}
   select.value = model; state.offset = 0; switchSection("trails").catch((error) => windowError(error));
@@ -124,6 +124,7 @@ async function refreshStatus() {
   const active = [];
   if (status.proxy_enabled) active.push("Model proxy");
   if (status.otel?.enabled) active.push("Copilot OTLP");
+  if (status.vscode_usage?.enabled) active.push("VS Code usage");
   if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");
   if (status.eva?.status === "watching") active.push("EVA");
   if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
@@ -144,6 +145,12 @@ async function refreshStatus() {
     panel.append(node("h3", "Copilot OpenTelemetry · local receiver"),
       node("p", `${status.otel.traces.received_spans} spans · ${status.otel.metrics.received_points} metric points received`),
       node("p", `Listening at ${location.origin}. VS Code export must be enabled separately; zero received signals means no OTLP capture has arrived yet.`));
+    for (const [signal, counters] of [["Traces", status.otel.traces], ["Metrics", status.otel.metrics]]) {
+      if (typeof counters.rejected_batches === "number") {
+        panel.append(node("p", `${signal}: ${counters.received_batches} accepted batches · ${counters.rejected_batches} rejected batches`));
+        if (counters.last_error) panel.append(node("p", `${signal} last rejection: ${counters.last_error}`, "redacted"));
+      }
+    }
   } else {
     panel.append(node("p", "Copilot OpenTelemetry receiver disabled at startup."));
   }
@@ -158,6 +165,12 @@ async function refreshStatus() {
       collector.search_roots.forEach((root) => roots.append(node("p", root))); panel.append(roots);
     } else panel.append(node("p", collector.directory));
     collector.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+  }
+  if (status.vscode_usage?.enabled) {
+    panel.append(node("h3", "VS Code numeric usage · read-only"),
+      node("p", `${status.vscode_usage.status} · ${status.vscode_usage.databases} usage databases · ${status.vscode_usage.imported_events} new receipts`),
+      node("p", status.vscode_usage.scope));
+    status.vscode_usage.errors.forEach((message) => panel.append(node("p", message, "redacted")));
   }
   if (status.eva?.enabled) {
     panel.append(node("h3", "EVA · read-only"), node("p", `${status.eva.status} · ${status.eva.database}`), node("p", status.eva.scope), node("p", status.eva.history));
@@ -413,7 +426,7 @@ async function applyWindow() {
 async function showSettings() {
   state.settings = await api("/api/settings");
   const preferences = prefs();
-  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
     $(id).checked = preferences[key];
     $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
@@ -508,6 +521,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
+    vscode_usage_enabled: $("setting-vscode-usage").checked,
     capture_copilot_reasoning: $("setting-copilot-reasoning").checked,
     eva_enabled: $("setting-eva").checked, lmstudio_enabled: $("setting-lmstudio").checked,
     refresh_seconds: Number($("setting-refresh").value), event_page_size: Number($("setting-page-size").value),

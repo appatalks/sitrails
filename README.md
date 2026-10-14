@@ -31,6 +31,11 @@ inspect, and connect over time.
   estimated costs with clear coverage and pricing information. Copilot OTLP
   usage is paired per model call; verified models can show API-equivalent
   estimates, explicitly distinguished from Copilot subscription charges.
+  Saved cumulative session totals are shown separately when per-call usage is
+  absent. Activity without token reports is clearly separated from reported
+  usage and unknown pricing. An opt-in numeric VS Code collector adds retained
+  turn totals and reported Copilot credits without reading transcript or
+  credential tables.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
   top bar, including a manual check for newer releases.

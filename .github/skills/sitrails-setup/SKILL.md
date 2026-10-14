@@ -84,6 +84,24 @@ Merge only these keys, preserving unrelated values and JSONC comments:
 ```
 
 Use `captureContent: true` only with explicit approval; otherwise use `false`.
+For native Agent Host sessions, configure the separate pipeline as well, with
+permission:
+
+```json
+{
+  "chat.agentHost.otel.enabled": true,
+  "chat.agentHost.otel.exporterType": "otlp-http",
+  "chat.agentHost.otel.otlpEndpoint": "http://127.0.0.1:8000",
+  "chat.agentHost.otel.captureContent": false
+}
+```
+
+Start with metadata-only Agent Host export to test usage coverage; request
+separate consent before enabling its content capture. The extension-host keys
+above do not configure the Agent Host exporter. Verify which session pipeline
+the user is testing rather than assuming every Copilot session uses the same
+exporter.
+
 If a different collector port was approved, use that port consistently.
 Check for conflicting workspace, profile, environment, or managed settings;
 report restrictions rather than attempting to override organizational policy.
@@ -96,6 +114,9 @@ Report startup or connectivity errors explicitly.
 
 Guide the user through **Developer: Reload Window** separately in each
 configured editor, after confirming it will not interrupt active work.
+Agent Host settings bind at process startup. A window reload can leave a shared
+runtime alive; guide the user through **Restart Local Agent Host** when available
+or an editor restart, with confirmation before interrupting agent sessions.
 
 ## 5. Test actual receipt
 
@@ -109,6 +130,8 @@ transcript content. Metrics alone do not confirm a chat trace, and saved-file
 collector updates are not OTLP receipt. Spans are not token-by-token, and
 reasoning-token counts do not guarantee reasoning text or editor visibility.
 Do not infer or seek hidden reasoning.
+Verify that the selected model appears in received usage. Auxiliary-model
+telemetry alone is not evidence that the main agent model is covered.
 
 If receipt is missing, check listener status, the approved settings and
 endpoint, reload completion, and exporter errors. Do not enable extra content

@@ -109,6 +109,21 @@ payloads. OTLP responses and receipts are paired by reported trace/span
 identity without rewriting old evidence. Copilot API-equivalent cost estimates
 use bundled model rates, not account charges or subscription usage, and do not
 send recorded content to pricing providers.
+Saved SDK shutdown `modelMetrics` can supply separate cumulative session/model
+token and request counters in metadata-only mode. Only allowlisted numeric
+usage is imported; raw `tokenDetails`, cache contents, and ambiguous
+`requests.cost` fields are excluded. Repeated snapshots are not summed and
+their session-wide totals are not added to window/call metrics or USD.
+Receiver diagnostics retain rejection counts and generic local failure reasons,
+not rejected payloads, prompts, headers, or credentials. They reset on restart.
+The opt-in numeric VS Code reader projects only turn totals, reported Copilot
+credit units, and IDs from the host's usage schema. A database authorizer denies
+transcript, draft, file, terminal and credential reads. Raw context attribution
+and quota contents are excluded. Numeric evidence remains available when body
+capture is off. Credits, USD estimates, latest-call context, whole-turn totals
+and cumulative-session totals are different accounting scopes.
+Missing-usage explanations describe reported coverage and do not estimate
+tokens from message length or assume that arbitrary SDK cost fields are USD.
 The Settings **Check for updates** button makes an explicit request to GitHub's
 latest-release API, sending the Sitrails version as a user-agent but no recorded
 activity or account credentials. It does not install anything, run on a timer,

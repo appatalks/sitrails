@@ -139,6 +139,7 @@ class EventQuery(StrictModel):
 class UserPreferences(StrictModel):
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
+    vscode_usage_enabled: bool = Field(default=False, strict=True)
     capture_copilot_reasoning: bool = Field(default=False, strict=True)
     eva_enabled: bool = Field(default=True, strict=True)
     lmstudio_enabled: bool = Field(default=True, strict=True)

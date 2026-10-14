@@ -13,6 +13,7 @@ from sitrails.updater import RELEASES_URL, UpdateError, check_for_updates
 @pytest.fixture
 def github(monkeypatch):
     state = {"tag": "v0.3.4", "fail": False, "requests": [], "clients": []}
+    monkeypatch.setattr("sitrails.updater.__version__", "0.3.3")
     real_client = httpx.Client
 
     def handle(request):

@@ -406,6 +406,13 @@ class CopilotOTelMetricsCollector:
         self.max_body_bytes = max_body_bytes
         self.received_points = 0
         self.received_batches = 0
+        self.rejected_batches = 0
+        self.last_error: str | None = None
+
+    def record_rejection(self, reason: str) -> None:
+        self.rejected_batches += 1
+        self.last_error = reason
+        logger.warning("OTLP metric export rejected: %s", reason)
 
     def ingest(self, raw: bytes, content_type: str) -> dict[str, int]:
         if len(raw) > self.max_body_bytes:
@@ -420,4 +427,6 @@ class CopilotOTelMetricsCollector:
         return {
             "received_points": self.received_points,
             "received_batches": self.received_batches,
+            "rejected_batches": self.rejected_batches,
+            "last_error": self.last_error,
         }

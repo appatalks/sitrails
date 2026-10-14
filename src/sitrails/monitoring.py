@@ -44,6 +44,8 @@ def model_of(event: Event) -> str:
 
 
 def access_of(event: Event) -> str:
+    if event.source.type == "vscode_usage":
+        return "VS Code Agent Host"
     if event.source.type == "copilot_session":
         return "GitHub Copilot"
     if event.source.type == "copilot_otel":
@@ -378,6 +380,122 @@ class Monitoring:
         clean = PricingOverrides.model_validate(sanitize(value.model_dump(mode="json")).value)
         self.store.save_preferences(clean.model_dump(mode="json"), "pricing-overrides")
 
+    @staticmethod
+    def turn_report(snapshots: list[Event], credits: list[Event]) -> dict[str, JsonValue]:
+        models: dict[str, dict[str, JsonValue]] = {}
+        for snapshot in snapshots:
+            usage = usage_for(snapshot)
+            row = models.setdefault(
+                usage.model,
+                {
+                    "model": usage.model, "turns": 0,
+                    "input_tokens": None, "output_tokens": None, "total_tokens": None,
+                    "cached_input_tokens": None, "invalid_reports": 0,
+                    "latest_receipt": snapshot.timestamp.isoformat(),
+                },
+            )
+            row["turns"] = int(str(row["turns"])) + 1
+            row["invalid_reports"] = int(str(row["invalid_reports"])) + int(usage.invalid)
+            row["latest_receipt"] = max(str(row["latest_receipt"]), snapshot.timestamp.isoformat())
+            for field, value in (
+                ("input_tokens", usage.input), ("output_tokens", usage.output),
+                ("total_tokens", usage.total), ("cached_input_tokens", usage.cached),
+            ):
+                if value is not None:
+                    row[field] = int(str(row[field] or 0)) + value
+        nano_total = Decimal(0)
+        credit_reports = 0
+        for snapshot in credits:
+            nano_value = snapshot.attributes.get("nano_aiu")
+            if (
+                isinstance(nano_value, (int, float)) and not isinstance(nano_value, bool)
+                and math.isfinite(nano_value) and 0 <= nano_value <= 10**15
+            ):
+                nano_total += Decimal(str(nano_value))
+                credit_reports += 1
+        if len(models) > 200:
+            raise ValueError("Too many turn-usage models; narrow the filters")
+        model_list = sorted(models.values(), key=lambda row: str(row["model"]))
+        return {
+            "models": [row for row in model_list],
+            "credit_reports": credit_reports,
+            "reported_copilot_credits": (
+                str(nano_total / Decimal(10**9)) if credit_reports else None
+            ),
+            "scope": (
+                "Latest numeric receipt per turn/model, filtered by receipt observation time. "
+                "Tokens cover the whole turn, including child calls, not one model request. "
+                "Copilot credits cover whole turns across models and agents; they are not USD. "
+                "These receipts are not added to call metrics or cumulative session totals."
+            ),
+        }
+
+    @staticmethod
+    def session_report(snapshots: list[Event]) -> dict[str, JsonValue]:
+        grouped: dict[tuple[str, str, str], dict[str, JsonValue]] = {}
+        sessions: set[str] = set()
+        for snapshot in snapshots:
+            usage = usage_for(snapshot)
+            key = (usage.provider, usage.access, usage.model)
+            sessions.add(str(snapshot.trail_id))
+            row = grouped.setdefault(
+                key,
+                {
+                    "model": usage.model,
+                    "provider": usage.provider,
+                    "access": usage.access,
+                    "sessions": 0,
+                    "requests_total": None,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cached_input_tokens": None,
+                    "cache_write_tokens": None,
+                    "reasoning_tokens": None,
+                    "reported_snapshots": 0,
+                    "invalid_snapshots": 0,
+                    "latest_snapshot": snapshot.timestamp.isoformat(),
+                    "estimated_cost_usd": None,
+                    "rate_basis": (
+                        "Cumulative snapshot; per-call pricing/context details unavailable"
+                    ),
+                },
+            )
+            row["sessions"] = int(str(row["sessions"])) + 1
+            row["reported_snapshots"] = int(str(row["reported_snapshots"])) + int(
+                usage.total is not None
+            )
+            row["invalid_snapshots"] = int(str(row["invalid_snapshots"])) + int(usage.invalid)
+            row["latest_snapshot"] = max(
+                str(row["latest_snapshot"]), snapshot.timestamp.isoformat()
+            )
+            counts = reported_usage(snapshot) or {}
+            fields = (
+                ("requests_total", counter(snapshot.attributes.get("requests_total"))),
+                ("input_tokens", usage.input),
+                ("output_tokens", usage.output),
+                ("total_tokens", usage.total),
+                ("cached_input_tokens", usage.cached),
+                ("cache_write_tokens", counter(counts.get("unclassified_cache_write_tokens"))),
+                ("reasoning_tokens", usage.reasoning),
+            )
+            for field, value in fields:
+                if value is not None and (not usage.invalid or field == "requests_total"):
+                    row[field] = int(str(row[field] or 0)) + value
+        if len(grouped) > 200:
+            raise ValueError("Too many cumulative usage models; narrow the filters")
+        models = sorted(grouped.values(), key=lambda row: str(row["model"]))
+        return {
+            "sessions": len(sessions),
+            "models": [row for row in models],
+            "scope": (
+                "Latest reported snapshot per session/model within the selected window. "
+                "Totals cover the whole session up to each snapshot, not usage during this "
+                "time window. They are not added to call totals, charts, or estimated USD. "
+                "Repeated snapshots are not summed."
+            ),
+        }
+
     def report(self, options: MonitoringQuery) -> dict[str, JsonValue]:
         anchor = now()
         start, end = time_window(options.after, options.before, anchor)
@@ -386,7 +504,7 @@ class Monitoring:
                 "SELECT seq,envelope FROM events WHERE kind IN "
                 "('model.response','model.error','model.cancelled','assistant.message',"
                 "'eva.turn.assistant','usage.reported','usage.checkpoint','usage.response',"
-                "'model.call') "
+                "'model.call','usage.session','usage.turn','usage.credit') "
                 "ORDER BY seq LIMIT ?",
                 (MAX_RECORDS + 1,),
             ).fetchall()
@@ -396,6 +514,9 @@ class Monitoring:
             )
         latest: dict[str, Usage] = {}
         checkpoints: dict[str, Event] = {}
+        session_snapshots: dict[tuple[str, str, str], Event] = {}
+        turn_snapshots: dict[tuple[str, str, str], Event] = {}
+        credit_snapshots: dict[tuple[str, str], Event] = {}
         aliases: dict[tuple[str, str], str] = {}
         for row in rows:
             item = Event.model_validate_json(row["envelope"])
@@ -406,6 +527,35 @@ class Monitoring:
         for row in rows:
             event = Event.model_validate_json(row["envelope"])
             at = event.timestamp.isoformat()
+            if event.kind in {"usage.turn", "usage.credit"}:
+                if (
+                    event.source.type == "vscode_usage"
+                    and (start is None or at >= start)
+                    and (end is None or at < end)
+                    and (not options.source or options.source == event.source.type)
+                ):
+                    turn_id = event.attributes.get("turn_id")
+                    if isinstance(turn_id, str):
+                        if event.kind == "usage.turn" and (
+                            not options.model or options.model == model_of(event)
+                        ):
+                            turn_snapshots[(str(event.trail_id), turn_id, model_of(event))] = event
+                        elif event.kind == "usage.credit" and not options.model:
+                            credit_snapshots[(str(event.trail_id), turn_id)] = event
+                continue
+            if event.kind == "usage.session":
+                if (
+                    event.attributes.get("usage_scope") == "cumulative_session_model"
+                    and (start is None or at >= start)
+                    and (end is None or at < end)
+                    and (not options.source or options.source == event.source.type)
+                    and (not options.model or options.model == model_of(event))
+                ):
+                    snapshot_key = (str(event.trail_id), event.source.type, model_of(event))
+                    previous_snapshot = session_snapshots.get(snapshot_key)
+                    if previous_snapshot is None or event.timestamp >= previous_snapshot.timestamp:
+                        session_snapshots[snapshot_key] = event
+                continue
             if event.kind == "usage.checkpoint":
                 if (
                     (start is None or at >= start)
@@ -490,6 +640,9 @@ class Monitoring:
                     "model": usage.model,
                     "responses": 0,
                     "usage_observations": 0,
+                    "reported_usage_records": 0,
+                    "missing_usage_sources": {},
+                    "source_types": [],
                     "token_records": 0,
                     "priced_records": 0,
                     "input_tokens": 0,
@@ -507,6 +660,21 @@ class Monitoring:
                 }
             model = models[model_key]
             model["usage_observations"] = int(str(model["usage_observations"])) + 1
+            source_types = model["source_types"]
+            assert isinstance(source_types, list)
+            if usage.event.source.type not in source_types:
+                source_types.append(usage.event.source.type)
+            has_report = any(
+                value is not None for value in (usage.input, usage.output, usage.total)
+            )
+            model["reported_usage_records"] = int(str(model["reported_usage_records"])) + int(
+                has_report
+            )
+            if not has_report:
+                missing_sources = model["missing_usage_sources"]
+                assert isinstance(missing_sources, dict)
+                source_type = usage.event.source.type
+                missing_sources[source_type] = int(str(missing_sources.get(source_type, 0))) + 1
             responses += int(not usage.usage_only)
             model["responses"] = int(str(model["responses"])) + int(not usage.usage_only)
             trails.add(str(usage.event.trail_id))
@@ -589,6 +757,9 @@ class Monitoring:
             observations = int(str(model["usage_observations"]))
             model["missing_token_records"] = observations - int(str(model["token_records"]))
             model["unpriced_records"] = observations - int(str(model["priced_records"]))
+            model["missing_usage_records"] = observations - int(
+                str(model["reported_usage_records"])
+            )
         checkpoint_total = Decimal(0)
         for checkpoint in checkpoints.values():
             amount = checkpoint.attributes.get("premium_requests_total")
@@ -618,6 +789,10 @@ class Monitoring:
                 else None,
             },
             "models": [row for row in model_list],
+            "cumulative_usage": self.session_report(list(session_snapshots.values())),
+            "turn_usage": self.turn_report(
+                list(turn_snapshots.values()), list(credit_snapshots.values())
+            ),
             "trend": [trend[key] for key in sorted(trend)],
             "bucket": bucket,
             "window": {"after": start, "before": end, "resolved_at": anchor.isoformat()},
@@ -636,6 +811,8 @@ class Monitoring:
             },
             "notice": (
                 "Recorded responses are not a guarantee of one model call each. "
+                "Headlines and token/cost charts use reported per-call data only; "
+                "cumulative session snapshots are separate. "
                 "Missing usage/rates are not zero. Independent capture sources may overlap; "
                 "filter by source instead of assuming billing-call deduplication. "
                 "Estimates use the selected current rate snapshot, not historical invoices, "
