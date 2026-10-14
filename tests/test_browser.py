@@ -251,6 +251,10 @@ def test_passive_gui_refreshes_fully_loaded_large_trails(settings, request, tmp_
                 page.goto(base)
                 page.locator(".trail-card").click()
                 expect(page.locator(".event-button")).to_have_count(25)
+                expect(page.locator("#detail-summary")).to_contain_text(
+                    "175 requests", timeout=12000
+                )
+                expect(page.locator("#event-range")).to_contain_text("/ 525", timeout=12000)
                 page.locator("#event-jump").fill("501")
                 page.locator("#event-jump-form button").click()
                 expect(page.locator("#event-range")).to_contain_text("501–525 / 525")
