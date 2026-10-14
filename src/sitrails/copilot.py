@@ -349,7 +349,14 @@ class CopilotAdapter:
                     else:
                         filtered_reasoning += 1
                 elif part_kind == "toolInvocationSerialized":
-                    tools.append(part)
+                    if (
+                        part.get("toolId") in (None, "")
+                        and part.get("toolCallId") in (None, "")
+                    ):
+                        label = "toolInvocationSerialized.missing_identity"
+                        omitted[label] = omitted.get(label, 0) + 1
+                    else:
+                        tools.append(part)
                 elif part_kind is None and isinstance(part.get("value"), str):
                     texts.append(part["value"])
                 elif part_kind == "markdownContent" and isinstance(part.get("content"), dict):
@@ -402,7 +409,10 @@ class CopilotAdapter:
             events.append((assistant, payload))
             edges.append(relation(assistant, user))
             for i, tool in enumerate(tools):
-                tool_name = string_value(tool.get("toolId"))
+                tool_name_missing = tool.get("toolId") in (None, "")
+                tool_name = (
+                    "Unidentified tool" if tool_name_missing else string_value(tool.get("toolId"))
+                )
                 tool_id = string_value(tool.get("toolCallId"))
                 complete = tool.get("isComplete")
                 if not isinstance(complete, bool):
@@ -430,6 +440,7 @@ class CopilotAdapter:
                     Actor(type="tool", name=tool_name),
                     {
                         **attributes,
+                        **({"tool_name_evidence": "not_reported"} if tool_name_missing else {}),
                         "tool": tool_name,
                         "tool_call_id": tool_id,
                         "reported_complete": complete,

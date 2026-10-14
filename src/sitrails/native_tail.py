@@ -27,6 +27,7 @@ MAX_BATCH_SECONDS = 1.0
 MAX_RECORDS = 256
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_SCALAR_BYTES = 2 * 1024 * 1024
+MAX_REQUEST_NODES = 20000
 MAX_REQUESTS = 2000
 MAX_PARTS = 1024
 
@@ -44,7 +45,7 @@ class StringLimiter:
         self.utf8_remaining = 0
         self.size = 0
         self.clipped = False
-        self.tokens: deque[bool] = deque()
+        self.tokens: deque[tuple[bool, int]] = deque()
         self.decoder = codecs.getincrementaldecoder("utf-8")()
         self.number_size = 0
 
@@ -68,7 +69,7 @@ class StringLimiter:
             closing = byte == 34 and not self.escaped and not self.unicode_remaining
             if closing:
                 out.append(byte)
-                self.tokens.append(self.clipped)
+                self.tokens.append((self.clipped, self.size))
                 self.quoted = False
                 continue
             safe = not self.escaped and not self.unicode_remaining and not self.utf8_remaining
@@ -120,6 +121,7 @@ class Builder:
         self.size = 0
         self.nodes = 0
         self.oversized = False
+        self.limit_diagnostics: dict[str, JsonValue] = {}
         self.request = request
 
     def _append(self, value: JsonValue) -> None:
@@ -130,7 +132,10 @@ class Builder:
         elif isinstance(self.frames[-1].value, list):
             self.frames[-1].value.append(value)
 
-    def event(self, prefix: str, event: str, value: JsonValue, clipped: bool = False) -> None:
+    def event(
+        self, prefix: str, event: str, value: JsonValue,
+        clipped: bool = False, scalar_bytes: int = 0,
+    ) -> None:
         if len(self.frames) > 64:
             raise CaptureFormatError("Native JSON nesting exceeds 64 levels")
         if event == "map_key":
@@ -176,7 +181,19 @@ class Builder:
             )
         self.nodes += 1
         self.size += len(canonical(value)) + 16
-        if clipped or self.size > MAX_REQUEST_BYTES or self.nodes > 20000:
+        for kind, observed, limit in (
+            ("scalar_bytes", scalar_bytes if clipped else 0, MAX_SCALAR_BYTES),
+            ("request_budget_bytes", self.size, MAX_REQUEST_BYTES),
+            ("request_nodes", self.nodes, MAX_REQUEST_NODES),
+        ):
+            if observed > limit:
+                previous = self.limit_diagnostics.get(kind)
+                previous_observed = previous.get("observed", 0) if isinstance(previous, dict) else 0
+                if not isinstance(previous_observed, int) or observed > previous_observed:
+                    self.limit_diagnostics[kind] = {
+                        "kind": kind, "limit": limit, "observed": observed,
+                    }
+        if clipped or self.size > MAX_REQUEST_BYTES or self.nodes > MAX_REQUEST_NODES:
             self.oversized = True
         allowed &= metadata or not self.oversized
         allowed &= not self.frames or self.frames[-1].value is not None
@@ -194,11 +211,13 @@ class Builder:
 def project_request(
     value: dict[str, JsonValue], adapter: CopilotAdapter, floor: float | None,
     oversized: bool = False,
+    limit_diagnostics: dict[str, JsonValue] | None = None,
 ) -> dict[str, JsonValue]:
     eligible = floor is None or timestamp(value.get("timestamp")).timestamp() >= floor
     string_value(value.get("requestId"))
     timestamp(value.get("timestamp"))
     string_value(value.get("modelId") or "Not reported")
+    oversized |= value.get("_native_oversized") is True
     bodies = adapter.capture_content and eligible and not oversized
     clean: dict[str, JsonValue] = {
         key: value[key] for key in (
@@ -253,6 +272,11 @@ def project_request(
     clean["message"] = sanitize(clean["message"]).value
     clean["_native_body_omitted"] = oversized or not bodies
     clean["_native_oversized"] = oversized
+    previous_limits = value.get("_native_limit_diagnostics")
+    clean["_native_limit_diagnostics"] = {
+        **(previous_limits if isinstance(previous_limits, dict) else {}),
+        **(limit_diagnostics or {}),
+    }
     return object_value(sanitize(clean, omit_reasoning=False).value)
 
 
@@ -293,16 +317,18 @@ class NativeTailer:
 
     def _event(self, runtime: Runtime, prefix: str, event: str, value: JsonValue) -> None:
         clipped = False
+        scalar_bytes = 0
         if event in {"map_key", "string"}:
-            clipped = runtime.limiter.tokens.popleft()
+            clipped, scalar_bytes = runtime.limiter.tokens.popleft()
         if runtime.request is not None:
             relative = prefix[len(runtime.request_prefix):].lstrip(".")
-            runtime.request.event(relative, event, value, clipped)
+            runtime.request.event(relative, event, value, clipped, scalar_bytes)
             if prefix == runtime.request_prefix and event == "end_map":
                 request = project_request(
                     object_value(runtime.request.value), self.adapter,
                     self.store.capture_after.timestamp() if self.store.capture_after else None,
                     runtime.request.oversized,
+                    runtime.request.limit_diagnostics,
                 )
                 if runtime.count >= MAX_REQUESTS:
                     raise CaptureFormatError("Native session exceeds 2000 requests")
@@ -345,7 +371,7 @@ class NativeTailer:
             }:
                 runtime.ignored = document_prefix + ("." if document_prefix else "") + str(value)
                 return
-        runtime.operation.event(prefix, event, value, clipped)
+        runtime.operation.event(prefix, event, value, clipped, scalar_bytes)
         if prefix == "" and event == "end_map":
             runtime.root_done = True
 
@@ -475,6 +501,7 @@ class NativeTailer:
                         request, self.adapter,
                         self.store.capture_after.timestamp() if self.store.capture_after else None,
                         runtime.operation.oversized,
+                        runtime.operation.limit_diagnostics,
                     )
                     db.execute(
                         "UPDATE native_requests SET request=? "
@@ -532,7 +559,11 @@ class NativeTailer:
                     "Native request body exceeds streaming limits", batch.last_activity,
                     Actor(type="system", name="Sitrails"),
                     {"request_id": request.get("requestId"),
-                     "reason": "Oversized native scalar or request body omitted"},
+                     "reason": "Oversized native scalar or request body omitted",
+                     "omitted": "request_content",
+                     "limit_diagnostics": list(object_value(
+                         request.get("_native_limit_diagnostics", {})
+                     ).values())},
                     None, f"native-gap:{request.get('requestId')}", status="error",
                 )
                 batch.events.append((gap, payload))

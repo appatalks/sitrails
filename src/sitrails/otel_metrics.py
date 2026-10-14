@@ -429,4 +429,5 @@ class CopilotOTelMetricsCollector:
             "received_batches": self.received_batches,
             "rejected_batches": self.rejected_batches,
             "last_error": self.last_error,
+            "max_body_bytes": self.max_body_bytes,
         }

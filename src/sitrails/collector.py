@@ -102,6 +102,7 @@ class CopilotCollector:
         self._signatures: dict[Path, tuple[int, int]] = {}
         self._partials: set[Path] = set()
         self._failures: dict[Path, str] = {}
+        self._coverage_gaps: dict[Path, int] = {}
         self._backlogs: set[Path] = set()
         self._tailer = SDKJSONLTailer(store, self.adapter) if self.sdk_mode else None
         self._native_tailer = NativeTailer(store, self.adapter) if not self.sdk_mode else None
@@ -140,10 +141,12 @@ class CopilotCollector:
                 self.state.files = len(paths)
             current = set(paths)
             for vanished in (
-                set(self._signatures) | set(self._failures) | self._partials | self._backlogs
+                set(self._signatures) | set(self._failures) | set(self._coverage_gaps)
+                | self._partials | self._backlogs
             ) - current:
                 self._signatures.pop(vanished, None)
                 self._failures.pop(vanished, None)
+                self._coverage_gaps.pop(vanished, None)
                 self._partials.discard(vanished)
                 self._backlogs.discard(vanished)
             for path in sorted(paths):
@@ -191,14 +194,13 @@ class CopilotCollector:
                         if message not in self.state.errors:
                             logger.warning("Copilot collection: %s", message)
                         self._failures[path] = message
-                    if self._native_tailer is not None and self._native_tailer.gaps:
-                        message = (
-                            f"{self._native_tailer.gaps} native capture gaps recorded; "
-                            "see recorded capture gaps"
-                        )
-                        if message not in self.state.errors:
-                            logger.warning("Copilot collection: %s", message)
-                        self._failures[path] = message
+                    if self._native_tailer is not None:
+                        gaps = self._native_tailer.gaps
+                        if gaps and self._coverage_gaps.get(path) != gaps:
+                            logger.warning(
+                                "Copilot coverage: %s native capture gaps recorded", gaps
+                            )
+                        self._coverage_gaps[path] = gaps
                     if partial:
                         self._partials.add(path)
                     else:
@@ -234,6 +236,10 @@ class CopilotCollector:
             self.state.errors = [message]
         self.last_scan = now().isoformat()
 
+    @property
+    def coverage_gaps(self) -> int:
+        return sum(self._coverage_gaps.values())
+
     def disclosure(self) -> dict[str, JsonValue]:
         value = sanitize(
             {
@@ -246,6 +252,10 @@ class CopilotCollector:
                 "partial_files": self.state.partial_files,
                 "backlog_files": self.state.backlog_files,
                 "errors": [message for message in self.state.errors],
+                "coverage_gaps": self.coverage_gaps,
+                "coverage_warnings": [
+                    f"{self.coverage_gaps} native capture gaps recorded; see recorded capture gaps"
+                ] if self.coverage_gaps else [],
                 "last_scan": self.last_scan,
                 "poll_seconds": 2,
             }
@@ -334,6 +344,10 @@ class AutomaticCopilotCollector:
         )
         self.last_scan = now().isoformat()
 
+    @property
+    def coverage_gaps(self) -> int:
+        return sum(collector.coverage_gaps for collector in self.collectors.values())
+
     def disclosure(self) -> dict[str, JsonValue]:
         sources: list[JsonValue] = [
             collector.disclosure()
@@ -353,6 +367,10 @@ class AutomaticCopilotCollector:
                 "partial_files": self.state.partial_files,
                 "backlog_files": self.state.backlog_files,
                 "errors": [message for message in self.state.errors],
+                "coverage_gaps": self.coverage_gaps,
+                "coverage_warnings": [
+                    f"{self.coverage_gaps} native capture gaps recorded; see recorded capture gaps"
+                ] if self.coverage_gaps else [],
                 "last_scan": self.last_scan,
                 "poll_seconds": 2,
                 "recent_seconds": RECENT_SECONDS,

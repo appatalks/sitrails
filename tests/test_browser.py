@@ -152,7 +152,7 @@ def test_gui_critical_path_and_xss(settings, request):
                 browser.close()
 
 
-def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_path):
+def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_path, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     import json
@@ -162,6 +162,7 @@ def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_p
     from test_copilot import native_document, native_request, write_log
 
     directory = tmp_path / "workspace/chatSessions"
+    monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
     directory.mkdir(parents=True)
     source = directory / f"{uuid4()}.jsonl"
     original = [{"kind": 0, "v": native_document()}]
@@ -203,6 +204,20 @@ def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_p
                 # No API rescan: collector polling plus UI refresh must reveal the new turn.
                 expect(page.locator("#detail-summary")).to_contain_text("2 requests", timeout=12000)
                 expect(page.locator(".event-button")).to_have_count(6, timeout=12000)
+                oversized = native_request()
+                oversized["requestId"] = "request-3"
+                oversized["message"]["text"] = "synthetic oversize " * 64
+                with source.open("a") as handle:
+                    handle.write(json.dumps({
+                        "kind": 2, "k": ["requests"], "v": [oversized],
+                    }) + "\n")
+                expect(page.locator("#recording")).to_have_text(
+                    "Recording with coverage gaps", timeout=12000
+                )
+                expect(page.locator("#transparency")).to_contain_text("native capture gaps")
+                assert "offline" not in page.locator("#recording-dot").get_attribute("class")
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
                 source.write_text("bad completed record with synthetic-secret\n")
                 expect(page.locator("#recording")).to_have_text("Recording degraded", timeout=12000)
                 expect(page.locator("#transparency")).to_contain_text("Malformed complete JSONL")

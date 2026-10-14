@@ -128,7 +128,7 @@ async function refreshStatus() {
   if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");
   if (status.eva?.status === "watching") active.push("EVA");
   if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
-  $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
+  $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
   $("content-mode").textContent = status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
@@ -165,6 +165,7 @@ async function refreshStatus() {
       collector.search_roots.forEach((root) => roots.append(node("p", root))); panel.append(roots);
     } else panel.append(node("p", collector.directory));
     collector.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+    (collector.coverage_warnings || []).forEach((message) => panel.append(node("p", message)));
   }
   if (status.vscode_usage?.enabled) {
     panel.append(node("h3", "VS Code numeric usage · read-only"),

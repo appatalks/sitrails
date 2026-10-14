@@ -136,6 +136,84 @@ def test_native_multiple_requests_keep_total_usage_and_parent_links(settings, na
     assert sum(edge["kind"] == "followed_by" for edge in exported["relationships"]) == 2
 
 
+@pytest.mark.parametrize("name", ["absent", None, ""])
+@pytest.mark.parametrize("complete", [False, True])
+def test_native_missing_tool_name_preserves_turn(settings, native, name, complete):
+    request = native_request()
+    tool = request["response"][2]
+    if name == "absent":
+        tool.pop("toolId")
+    else:
+        tool["toolId"] = name
+    tool["isComplete"] = complete
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    capture = recorder(settings, native)
+    drain(capture)
+    assert capture.state.status == "watching"
+    assert not capture.state.errors
+    trail = capture.store.trails()["items"][0]
+    exported = capture.store.export(trail["trail_id"])
+    reported = [event for event in exported["events"] if event["kind"] == "tool.reported"]
+    assert len(reported) == 1
+    assert reported[0]["actor"]["name"] == "Unidentified tool"
+    assert reported[0]["attributes"]["tool_name_evidence"] == "not_reported"
+    assert reported[0]["attributes"]["tool_call_id"] == "call-1"
+    assert any(event["kind"] == "assistant.message" for event in exported["events"])
+    assert CANARY not in json.dumps(exported)
+    with path.open("a") as handle:
+        handle.write(json.dumps({
+            "kind": 1,
+            "k": ["requests", 0, "response", 2, "toolId"],
+            "v": "read_file",
+        }) + "\n")
+    drain(capture)
+    assert not capture.state.errors
+    enriched = capture.store.export(trail["trail_id"])
+    tools = [event for event in enriched["events"] if event["kind"] == "tool.reported"]
+    assert any(event["actor"]["name"] == "Unidentified tool" for event in tools)
+    assert any(
+        event["actor"]["name"] == "read_file"
+        and "tool_name_evidence" not in event["attributes"]
+        for event in tools
+    )
+
+
+@pytest.mark.parametrize("call_id", [None, ""])
+def test_native_missing_tool_call_id_is_still_rejected(settings, native, call_id):
+    request = native_request()
+    request["response"][2]["toolCallId"] = call_id
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    capture = recorder(settings, native)
+    drain(capture)
+    assert capture.state.status == "degraded"
+    assert capture.state.errors
+    assert capture.store.trails()["total"] == 0
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_native_tool_placeholder_discloses_coverage_without_rejecting_turn(
+    settings, native, complete
+):
+    request = native_request()
+    request["response"][2] = {"kind": "toolInvocationSerialized", "isComplete": complete}
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    capture = recorder(settings, native)
+    drain(capture)
+    assert capture.state.status == "watching"
+    assert not capture.state.errors
+    trail = capture.store.trails()["items"][0]
+    exported = capture.store.export(trail["trail_id"])
+    assert any(event["kind"] == "assistant.message" for event in exported["events"])
+    assert not any(event["kind"] == "tool.reported" for event in exported["events"])
+    coverage = next(event for event in exported["events"] if event["kind"] == "capture.coverage")
+    assert coverage["attributes"]["unsupported_parts_omitted"][
+        "toolInvocationSerialized.missing_identity"
+    ] == 1
+
+
 def test_native_oversized_values_keep_metadata_and_explicit_gap(settings, native, monkeypatch):
     monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
     request = native_request()
@@ -144,13 +222,24 @@ def test_native_oversized_values_keep_metadata_and_explicit_gap(settings, native
     path.write_text(json.dumps(native_document([request])))
     capture = recorder(settings, native)
     drain(capture)
-    assert capture.state.status == "degraded"
+    assert capture.state.status == "watching"
+    assert not capture.state.errors
+    assert capture.disclosure()["coverage_gaps"] == 1
+    assert capture.disclosure()["coverage_warnings"]
     trail = capture.store.trails()["items"][0]
     exported = capture.store.export(trail["trail_id"])
     assert trail["tokens"] == 12
     assert any(event["kind"] == "capture.gap" for event in exported["events"])
     assert CANARY not in json.dumps(exported)
     assert not exported["payloads"]
+    reopened = recorder(settings, native)
+    drain(reopened)
+    assert reopened.state.status == "watching"
+    assert reopened.disclosure()["coverage_gaps"] == 1
+    path.unlink()
+    reopened.scan()
+    assert reopened.disclosure()["coverage_gaps"] == 0
+    assert capture.store.export(trail["trail_id"])["events"]
 
 
 def test_native_metadata_only_nested_body_mutations_do_not_require_raw_checkpoint(settings, native):
@@ -167,6 +256,40 @@ def test_native_metadata_only_nested_body_mutations_do_not_require_raw_checkpoin
     assert not capture.store.export(capture.store.trails()["items"][0]["trail_id"])["payloads"]
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("limit_kind", ["scalar_bytes", "request_budget_bytes", "request_nodes"])
+def test_native_gap_reports_precise_limit_without_content(
+    settings, native, monkeypatch, suffix, limit_kind
+):
+    request = native_request()
+    if limit_kind == "scalar_bytes":
+        monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
+        request["message"]["text"] = CANARY * 1000
+    elif limit_kind == "request_budget_bytes":
+        monkeypatch.setattr("sitrails.native_tail.MAX_REQUEST_BYTES", 512)
+    else:
+        monkeypatch.setattr("sitrails.native_tail.MAX_REQUEST_NODES", 20)
+    path = native / f"{uuid4()}{suffix}"
+    if suffix == ".json":
+        path.write_text(json.dumps(native_document([request])))
+    else:
+        write_log(path, [{"kind": 0, "v": native_document([request])}])
+    capture = recorder(settings, native)
+    drain(capture)
+    assert not capture.state.errors
+    trail = capture.store.trails()["items"][0]
+    exported = capture.store.export(trail["trail_id"])
+    gap = next(event for event in exported["events"] if event["kind"] == "capture.gap")
+    diagnostics = gap["attributes"]["limit_diagnostics"]
+    diagnostic = next(item for item in diagnostics if item["kind"] == limit_kind)
+    assert diagnostic["observed"] > diagnostic["limit"]
+    if limit_kind == "scalar_bytes":
+        assert diagnostic["observed"] == len(request["message"]["text"].encode())
+    assert gap["attributes"]["omitted"] == "request_content"
+    assert CANARY not in json.dumps(diagnostics)
+    assert not exported["payloads"]
+
+
 def test_native_duplicate_request_ids_fail_before_evidence_import(settings, native):
     path = native / f"{uuid4()}.jsonl"
     write_log(path, [{"kind": 0, "v": native_document([native_request(), native_request()])}])
@@ -175,6 +298,39 @@ def test_native_duplicate_request_ids_fail_before_evidence_import(settings, nati
     assert capture.state.status == "degraded"
     assert capture.store.trails()["total"] == 0
     assert "Duplicate request ID" in capture.state.errors[0]
+
+
+@pytest.mark.parametrize("length", [512, 513])
+def test_native_scalar_boundary_and_gap_checkpoint_lifecycle(settings, native, monkeypatch, length):
+    monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
+    request = native_request()
+    request["message"]["text"] = "x" * length
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([request])}])
+    capture = recorder(settings, native)
+    drain(capture)
+    assert capture.disclosure()["coverage_gaps"] == int(length > 512)
+    trail = capture.store.trails()["items"][0]
+    if length == 512:
+        assert request["message"]["text"] in json.dumps(capture.store.export(trail["trail_id"]))
+    with path.open("a") as handle:
+        handle.write(json.dumps({
+            "kind": 1, "k": ["requests", 0, "promptTokens"], "v": 16,
+        }) + "\n")
+    drain(capture)
+    assert capture.disclosure()["coverage_gaps"] == int(length > 512)
+    assert capture.store.trail(trail["trail_id"])["tokens"] == 20
+    repaired = native_request()
+    repaired["message"]["text"] = "synthetic replacement body"
+    with path.open("a") as handle:
+        handle.write(json.dumps({
+            "kind": 1, "k": ["requests", 0], "v": repaired,
+        }) + "\n")
+    drain(capture)
+    assert capture.disclosure()["coverage_gaps"] == 0
+    exported = capture.store.export(trail["trail_id"])
+    assert "synthetic replacement body" in json.dumps(exported)
+    assert any(event["kind"] == "capture.gap" for event in exported["events"]) is (length > 512)
 
 
 def test_native_pending_normalization_replays_after_persist_failure(settings, native, monkeypatch):
