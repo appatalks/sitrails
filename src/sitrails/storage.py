@@ -12,6 +12,8 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
 from typing import BinaryIO
@@ -181,6 +183,8 @@ class Store:
         self.objects = ObjectStore(home / "objects")
         self._lock: BinaryIO | None = None
         self.migrate()
+        epoch = self.preferences("capture-epoch")
+        self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -211,6 +215,13 @@ class Store:
                     db.executescript(
                         "BEGIN IMMEDIATE;\n" + sql + f"\nPRAGMA user_version={target};\nCOMMIT;"
                     )
+            auxiliary = files("sitrails").joinpath("migrations/resume.sql").read_text()
+            db.executescript("BEGIN IMMEDIATE;\n" + auxiliary + "\nCOMMIT;")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(native_requests)")}
+            if "summary" not in columns:
+                db.execute(
+                    "ALTER TABLE native_requests ADD COLUMN summary TEXT NOT NULL DEFAULT '{}'"
+                )
 
     def _backfill_titles(self, db: sqlite3.Connection) -> None:
         rows = db.execute(
@@ -285,6 +296,80 @@ class Store:
         if self._lock:
             self._lock.close()
             self._lock = None
+
+    def purge_evidence(self) -> dict[str, int]:
+        if self._lock is not None:
+            raise OSError("Stop the recorder before purging evidence")
+        self.acquire()
+        try:
+            objects = []
+            for path in self.objects.path.iterdir():
+                if path.is_symlink() or not path.is_file() or not (
+                    DIGEST.fullmatch(path.name) or path.name.startswith(".write-")
+                ):
+                    raise OSError("Unexpected object-store entry; no evidence was purged")
+                objects.append(path)
+            epoch = now()
+            with self.connection() as db:
+                counts = {
+                    table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                    for table in ("events", "trails", "relationships")
+                }
+                baseline_rows = db.execute(
+                    "SELECT json_extract(envelope,'$.attributes.receipt_key') receipt_key,"
+                    "json_extract(envelope,'$.attributes.numeric_digest') numeric_digest "
+                    "FROM events WHERE seq IN (SELECT max(seq) FROM events "
+                    "WHERE kind IN ('usage.turn','usage.credit') "
+                    "GROUP BY json_extract(envelope,'$.attributes.receipt_key'))"
+                ).fetchall()
+                for row in baseline_rows:
+                    if isinstance(row["receipt_key"], str) and isinstance(
+                        row["numeric_digest"], str
+                    ) and DIGEST.fullmatch(row["numeric_digest"]):
+                        db.execute(
+                            "INSERT INTO receipt_baselines VALUES (?,?) "
+                            "ON CONFLICT(receipt_key) DO UPDATE "
+                            "SET numeric_digest=excluded.numeric_digest",
+                            (row["receipt_key"], row["numeric_digest"]),
+                        )
+                db.execute("UPDATE trails SET title_event_id=NULL")
+                for table in (
+                    "relationships", "sdk_records", "native_requests", "source_cursors",
+                    "events", "trails",
+                ):
+                    db.execute(f"DELETE FROM {table}")
+                db.execute("DELETE FROM sqlite_sequence WHERE name='events'")
+                db.execute(
+                    "INSERT INTO preferences VALUES ('capture-epoch',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (canonical(epoch.isoformat()).decode(),),
+                )
+            removed_bytes = sum(path.stat().st_size for path in objects)
+            for path in objects:
+                path.unlink()
+            with self.connection() as db:
+                result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if result[0]:
+                    raise OSError("Evidence purged, but SQLite checkpoint is busy")
+                db.execute("VACUUM")
+                result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if result[0]:
+                    raise OSError("Evidence purged, but SQLite space reclamation is busy")
+            self.capture_after = epoch
+            return {**counts, "objects": len(objects), "object_bytes": removed_bytes}
+        finally:
+            self.release()
+
+    def receipt_baseline(self, key: str) -> str | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT numeric_digest FROM receipt_baselines WHERE receipt_key=?", (key,)
+            ).fetchone()
+        return row[0] if row is not None else None
+
+    def baseline_receipt(self, key: str, digest: str) -> None:
+        with self.connection() as db:
+            db.execute("INSERT OR IGNORE INTO receipt_baselines VALUES (?,?)", (key, digest))
 
     def recover(self) -> None:
         with self.connection() as db:
@@ -397,18 +482,200 @@ class Store:
             )
         return clean
 
-    def import_session(self, batch: TrailImport) -> int:
+    def source_checkpoint(self, source: str) -> dict[str, JsonValue] | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT checkpoint FROM source_cursors WHERE source=?", (source,)
+            ).fetchone()
+        if row is None:
+            return None
+        value = parse_json(row[0])
+        if not isinstance(value, dict):
+            raise ValueError("Invalid source checkpoint")
+        return value
+
+    @staticmethod
+    def _checkpoint(
+        db: sqlite3.Connection, checkpoint: tuple[str, dict[str, JsonValue]]
+    ) -> None:
+        source, value = checkpoint
+        db.execute(
+            "INSERT INTO source_cursors VALUES (?,?) ON CONFLICT(source) "
+            "DO UPDATE SET checkpoint=excluded.checkpoint",
+            (source, canonical(value).decode()),
+        )
+
+    @staticmethod
+    def _sdk_links(
+        db: sqlite3.Connection, trail: UUID, links: dict[str, UUID | None],
+        generation: str | None,
+    ) -> None:
+        if not db.execute("SELECT 1 FROM trails WHERE trail_id=?", (str(trail),)).fetchone():
+            return
+        for original_id, event_id in links.items():
+            db.execute(
+                "INSERT INTO sdk_records VALUES (?,?,?,?) "
+                "ON CONFLICT(trail_id,record_id) DO UPDATE SET generation=excluded.generation",
+                (
+                    str(trail), str(uuid5(trail, original_id)),
+                    str(event_id) if event_id else None, generation,
+                ),
+            )
+
+    def sdk_seen(self, trail: UUID, original_id: str, generation: UUID) -> bool:
+        with self.connection() as db:
+            return db.execute(
+                "SELECT 1 FROM sdk_records WHERE trail_id=? AND record_id=? AND generation=?",
+                (str(trail), str(uuid5(trail, original_id)), str(generation)),
+            ).fetchone() is not None
+
+    def sdk_event(self, trail: UUID, original_id: str) -> Event | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT e.envelope FROM sdk_records r JOIN events e ON e.event_id=r.event_id "
+                "WHERE r.trail_id=? AND r.record_id=?",
+                (str(trail), str(uuid5(trail, original_id))),
+            ).fetchone()
+            if row is None:
+                row = db.execute(
+                    "SELECT envelope FROM events WHERE event_id=?",
+                    (str(uuid5(trail, f"sdk:{original_id}")),),
+                ).fetchone()
+        return Event.model_validate_json(row[0]) if row is not None else None
+
+    def sdk_tool(self, trail: UUID, call: str) -> Event | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT envelope FROM events WHERE trail_id=? "
+                "AND json_extract(envelope,'$.attributes.tool_call_id')=? "
+                "AND kind IN ('tool.started','assistant.reasoning') ORDER BY seq DESC LIMIT 1",
+                (str(trail), call),
+            ).fetchone()
+        return Event.model_validate_json(row[0]) if row is not None else None
+
+    def sdk_live_batch(
+        self, batch: TrailImport, turns: set[str], request: str | None, max_bytes: int
+    ) -> TrailImport:
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT seq,envelope FROM events WHERE trail_id=? ORDER BY seq DESC LIMIT 256",
+                (str(batch.trail_id),),
+            ).fetchall()
+            context = []
+            if turns:
+                context = db.execute(
+                    "SELECT seq,envelope FROM events WHERE trail_id=? "
+                    "AND kind='assistant.turn_start' "
+                    "AND json_extract(envelope,'$.attributes.turn_id') IN ("
+                    + ",".join("?" for _ in turns) + ") ORDER BY seq DESC LIMIT 128",
+                    (str(batch.trail_id), *turns),
+                ).fetchall()
+            request_ids = {request} if request else set()
+            for row in context:
+                original = Event.model_validate_json(row["envelope"])
+                key = original.attributes.get("sdk_request_id")
+                if isinstance(key, str):
+                    request_ids.add(key)
+            for key in request_ids:
+                request_event = self.sdk_event(batch.trail_id, key)
+                if request_event is not None:
+                    context.extend(db.execute(
+                        "SELECT seq,envelope FROM events WHERE event_id=?",
+                        (str(request_event.event_id),),
+                    ).fetchall())
+        combined = {row["seq"]: row for row in [*rows, *context]}
+        events: list[tuple[Event, JsonValue]] = []
+        size = 0
+        truncated = bool(rows and context and min(row["seq"] for row in context) < rows[-1]["seq"])
+        for seq in sorted(combined):
+            event = Event.model_validate_json(combined[seq]["envelope"])
+            ref = event.payload_ref
+            if ref is None:
+                with self.connection() as db:
+                    enrichment = db.execute(
+                        "SELECT json_extract(envelope,'$.payload_ref') FROM events "
+                        "WHERE kind='capture.payload' "
+                        "AND json_extract(envelope,'$.attributes.enriches_event_id')=? "
+                        "ORDER BY seq DESC LIMIT 1", (str(event.event_id),),
+                    ).fetchone()
+                if enrichment is not None:
+                    ref = enrichment[0]
+            payload: JsonValue = None
+            if ref:
+                if (self.objects.path / ref).stat().st_size > max_bytes - size:
+                    truncated = True
+                else:
+                    payload = self.objects.get(ref)
+            count = len(canonical(payload))
+            if size + count > max_bytes:
+                payload = None
+                truncated = True
+            else:
+                size += count
+            events.append((event, payload))
+        return TrailImport(
+            batch.trail_id, events, [], batch.status, batch.request_count, batch.model,
+            batch.started_at, batch.last_activity, truncated=truncated,
+        )
+
+    def import_session(
+        self,
+        batch: TrailImport,
+        *,
+        checkpoint: tuple[str, dict[str, JsonValue]] | None = None,
+        sdk_links: dict[str, UUID | None] | None = None,
+        incremental: bool = False,
+        session_counts: tuple[int, int] | None = None,
+    ) -> int:
         if len(batch.events) > 10000:
             raise ValueError("Session import exceeds the 10000-event limit")
+        generation_value = checkpoint[1].get("generation") if checkpoint is not None else None
+        generation = generation_value if isinstance(generation_value, str) else None
+        if self.capture_after is not None:
+            retained = [
+                (event, payload) for event, payload in batch.events
+                if event.timestamp >= self.capture_after
+            ]
+            retained_ids = {event.event_id for event, _ in retained}
+            omitted_ids = {event.event_id for event, _ in batch.events} - retained_ids
+            if sdk_links is not None:
+                sdk_links = {
+                    key: value if value not in omitted_ids else None
+                    for key, value in sdk_links.items()
+                }
+            batch = replace(
+                batch,
+                events=retained,
+                relationships=[
+                    edge for edge in batch.relationships
+                    if edge.source_event_id not in omitted_ids
+                    and edge.target_event_id not in omitted_ids
+                ],
+                started_at=max(batch.started_at, self.capture_after),
+            )
         if not batch.events:
+            if checkpoint is not None or sdk_links:
+                with self.connection() as db:
+                    if sdk_links:
+                        self._sdk_links(db, batch.trail_id, sdk_links, generation)
+                    if checkpoint is not None:
+                        self._checkpoint(db, checkpoint)
             return 0
         if any(event.trail_id != batch.trail_id for event, _ in batch.events):
             raise ValueError("Imported events must belong to their session Trail")
         inserted = 0
         with self.connection() as db:
-            existing = db.execute(
-                "SELECT event_id,envelope FROM events WHERE trail_id=?", (str(batch.trail_id),)
-            ).fetchall()
+            ids = [str(event.event_id) for event, _ in batch.events]
+            existing: list[sqlite3.Row] = []
+            for offset in range(0, len(ids), 500):
+                part = ids[offset : offset + 500]
+                existing.extend(
+                    db.execute(
+                        "SELECT event_id,envelope FROM events WHERE event_id IN ("
+                        + ",".join("?" for _ in part) + ")",
+                        part,
+                    ).fetchall()
+                )
             known = {row[0] for row in existing}
             envelopes = {row[0]: Event.model_validate_json(row[1]) for row in existing}
             clean = [
@@ -458,7 +725,9 @@ class Store:
             row = db.execute(
                 "SELECT capture_mode FROM trails WHERE trail_id=?", (str(batch.trail_id),)
             ).fetchone()
-            if existing and row["capture_mode"] != "session":
+            if row["capture_mode"] != "session" and db.execute(
+                "SELECT 1 FROM events WHERE trail_id=? LIMIT 1", (str(batch.trail_id),)
+            ).fetchone():
                 raise ValueError("Cannot import a session into a proxy Trail")
             for event in clean:
                 if str(event.event_id) in known:
@@ -482,25 +751,52 @@ class Store:
                 if not exists:
                     self._relationships(db, [edge])
             model = sanitize(batch.model).value
+            stats_events = (
+                [event for event in clean if event.kind != "capture.payload"]
+                if incremental else [event for event, _ in batch.events]
+            )
+            if incremental:
+                db.execute(
+                    "UPDATE trails SET request_count=request_count+?,error_count=error_count+?,"
+                    "cancelled_count=cancelled_count+? WHERE trail_id=?",
+                    (
+                        sum(event.kind == "user.message" for event in stats_events),
+                        sum(event.status == "error" for event in stats_events),
+                        sum(event.status == "cancelled" for event in stats_events),
+                        str(batch.trail_id),
+                    ),
+                )
+            request_expression = "request_count" if incremental else "?"
+            error_expression = "error_count" if incremental else "?"
+            cancelled_expression = "cancelled_count" if incremental else "?"
+            stats_args = [] if incremental else [batch.request_count]
+            error_args = [] if incremental else list(session_counts) if session_counts else [
+                sum(event.status == "error" for event in stats_events),
+                sum(event.status == "cancelled" for event in stats_events),
+            ]
             db.execute(
                 "UPDATE trails SET capture_mode='session',started_at=min(started_at,?),"
-                "last_activity=?,ended_at=?,status=?,request_count=?,model=?,agent=?,tokens=?,"
-                "error_count=?,cancelled_count=? WHERE trail_id=? AND last_activity<=?",
+                f"last_activity=?,ended_at=?,status=?,request_count={request_expression},"
+                f"model=?,agent=?,tokens=?,error_count={error_expression},"
+                f"cancelled_count={cancelled_expression} WHERE trail_id=? AND last_activity<=?",
                 (
                     batch.started_at.isoformat(),
                     batch.last_activity.isoformat(),
                     None if batch.status == "active" else batch.last_activity.isoformat(),
                     batch.status,
-                    batch.request_count,
+                    *stats_args,
                     model,
                     first.attributes.get("agent", "Unidentified client"),
                     batch.tokens,
-                    sum(event.status == "error" for event, _ in batch.events),
-                    sum(event.status == "cancelled" for event, _ in batch.events),
+                    *error_args,
                     str(batch.trail_id),
                     batch.last_activity.isoformat(),
                 ),
             )
+            if sdk_links is not None:
+                self._sdk_links(db, batch.trail_id, sdk_links, generation)
+            if checkpoint is not None:
+                self._checkpoint(db, checkpoint)
         return inserted
 
     def refresh_otel_trace_stats(self, trail_id: UUID) -> None:

@@ -3,12 +3,13 @@ from __future__ import annotations
 import math
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from pydantic import JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr
 
 from sitrails.capture import (
     CaptureFormatError as SessionFormatError,
@@ -156,6 +157,35 @@ def sdk_usage(values: dict[str, JsonValue]) -> dict[str, JsonValue]:
                 raise SessionFormatError("Invalid reported SDK token counter")
             usage[target_key] = count
     return usage
+
+
+class SDKProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(max_length=200)
+    created: datetime
+    latest: datetime
+    model: str = Field(max_length=200)
+    turns: set[str] = Field(default_factory=set, max_length=128)
+    request_count: int = Field(default=0, ge=0)
+    failed: bool = False
+    current_request: str | None = Field(default=None, max_length=200)
+    _links: dict[str, UUID | None] = PrivateAttr(default_factory=dict)
+
+    @classmethod
+    def start(cls, record: dict[str, JsonValue]) -> SDKProgress:
+        if record.get("type") != "session.start":
+            raise SessionFormatError("SDK log must start with session.start")
+        data = object_value(record.get("data"))
+        if type(data.get("version")) is not int or data["version"] != 1:
+            raise SessionFormatError("Supported Copilot SDK session version is 1")
+        created = timestamp(record.get("timestamp"))
+        return cls(
+            session_id=string_value(data.get("sessionId")),
+            created=created,
+            latest=created,
+            model=string_value(data.get("selectedModel", "Not reported")),
+        )
 
 
 class CopilotAdapter:
@@ -446,27 +476,30 @@ class CopilotAdapter:
             total_tokens if has_usage else None,
         )
 
-    def sdk(self, records: list[dict[str, JsonValue]]) -> TrailImport:
-        start = records[0]
-        if start.get("type") != "session.start":
-            raise SessionFormatError("SDK log must start with session.start")
-        data = object_value(start.get("data"))
-        if type(data.get("version")) is not int or data["version"] != 1:
-            raise SessionFormatError("Supported Copilot SDK session version is 1")
-        session_id = string_value(data.get("sessionId"))
+    def sdk(
+        self,
+        records: list[dict[str, JsonValue]],
+        progress: SDKProgress | None = None,
+        lookup: Callable[[UUID, str], Event | None] | None = None,
+        tool_lookup: Callable[[UUID, str], Event | None] | None = None,
+    ) -> TrailImport:
+        if progress is None:
+            progress = SDKProgress.start(records[0])
+        session_id = progress.session_id
         trail = uuid5(NAMESPACE_URL, f"sitrails:copilot:sdk:{self.directory}:{session_id}")
-        created = timestamp(start.get("timestamp"))
-        model = string_value(data.get("selectedModel", "Not reported"))
+        created = progress.created
+        model = progress.model
         source = self.source("SDK")
         events: list[tuple[Event, JsonValue]] = []
         edges: list[Relationship] = []
         originals: dict[str, Event] = {}
         tool_starts: dict[str, Event] = {}
         reasoning_tool_starts: dict[str, Event] = {}
-        turns: set[str] = set()
-        request_count = 0
-        failed = False
-        latest = created
+        turns = progress.turns
+        request_count = progress.request_count
+        failed = progress.failed
+        latest = progress.latest
+        progress._links = {}
         supported = {
             "session.start",
             "session.resume",
@@ -487,8 +520,9 @@ class CopilotAdapter:
         for record in records:
             original_id = string_value(record.get("id"))
             kind = string_value(record.get("type"), 100)
-            if original_id in originals:
+            if original_id in progress._links:
                 raise SessionFormatError("Duplicate SDK event ID")
+            progress._links[original_id] = None
             at = timestamp(record.get("timestamp"))
             latest = max(latest, at)
             values = object_value(record.get("data"))
@@ -503,9 +537,23 @@ class CopilotAdapter:
                 "original_event_id": original_id,
             }
             parent_id = record.get("parentId")
+            parent_event = None
             if isinstance(parent_id, str):
                 attrs["original_parent_id"] = string_value(parent_id)
-                attrs["parent_evidence_available"] = parent_id in originals
+                parent_event = originals.get(parent_id)
+                if parent_event is None and lookup is not None:
+                    parent_event = lookup(trail, parent_id)
+                attrs["parent_evidence_available"] = parent_event is not None
+            request_id = (
+                parent_event.attributes.get("sdk_request_id") if parent_event else None
+            )
+            if kind == "user.message":
+                progress.current_request = original_id
+                request_id = original_id
+            if not isinstance(request_id, str):
+                request_id = progress.current_request
+            if request_id:
+                attrs["sdk_request_id"] = request_id
             payload: JsonValue = None
             preserve_reasoning = False
             reasoning_tool_call: str | None = None
@@ -562,8 +610,16 @@ class CopilotAdapter:
                     payload = assistant_payload
             elif kind.startswith("tool.execution_"):
                 call = string_value(values.get("toolCallId"))
+                if call not in tool_starts and call not in reasoning_tool_starts:
+                    previous = tool_lookup(trail, call) if tool_lookup is not None else None
+                    if previous is not None:
+                        if previous.kind == "assistant.reasoning":
+                            reasoning_tool_starts[call] = previous
+                        else:
+                            tool_starts[call] = previous
                 if kind == "tool.execution_complete" and call in reasoning_tool_starts:
                     originals[original_id] = reasoning_tool_starts[call]
+                    progress._links[original_id] = reasoning_tool_starts[call].event_id
                     continue
                 start_event = tool_starts.get(call)
                 tool_name = values.get(
@@ -614,6 +670,8 @@ class CopilotAdapter:
                 attrs["turn_id"] = turn_id
                 if kind.endswith("start"):
                     turns.add(turn_id)
+                    if len(turns) > 128:
+                        raise SessionFormatError("SDK session exceeds 128 concurrent turns")
                     status = "active"
                 else:
                     turns.discard(turn_id)
@@ -624,7 +682,7 @@ class CopilotAdapter:
                 attrs["usage_evidence"] = "reported"
                 attrs["is_byok"] = values.get("isByok") is True
                 if isinstance(values.get("modelProvider"), str):
-                    attrs["model_provider"] = values["modelProvider"]
+                    attrs["model_provider"] = string_value(values["modelProvider"])
             elif kind == "session.usage_checkpoint":
                 output_kind = "usage.checkpoint"
                 subject = "Copilot subscription usage checkpoint"
@@ -649,7 +707,9 @@ class CopilotAdapter:
                 status = "error"
                 payload = {"message": values.get("message"), "error_type": values.get("errorType")}
             elif kind == "session.model_change":
-                attrs["previous_model"] = values.get("previousModel")
+                previous_model = values.get("previousModel")
+                if previous_model is not None:
+                    attrs["previous_model"] = string_value(previous_model)
             event, payload = self.event(
                 trail,
                 source,
@@ -743,8 +803,9 @@ class CopilotAdapter:
                 events.append((receipt, None))
                 edges.append(relation(receipt, event))
             originals[original_id] = event
-            if isinstance(parent_id, str) and parent_id in originals:
-                edges.append(relation(event, originals[parent_id], "followed_by"))
+            progress._links[original_id] = event.event_id
+            if parent_event is not None:
+                edges.append(relation(event, parent_event, "followed_by"))
             if kind == "tool.execution_start":
                 if reasoning_tool_call is not None:
                     reasoning_tool_starts[reasoning_tool_call] = event
@@ -772,6 +833,10 @@ class CopilotAdapter:
             )
             events.append((notice, payload))
         overall: Status = "active" if turns else "error" if failed else "ok"
+        progress.model = model
+        progress.latest = latest
+        progress.request_count = request_count
+        progress.failed = failed
         return TrailImport(trail, events, edges, overall, request_count, model, created, latest)
 
     def load(self, path: Path) -> tuple[TrailImport, bool]:
@@ -793,6 +858,7 @@ class CopilotAdapter:
 class CollectorState:
     status: str = "starting"
     files: int = 0
+    backlog_files: int = 0
     imported_events: int = 0
     partial_files: int = 0
     errors: list[str] = field(default_factory=list)

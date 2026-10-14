@@ -132,6 +132,11 @@ def main() -> None:
     commands.add_parser("open", help="Open the local GUI")
     commands.add_parser("doctor", help="Check storage and upstream reachability")
     commands.add_parser("version", help="Show the installed version")
+    purge = commands.add_parser(
+        "purge", help="Delete recorded evidence and payloads; preserve settings; start fresh"
+    )
+    purge.add_argument("--home", type=Path, help="Private recorder data directory")
+    purge.add_argument("--confirm", action="store_true", help="Confirm permanent evidence deletion")
     update_command = commands.add_parser("update", help="Install the latest stable release")
     update_command.add_argument(
         "--check", action="store_true", help="Check for a release without installing it"
@@ -187,6 +192,16 @@ def main() -> None:
         )
         if args.port is not None:
             settings = replace(settings, port=args.port)
+        if args.command == "purge":
+            if not args.confirm:
+                parser.error("purge requires --confirm; stop the recorder first")
+            from sitrails.storage import Store
+
+            home = args.home.expanduser() if args.home else settings.home
+            result = Store(home).purge_evidence()
+            print(json.dumps(result))
+            print("Settings preserved. Recording will not re-import pre-purge evidence.")
+            return
         if args.command == "start":
             settings = replace(
                 settings,

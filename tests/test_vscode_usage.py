@@ -269,7 +269,7 @@ async def test_numeric_usage_keeps_working_when_sdk_archive_exceeds_read_cap(
         ) as client:
             status = (await client.get("/api/status")).json()
             assert status["copilot"]["status"] == "degraded"
-            assert "64 MiB" in status["copilot"]["errors"][0]
+            assert "2 MiB record limit" in status["copilot"]["errors"][0]
             assert status["vscode_usage"]["status"] == "watching"
             report = (await client.get("/api/monitoring")).json()
             assert report["turn_usage"]["reported_copilot_credits"] == "2.5"

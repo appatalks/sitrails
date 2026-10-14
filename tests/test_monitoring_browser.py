@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from network import serve
@@ -11,6 +13,110 @@ from sitrails.app import create_app
 from sitrails.config import Settings
 from sitrails.otel import CopilotOTelCollector
 from sitrails.storage import Store
+
+
+def test_monitoring_time_window_controls_are_shared_and_filter_usage(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    now = datetime.now(UTC)
+    start = (now - timedelta(days=3)).replace(hour=12, minute=0, second=0, microsecond=0)
+    end = start + timedelta(hours=1)
+    for stamp, tokens in [
+        (start - timedelta(minutes=1), 10),
+        (start, 100),
+        (end, 200),
+        (now, 1000),
+    ]:
+        response(
+            store, stamp=stamp, usage={"prompt_tokens": tokens, "completion_tokens": tokens // 10}
+        )
+    zone = ZoneInfo("America/Chicago")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(
+                    viewport={"width": 1540, "height": 1000}, timezone_id=zone.key
+                )
+                failures = []
+                page.on("pageerror", lambda error: failures.append(str(error)))
+                page.goto(base)
+                page.locator("#nav-monitoring").click()
+                form = page.locator("#window-form")
+                relative = page.locator("#relative-window")
+                lower = page.locator("#window-start")
+                upper = page.locator("#window-end")
+                apply = form.get_by_role("button", name="Apply time window")
+                expect(form).to_be_visible()
+                expect(page.locator("#monitor-responses")).to_have_text("4")
+                expect(page.locator("#monitor-tokens")).to_have_text("1,441")
+
+                relative.fill("-5d")
+                lower.fill(start.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                upper.fill(end.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                expect(relative).to_have_value("")
+                apply.click()
+                expect(page.locator("#monitor-responses")).to_have_text("1")
+                expect(page.locator("#monitor-tokens")).to_have_text("110")
+                expect(page.locator("#monitor-cost")).to_have_text("$0.00035")
+                expect(page.locator("#monitor-coverage")).to_have_text("100%")
+                expect(page.locator("#time-window-label")).to_contain_text("Custom window")
+                page.locator("#monitor-measure").select_option("tokens")
+                expect(page.locator("#monitor-trend rect title")).to_have_text(
+                    f"{start.isoformat()}: 110 reported tokens"
+                )
+                expect(page.locator("#monitor-models tbody tr")).to_contain_text("110")
+
+                page.locator("#nav-trails").click()
+                expect(lower).to_have_value(start.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                expect(page.locator(".trail-card")).to_have_count(1)
+                page.locator("#nav-monitoring").click()
+                expect(page.locator("#monitor-tokens")).to_have_text("110")
+
+                upper.fill("")
+                apply.click()
+                expect(page.locator("#monitor-responses")).to_have_text("3")
+                upper.fill(end.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                lower.fill("")
+                apply.click()
+                expect(page.locator("#monitor-responses")).to_have_text("2")
+                lower.fill(end.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                upper.fill(start.astimezone(zone).strftime("%Y-%m-%dT%H:%M"))
+                apply.click()
+                expect(page.locator("#monitor-error")).to_be_visible()
+
+                form.get_by_role("button", name="24h", exact=True).click()
+                expect(page.locator("#monitor-error")).to_be_hidden()
+                expect(page.locator("#monitor-tokens")).to_have_text("1,100")
+                expect(relative).to_have_value("-24h")
+                expect(lower).to_have_value("")
+                expect(upper).to_have_value("")
+                expect(page.locator("#time-window-label")).to_contain_text("Rolling -24h")
+                relative.fill("-5d")
+                apply.click()
+                expect(page.locator("#monitor-responses")).to_have_text("4")
+                form.get_by_role("button", name="All", exact=True).click()
+                expect(relative).to_have_value("")
+                expect(page.locator("#monitor-tokens")).to_have_text("1,441")
+                expect(page.locator("#time-window-label")).to_contain_text("All recorded times")
+
+                page.set_viewport_size({"width": 390, "height": 844})
+                expect(relative).to_be_visible()
+                expect(lower).to_be_visible()
+                expect(upper).to_be_visible()
+                expect(apply).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert page.evaluate("document.documentElement.scrollHeight <= innerHeight + 1")
+                page.locator("#section-select").select_option("agent-glass")
+                expect(form).to_be_hidden()
+                page.locator("#section-select").select_option("trails")
+                expect(form).to_be_visible()
+                assert not failures
+            finally:
+                browser.close()
 
 
 def test_monitoring_graphs_prices_filters_and_mobile(settings, request):

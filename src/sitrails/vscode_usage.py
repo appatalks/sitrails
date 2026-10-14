@@ -98,6 +98,7 @@ class VSCodeUsageCollector:
         self._signatures: dict[Path, tuple[int, ...]] = {}
         self._failures: dict[Path, str] = {}
         self._databases: dict[Path, tuple[tuple[int, int], sqlite3.Connection]] = {}
+        self._link_marker = 0
 
     def close(self) -> None:
         for _, database in self._databases.values():
@@ -139,7 +140,7 @@ class VSCodeUsageCollector:
             return False
         database = self._database(path)
         version = database.execute("PRAGMA data_version").fetchone()[0]
-        combined = (*signature, version)
+        combined = (*signature, version, self._link_marker)
         if self._signatures.get(path) != combined:
             batch = self.load(path)
             self.imported_events += self.store.import_session(batch)
@@ -290,6 +291,13 @@ class VSCodeUsageCollector:
             at = observed
             linked = linked_events.get(event_ref, []) if isinstance(event_ref, str) else []
             previous = previous_receipts.get(receipt_key)
+            if self.store.capture_after is not None and previous is None and not linked:
+                baseline = self.store.receipt_baseline(receipt_key)
+                if baseline is None:
+                    self.store.baseline_receipt(receipt_key, digest)
+                    return
+                if baseline == digest:
+                    return
             attributes["numeric_digest"] = digest
             if previous is not None and previous.attributes.get("numeric_digest") == digest:
                 at = previous.timestamp
@@ -392,6 +400,12 @@ class VSCodeUsageCollector:
         )
 
     def scan(self) -> None:
+        if self.store.capture_after is not None:
+            with self.store.connection() as db:
+                self._link_marker = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM events WHERE kind='user.message' "
+                    "AND json_extract(envelope,'$.source.type')='copilot_session'"
+                ).fetchone()[0]
         errors: list[str] = []
         sources: set[Path] = set()
         for root in self.roots:

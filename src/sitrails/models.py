@@ -109,6 +109,7 @@ class TrailImport:
     started_at: datetime
     last_activity: datetime
     tokens: int | None = None
+    truncated: bool = False
 
 
 class TrailQuery(StrictModel):

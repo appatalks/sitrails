@@ -387,7 +387,10 @@ interception are not editable here; they require explicit startup configuration.
 ### Monitoring
 
 Open **Monitoring** in the sidebar or the top-bar section selector. The dashboard
-shares the current relative/absolute time window and provides:
+shows the same time-window controls as Trails: exact From/To bounds, a rolling
+relative range, and quick presets including All. Apply a window directly on
+either tab; the selection carries over when switching between them. Date-time
+inputs use the local/UTC display zone selected in Settings. The dashboard provides:
 
 - reported input/output/total tokens, usage coverage, and missing-data counts;
 - recorded response/model/Trail activity;
@@ -582,14 +585,34 @@ Prompts and outputs remain sensitive even after filtering. For sensitive work,
 use metadata-only mode. Oversized response captures are omitted entirely while
 forwarding continues. Hidden reasoning fields are excluded from persistence.
 No request/response headers are persisted.
-Passive input files are capped at 64 MiB each. Events exceeding the body capture
-limit omit their payload. Unsupported schemas, malformed complete records, and
-unreadable files degrade the collector visibly; unfinished JSONL tails wait for
-the writer. See [the supported session formats and limits](docs/ADAPTERS.md).
+Neither native VS Code snapshots/mutation logs nor SDK archives have a
+whole-file size cap. Native documents use bounded streaming projection and
+checkpoint/replay; SDK `events.jsonl` files use resumable tailing: up to
+8 MiB of record data, 256 records, and 1000 normalized events per poll, with a
+one-second budget checked between records. SDK records over 2 MiB are drained
+in bounded chunks with visible capture-gap evidence; later valid records are
+still collected. There is no whole-file SDK archive size cap.
+Native processing also uses an 8 MiB per-poll input budget, small input chunks,
+and bounded request/value projections. Resume tables are optional additions
+to core schema 4, so they do not force a schema-5 upgrade.
+Events exceeding the body capture limit omit their payload. Unsupported schemas,
+malformed complete records, and unreadable files degrade the collector visibly;
+unfinished ordinary JSONL tails wait for the writer. Restart, truncation,
+rotation, and compaction preserve immutable evidence through deduplication.
+See [the supported session formats, recovery behavior, and limits](docs/ADAPTERS.md).
 
-There is no automatic retention deletion in v0.1. Storage grows with usage.
-Back up or delete the private data directory only while the recorder is stopped.
-Exports contain redacted but potentially sensitive evidence.
+There is no automatic retention deletion. Storage grows with usage.
+To permanently clear recorded evidence and captured payloads without deleting
+settings or source archives, stop the app and run:
+
+```sh
+sitrails purge --confirm
+```
+
+Use `--home /path/to/private/store` for a non-default store. No backup is created.
+The purge reclaims SQLite space and starts a fresh recording epoch; current
+readers do not re-import pre-purge evidence. Older releases can open schema 4
+but do not honor this new epoch. Exports remain potentially sensitive.
 
 ## Development and architecture
 

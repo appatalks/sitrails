@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from uuid import uuid4
+
+import pytest
+from test_copilot import CANARY, native_document, native_request, write_log
+
+from sitrails.agent_glass import AgentGlass
+from sitrails.collector import CopilotCollector
+from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
+from sitrails.native_tail import MAX_BATCH_BYTES
+from sitrails.sdk_tail import checkpoint_key
+from sitrails.storage import Store
+
+
+@pytest.fixture
+def native(tmp_path):
+    path = tmp_path / "chatSessions"
+    path.mkdir()
+    return path
+
+
+def recorder(settings, native, content=True, glass=None):
+    return CopilotCollector(
+        native, Store(settings.home), content, settings.max_body_bytes,
+        on_session_update=glass.sync_copilot if glass else None,
+    )
+
+
+def drain(capture):
+    for _ in range(300):
+        capture.scan()
+        if not capture.state.backlog_files:
+            return
+    pytest.fail("Native bounded ingestion did not finish")
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_large_native_snapshot_streams_without_whole_file_cap(
+    settings, native, suffix, monkeypatch
+):
+    path = native / f"{uuid4()}{suffix}"
+    document = native_document()
+    prefix = json.dumps(document)[:-1]
+    with path.open("wb") as handle:
+        if suffix == ".jsonl":
+            handle.write(b'{"kind":0,"v":')
+        handle.write(prefix.encode() + b',"inputState":{"inputText":"')
+        for _ in range(66):
+            handle.write(b"x" * (1024 * 1024))
+        handle.write(b'"}}' + (b"}\n" if suffix == ".jsonl" else b""))
+    assert path.stat().st_size > MAX_SESSION_BYTES
+    monkeypatch.setattr(
+        CopilotAdapter, "load",
+        lambda *args: pytest.fail("Native collector must not use whole-file loading"),
+    )
+    capture = recorder(settings, native, content=False)
+    reads = []
+    for _ in range(100):
+        capture.scan()
+        reads.append(capture._native_tailer.bytes_read)
+        assert not capture.state.errors
+        if not capture.state.backlog_files:
+            break
+    else:
+        pytest.fail("Native snapshot over 64 MiB did not finish")
+    assert len(reads) > 1
+    assert all(size <= MAX_BATCH_BYTES for size in reads)
+    assert capture.store.trails()["total"] == 1
+    trail = capture.store.trails()["items"][0]
+    assert trail["request_count"] == 1 and trail["tokens"] == 12
+    assert not capture.store.export(trail["trail_id"])["payloads"]
+    checkpoint = capture.store.source_checkpoint(checkpoint_key(path))
+    assert checkpoint["offset"] == path.stat().st_size
+    assert "inputState" not in json.dumps(checkpoint)
+
+
+def test_native_checkpoint_restart_partial_mutations_and_compaction(settings, native):
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document()}])
+    capture = recorder(settings, native)
+    capture.scan()
+    checkpoint = capture.store.source_checkpoint(checkpoint_key(path))
+    trail = capture.store.trails()["items"][0]
+    fragment = json.dumps({"kind": 1, "k": ["requests", 0, "promptTokens"], "v": 16})
+    with path.open("a") as handle:
+        handle.write(fragment[:10])
+    capture.scan()
+    assert capture.state.status == "waiting_for_write"
+    assert capture.store.source_checkpoint(checkpoint_key(path)) == checkpoint
+    reopened = recorder(settings, native)
+    with path.open("a") as handle:
+        handle.write(fragment[10:] + "\n")
+    reopened.scan()
+    assert reopened.state.status == "watching"
+    assert reopened.store.trail(trail["trail_id"])["tokens"] == 20
+    changed = native_document()
+    changed["requests"][0]["promptTokens"] = 16
+    path.rename(native / "old.log")
+    write_log(path, [{"kind": 0, "v": changed}])
+    before = reopened.store.trail(trail["trail_id"])["event_count"]
+    reopened.scan()
+    assert reopened.store.trail(trail["trail_id"])["event_count"] == before
+
+
+def test_native_checkpoint_never_persists_drafts_hidden_reasoning_or_credentials(settings, native):
+    path = native / f"{uuid4()}.json"
+    path.write_text(json.dumps(native_document()))
+    capture = recorder(settings, native)
+    capture.scan()
+    with capture.store.connection() as db:
+        raw = "".join(row[0] for row in db.execute("SELECT request FROM native_requests"))
+        assert CANARY not in raw
+        assert "synthetic-hidden-reasoning" not in raw
+        assert "synthetic-tool-secret" not in raw
+        assert "unsupported content must not persist" not in raw
+        assert "Unsent draft" not in raw
+        assert "Queued request" not in raw
+    assert capture.state.status == "watching"
+
+
+def test_native_multiple_requests_keep_total_usage_and_parent_links(settings, native):
+    path = native / f"{uuid4()}.jsonl"
+    requests = [native_request() for _ in range(3)]
+    for index, request in enumerate(requests):
+        request["requestId"] = f"request-{index}"
+    write_log(path, [{"kind": 0, "v": native_document(requests)}])
+    capture = recorder(settings, native)
+    drain(capture)
+    trail = capture.store.trails()["items"][0]
+    assert trail["request_count"] == 3 and trail["tokens"] == 36
+    exported = capture.store.export(trail["trail_id"])
+    assert sum(edge["kind"] == "followed_by" for edge in exported["relationships"]) == 2
+
+
+def test_native_oversized_values_keep_metadata_and_explicit_gap(settings, native, monkeypatch):
+    monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
+    request = native_request()
+    request["message"]["text"] = CANARY * 1000
+    path = native / f"{uuid4()}.json"
+    path.write_text(json.dumps(native_document([request])))
+    capture = recorder(settings, native)
+    drain(capture)
+    assert capture.state.status == "degraded"
+    trail = capture.store.trails()["items"][0]
+    exported = capture.store.export(trail["trail_id"])
+    assert trail["tokens"] == 12
+    assert any(event["kind"] == "capture.gap" for event in exported["events"])
+    assert CANARY not in json.dumps(exported)
+    assert not exported["payloads"]
+
+
+def test_native_metadata_only_nested_body_mutations_do_not_require_raw_checkpoint(settings, native):
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [
+        {"kind": 0, "v": native_document()},
+        {"kind": 1, "k": [
+            "requests", 0, "response", 2, "toolSpecificData", "rawInput",
+        ], "v": '{"password":"never persist this secret"}'},
+    ])
+    capture = recorder(settings, native, content=False)
+    drain(capture)
+    assert not capture.state.errors
+    assert not capture.store.export(capture.store.trails()["items"][0]["trail_id"])["payloads"]
+
+
+def test_native_duplicate_request_ids_fail_before_evidence_import(settings, native):
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document([native_request(), native_request()])}])
+    capture = recorder(settings, native)
+    capture.scan()
+    assert capture.state.status == "degraded"
+    assert capture.store.trails()["total"] == 0
+    assert "Duplicate request ID" in capture.state.errors[0]
+
+
+def test_native_pending_normalization_replays_after_persist_failure(settings, native, monkeypatch):
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document()}])
+    capture = recorder(settings, native)
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            capture.store, "import_session",
+            fail,
+        )
+        capture.scan()
+    assert capture.state.status == "degraded"
+    assert "pending" in capture.store.source_checkpoint(checkpoint_key(path))
+    reopened = recorder(settings, native)
+    drain(reopened)
+    assert reopened.store.trails()["items"][0]["request_count"] == 1
+    assert not reopened.state.errors
+
+
+def test_native_active_preview_rehydrates_from_projected_checkpoint(settings, native):
+    path = native / f"{uuid4()}.jsonl"
+    requests = [native_request(0), native_request(0)]
+    requests[1]["requestId"] = "request-2"
+    write_log(path, [{"kind": 0, "v": native_document(requests)}])
+    glass = AgentGlass(True, settings.max_body_bytes)
+    capture = recorder(settings, native, glass=glass)
+    capture.scan()
+    assert glass.snapshot()["sessions"][0]["active_requests"] == 2
+    next_glass = AgentGlass(True, settings.max_body_bytes)
+    reopened = recorder(settings, native, glass=next_glass)
+    reopened.scan()
+    assert next_glass.snapshot()["sessions"][0]["active_requests"] == 2
+
+
+def test_native_fresh_epoch_skips_pre_purge_requests(settings, native):
+    path = native / f"{uuid4()}.json"
+    path.write_text(json.dumps(native_document()))
+    store = Store(settings.home)
+    store.purge_evidence()
+    capture = CopilotCollector(native, store, True, settings.max_body_bytes)
+    capture.scan()
+    assert store.trails()["total"] == 0
+    assert not list(store.objects.path.iterdir())
+    with store.connection() as db:
+        assert CANARY not in db.execute("SELECT request FROM native_requests LIMIT 1").fetchone()[0]
+
+
+def test_native_fifos_are_rejected_without_blocking(settings, native):
+    if os.name == "nt":
+        pytest.skip("FIFO fixture is Unix-specific")
+    path = native / f"{uuid4()}.json"
+    os.mkfifo(path)
+    capture = recorder(settings, native)
+    capture.scan()
+    assert capture.state.status == "degraded"
+    assert "regular file" in capture.state.errors[0]
+
+
+def test_compaction_during_partial_snapshot_resets_parser_state(settings, native, monkeypatch):
+    monkeypatch.setattr("sitrails.native_tail.MAX_BATCH_BYTES", 128)
+    path = native / f"{uuid4()}.json"
+    path.write_text(json.dumps(native_document()))
+    capture = recorder(settings, native)
+    capture.scan()
+    assert capture.state.status == "catching_up"
+    original = path.stat()
+    updated = native_document()
+    updated["sessionId"] = "native-session-2"
+    path.write_text(json.dumps(updated))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    drain(capture)
+    assert not capture.state.errors
+    expected = capture.adapter.native(updated).trail_id
+    assert capture.store.trail(expected) is not None
+    assert capture.store.trails()["total"] == 1
+
+
+def test_native_session_error_and_cancellation_counts_cover_all_requests(settings, native):
+    path = native / f"{uuid4()}.json"
+    requests = [native_request(3), native_request(2), native_request(1)]
+    for index, request in enumerate(requests):
+        request["requestId"] = f"request-{index}"
+    document = native_document(requests)
+    path.write_text(json.dumps(document))
+    expected = CopilotAdapter(native, True, settings.max_body_bytes).native(document)
+    capture = recorder(settings, native)
+    capture.scan()
+    trail = capture.store.trails()["items"][0]
+    assert trail["error_count"] == sum(
+        event.status == "error" for event, _ in expected.events
+    )
+    assert trail["cancelled_count"] == sum(
+        event.status == "cancelled" for event, _ in expected.events
+    )

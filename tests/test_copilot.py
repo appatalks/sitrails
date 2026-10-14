@@ -477,7 +477,7 @@ def test_invalid_files_are_visible_and_recoverable(settings, native_source):
     collector = CopilotCollector(native_source, Store(settings.home), True, settings.max_body_bytes)
     collector.scan()
     assert collector.state.status == "degraded"
-    assert collector.store.trails()["total"] == 0
+    assert collector.store.trails()["total"] == 1
     assert "synthetic-secret" not in json.dumps(collector.disclosure())
     write_log(path, [{"kind": 0, "v": native_document()}])
     collector.scan()
@@ -500,7 +500,9 @@ def test_limits_unsupported_versions_and_symlinks(settings, native_source, tmp_p
     assert "versions" in collector.state.errors[0]
     monkeypatch.setattr("sitrails.copilot.MAX_SESSION_BYTES", 10)
     collector.scan()
-    assert "10 bytes" in collector.state.errors[0]
+    assert "versions" in collector.state.errors[0]
+    with pytest.raises(SessionFormatError, match="10 bytes"):
+        collector.adapter.load(path)
     if os.name != "nt":
         path.unlink()
         elsewhere = tmp_path / "elsewhere"

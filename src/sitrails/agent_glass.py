@@ -263,6 +263,7 @@ class AgentGlass:
         session.trail_id = batch.trail_id
         session.model = batch.model
         session.agent = label
+        session.truncated |= batch.truncated
         session.started_at = min(session.started_at, batch.started_at.isoformat())
         session.active_requests = sum(
             len(request_ids)
@@ -490,8 +491,10 @@ class AgentGlass:
             original = original_id if isinstance(original_id, str) else None
             parent = parent_id if isinstance(parent_id, str) else None
             request_id: str | None = None
+            sdk_request = event.attributes.get("sdk_request_id")
+            reported_request = sdk_request if isinstance(sdk_request, str) else None
             if event.kind == "user.message":
-                request_id = original or str(event.event_id)
+                request_id = reported_request or original or str(event.event_id)
                 ensure_request(request_id)
                 request_input[request_id] = self._content(payload)
                 current_request = request_id
@@ -499,7 +502,9 @@ class AgentGlass:
                     original_requests[original] = request_id
             elif event.kind == "assistant.turn_start":
                 turn_id = event.attributes.get("turn_id")
-                request_id = original_requests.get(parent or "") or current_request
+                request_id = (
+                    reported_request or original_requests.get(parent or "") or current_request
+                )
                 if not isinstance(turn_id, str):
                     continue
                 request_id = request_id or turn_id
@@ -511,7 +516,9 @@ class AgentGlass:
                     original_requests[original] = request_id
             elif event.kind == "assistant.turn_end":
                 turn_id = event.attributes.get("turn_id")
-                request_id = turn_requests.get(turn_id) if isinstance(turn_id, str) else None
+                request_id = (
+                    turn_requests.get(turn_id) if isinstance(turn_id, str) else None
+                ) or reported_request
                 if isinstance(turn_id, str):
                     open_turns.discard(turn_id)
                 if request_id:
@@ -519,7 +526,9 @@ class AgentGlass:
                 if original and request_id:
                     original_requests[original] = request_id
             else:
-                request_id = original_requests.get(parent or "") or current_request
+                request_id = (
+                    reported_request or original_requests.get(parent or "") or current_request
+                )
                 if request_id is None:
                     continue
                 ensure_request(request_id)
@@ -572,6 +581,7 @@ class AgentGlass:
             self.sessions[session_id] = session
 
         session.model = batch.model
+        session.truncated |= batch.truncated
         session.active_requests = len(active)
         session.status = "active" if active else batch.status
         session.last_activity = datetime.now(UTC)

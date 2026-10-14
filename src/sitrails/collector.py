@@ -14,7 +14,9 @@ from pydantic import JsonValue
 from sitrails.capture import CaptureFormatError
 from sitrails.copilot import MAX_FILES, CollectorState, CopilotAdapter
 from sitrails.models import TrailImport, now
+from sitrails.native_tail import NativeTailer
 from sitrails.redaction import sanitize
+from sitrails.sdk_tail import SDKJSONLTailer, checkpoint_key
 from sitrails.storage import Store
 
 logger = logging.getLogger("sitrails")
@@ -100,6 +102,9 @@ class CopilotCollector:
         self._signatures: dict[Path, tuple[int, int]] = {}
         self._partials: set[Path] = set()
         self._failures: dict[Path, str] = {}
+        self._backlogs: set[Path] = set()
+        self._tailer = SDKJSONLTailer(store, self.adapter) if self.sdk_mode else None
+        self._native_tailer = NativeTailer(store, self.adapter) if not self.sdk_mode else None
 
     def scan(self) -> None:
         try:
@@ -126,31 +131,74 @@ class CopilotCollector:
             if self.since is not None:
                 eligible = []
                 for path in paths:
-                    if path.stat().st_mtime >= self.since or path in self._signatures:
+                    if (
+                        path.stat().st_mtime >= self.since or path in self._signatures
+                        or self.store.source_checkpoint(checkpoint_key(path)) is not None
+                    ):
                         eligible.append(path)
                 paths = eligible
                 self.state.files = len(paths)
             current = set(paths)
             for vanished in (
-                set(self._signatures) | set(self._failures) | self._partials
+                set(self._signatures) | set(self._failures) | self._partials | self._backlogs
             ) - current:
                 self._signatures.pop(vanished, None)
                 self._failures.pop(vanished, None)
                 self._partials.discard(vanished)
+                self._backlogs.discard(vanished)
             for path in sorted(paths):
                 try:
                     info = path.stat()
                     signature = (info.st_mtime_ns, info.st_size)
-                    if self._signatures.get(path) == signature:
+                    if (
+                        self._signatures.get(path) == signature
+                        and path not in self._backlogs and self._tailer is None
+                        and self._native_tailer is None
+                    ):
                         continue
-                    batch, partial = self.adapter.load(path)
-                    self.state.imported_events += self.store.import_session(batch)
-                    if self.on_session_update is not None:
+                    if self._tailer is not None:
+                        before = self._tailer.imported_events
+                        batch, partial = self._tailer.scan(path)
+                        self.state.imported_events += self._tailer.imported_events - before
+                        if self._tailer.backlog:
+                            self._backlogs.add(path)
+                        else:
+                            self._backlogs.discard(path)
+                    else:
+                        assert self._native_tailer is not None
+                        before = self._native_tailer.imported_events
+                        batch, partial = self._native_tailer.scan(path)
+                        self.state.imported_events += self._native_tailer.imported_events - before
+                        if self._native_tailer.backlog:
+                            self._backlogs.add(path)
+                        else:
+                            self._backlogs.discard(path)
+                    if self.on_session_update is not None and batch is not None:
                         self.on_session_update(batch)
+                    if self._tailer is not None and batch is not None:
+                        self._tailer.acknowledge_update()
+                    if self._native_tailer is not None and batch is not None:
+                        self._native_tailer.acknowledge_update(path)
                     after = path.stat()
                     if (after.st_mtime_ns, after.st_size) == signature:
                         self._signatures[path] = signature
                     self._failures.pop(path, None)
+                    if self._tailer is not None and self._tailer.gaps:
+                        message = (
+                            f"{self._tailer.gaps} SDK capture gaps recorded; "
+                            "see recorded capture gaps"
+                        )
+                        if message not in self.state.errors:
+                            logger.warning("Copilot collection: %s", message)
+                        self._failures[path] = message
+                    if self._native_tailer is not None and self._native_tailer.gaps:
+                        message = (
+                            f"{self._native_tailer.gaps} native capture gaps recorded; "
+                            "see recorded capture gaps"
+                        )
+                        if message not in self.state.errors:
+                            logger.warning("Copilot collection: %s", message)
+                        self._failures[path] = message
                     if partial:
                         self._partials.add(path)
                     else:
@@ -166,10 +214,14 @@ class CopilotCollector:
                     self._failures[path] = message
             self.state.errors = sorted(set(self._failures.values()))[:20]
             self.state.partial_files = len(self._partials)
+            self.state.backlog_files = len(self._backlogs)
             self.state.status = (
                 "degraded"
                 if self._failures
-                else ("waiting_for_write" if self._partials else "watching")
+                else (
+                    "waiting_for_write" if self._partials
+                    else "catching_up" if self._backlogs else "watching"
+                )
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             message = (
@@ -192,6 +244,7 @@ class CopilotCollector:
                 "files": self.state.files,
                 "imported_events": self.state.imported_events,
                 "partial_files": self.state.partial_files,
+                "backlog_files": self.state.backlog_files,
                 "errors": [message for message in self.state.errors],
                 "last_scan": self.last_scan,
                 "poll_seconds": 2,
@@ -265,6 +318,7 @@ class AutomaticCopilotCollector:
                 logger.warning("Copilot source discovery failed (%s)", type(exc).__name__)
         self.state.files = sum(c.state.files for c in self.collectors.values())
         self.state.partial_files = sum(c.state.partial_files for c in self.collectors.values())
+        self.state.backlog_files = sum(c.state.backlog_files for c in self.collectors.values())
         self.state.errors = sorted(set(errors))[:20]
         self.state.status = (
             "degraded"
@@ -272,7 +326,10 @@ class AutomaticCopilotCollector:
             else (
                 "waiting_for_write"
                 if self.state.partial_files
-                else ("watching" if self.state.files else "searching")
+                else (
+                    "catching_up" if self.state.backlog_files
+                    else "watching" if self.state.files else "searching"
+                )
             )
         )
         self.last_scan = now().isoformat()
@@ -294,6 +351,7 @@ class AutomaticCopilotCollector:
                 "files": self.state.files,
                 "imported_events": self.state.imported_events,
                 "partial_files": self.state.partial_files,
+                "backlog_files": self.state.backlog_files,
                 "errors": [message for message in self.state.errors],
                 "last_scan": self.last_scan,
                 "poll_seconds": 2,

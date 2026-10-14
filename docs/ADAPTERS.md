@@ -157,33 +157,93 @@ Primary references: [session database contract](https://github.com/microsoft/vsc
 [usage handling](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts),
 and [credit scaling](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/node/copilot/copilotAgent.ts).
 
-### Bounded log-ingestion plan
+### Resumable SDK JSONL ingestion
 
-The 64 MiB whole-file limit remains an interim transcript-reader guard. Files
-already over it are rejected by file metadata before loading their body.
-Numeric SQLite usage and OTLP do not depend on reading that SDK archive.
+The live SDK collector tails `events.jsonl` without a whole-file size limit.
+Each scan reads at most 8 MiB of record data, processes at most 256 complete
+records, and persists at most 1000 normalized events. It checks a one-second
+work budget between records. Small, bounded source-integrity probes are
+additional to the record-data budget. Catch-up continues on subsequent polls,
+with `catching_up` and `backlog_files` exposed in recording disclosure.
 
-Replace the SDK whole-file reread path in stages:
+Individual records are capped at 2 MiB, including the newline. Oversized
+records produce metadata-only `capture.gap` evidence, then drain in bounded
+chunks, including across restarts. Their bodies and unparseable metadata are
+not imported; later valid records remain eligible. Capture gaps keep source
+diagnostics visibly degraded. A first `session.start` too large to establish
+session identity fails explicitly instead of inventing a session.
 
-1. Persist a per-source file identity and committed byte offset. On each scan,
-   read only new complete JSONL records, within fixed byte/event/time budgets.
-2. Bound individual record size separately from total log size. Preserve
-   supported metadata and explicit oversized/gap notices; never silently discard
-   an entire growing session.
-3. Normalize and persist in batches before advancing the durable cursor.
-   Resume after restart, keep partial tails pending, and handle truncation,
-   replacement, rotation, and compaction without duplicate evidence.
-4. Replace full-history SDK reconstruction with bounded session/turn state and
-   recorded-ID lookup; do not retain the complete raw log in memory.
-5. Keep native JSON/JSONL mutation-document handling separate, with bounded
-   checkpoints/replay rather than assuming native snapshots are append-only SDK
-   events.
+Source identity, committed offset, capture policy, and small session/model/
+open-turn state are persisted in Sitrails SQLite. Evidence, ID mappings, and
+cursor movement commit in the **same transaction**. Failed commits leave the
+old cursor intact; a restart after a successful commit resumes without
+duplicating evidence. Incomplete ordinary records remain uncommitted until
+their newline arrives. Malformed complete records reject the current batch
+without advancing the cursor and expose a payload-free diagnosis.
 
-Acceptance tests should cover logs larger than the current cap, oversized
-single events, partial writes, crashes between batch commit/cursor advance,
-rotation/truncation, and numeric-collector independence. The incremental SDK
-reader is **not implemented yet**; increasing the whole-file cap again is not
-the planned solution.
+Device/inode, size, modification time, and bounded prefix/resume-boundary
+fingerprints detect replacement, truncation, and typical in-place compaction.
+Changed sources replay from the beginning using immutable SDK event-ID
+deduplication. When rotation leaves the old inode in the same source directory,
+the collector drains its unread tail first, searching at most 1000 metadata
+entries. If a replaced source's known unread tail is unavailable, explicit
+capture-gap evidence is recorded rather than claiming complete coverage.
+Rotation can continue a known session without repeating its start record.
+SDK logs are otherwise treated as append-only; arbitrary interior edits that
+preserve size, modification time, and both fingerprint boundaries cannot be
+detected without rereading history.
+
+Parent and tool-start resolution uses indexed recorded-ID lookup, not
+full-history in-memory reconstruction. Up to 128 concurrent turns are retained.
+Agent Glass rebuilds a bounded recent preview from normalized evidence plus
+active-turn/request context; its payload budget is the configured body limit.
+Long live previews are marked truncated, while durable Trail evidence remains
+available. Restart hydration and failed live callbacks do not require replaying
+the transcript. Changing body/reasoning capture policy or its size limit triggers
+bounded replay so available bodies can be recovered as separate evidence.
+
+The core store schema remains **version 4**. Resume cursors, ID mappings, native
+projections, and digest-only purge baselines use optional auxiliary tables and
+indexes. Their initialization does not bump the core schema or make an existing
+schema-4 store unreadable by v0.3.4. Older releases do not implement the new
+readers or fresh-start filtering, even though they can open the store.
+
+### Native snapshot and mutation checkpoint/replay
+
+Native VS Code JSON snapshots and JSONL mutation logs use a separate streaming
+reader, not SDK event semantics. Neither has a whole-file size cap. Input is
+fed in 32 KiB chunks, with an 8 MiB per-poll input budget, a cooperative
+one-second work budget, and at most 256 logical operations per scan.
+Supported metadata and requests are projected into private SQLite rows; a large
+initial snapshot need not be materialized in memory.
+
+Projection retains only fields needed to normalize supported evidence. Drafts,
+queued input, unsupported response bodies, credentials, and non-opted-in
+reasoning are excluded before checkpoint storage. Metadata-only checkpoints
+retain structural/model/status/token fields without message or tool bodies.
+Scalar strings over 2 MiB and projected bodies over 4 MiB are bounded; affected
+requests retain supported metadata and explicit capture-gap evidence instead
+of a truncated body being presented as complete. Native state still limits
+sessions to 2000 requests, response arrays to 1024 parts, and nesting to 64
+levels. These are state/shape limits, not total archive size limits.
+
+Complete snapshot/request projections are staged before normalization. Durable
+pending-normalization checkpoints let restarts replay idempotent evidence after
+a persistence failure. Mutable requests are normalized individually; parent
+links, aggregate request/token/status counts, and active live previews are
+preserved without rereading the raw history on every poll. Incomplete logical
+records wait for completion. A malformed operation is rejected without
+advancing past it; earlier complete operations remain durable rather than being
+discarded with the entire file.
+
+File identity and bounded prefix/resume checks detect truncation, replacement,
+and typical compaction, including during a partial streamed snapshot. Reset
+sources replay with immutable evidence deduplication. A restart during an
+unfinished snapshot replays that unfinished logical record in bounded polls;
+raw partial fragments are never saved. Native archives are not assumed to be
+immutable append-only SDK events.
+
+Numeric SQLite usage and OTLP remain independent of both transcript readers.
 
 ## VS Code Copilot Chat OpenTelemetry receiver
 
@@ -301,13 +361,15 @@ All events/edges are **reported** evidence. A stored tool result is the
 harness's report, not independent OS observation. These formats are internal
 and can change; unrecognized versions/operations/states fail explicitly.
 
-Limits: 64 MiB per source file, 1000 candidate files per directory, 100,000 JSONL
-operations, 2000 native turns, 10,000 normalized events per import. Discovery is
+Native limits: 1000 candidate files per directory, 2000 native turns, 1024
+response parts per turn, bounded scalar/body/state processing, and 10,000
+normalized events per import. Neither SDK nor native collector has a whole-file
+archive cap; their input/batch limits are described above. Discovery is
 limited to 10,000 metadata entries per known root and 1000 candidate directories overall;
 errors in one discovery root do not block healthy roots. Individual
 payload capture uses `SITRAILS_MAX_BODY_BYTES`. A trailing line without its
-newline is deferred until completed. Malformed complete lines reject that file's
-scan atomically; errors are exposed in recording transparency.
+newline is deferred until completed. Malformed complete lines reject the current
+native operation or SDK batch; errors are exposed in recording transparency.
 
 MCP is deferred deliberately: stdio and Streamable HTTP have different process
 ownership, sessions, discovery, notifications, and cancellation semantics.

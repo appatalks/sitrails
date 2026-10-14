@@ -8,7 +8,7 @@ With Copilot collection, persisted messages and
 session-reported tool arguments/results are also eligible for capture. Shell/MCP
 tools may appear in those reports, but are not independently observed.
 
-The wire copy is unchanged. The persisted copy is sanitized **before** JSON
+The wire copy is unchanged. The persisted evidence copy is sanitized **before** JSON
 serialization, SHA-256 hashing, object writing, or SQLite insertion.
 
 The filter removes sensitive structured fields (passwords, keys, credentials,
@@ -72,11 +72,18 @@ content. Set `SITRAILS_CAPTURE_CONTENT=false` to omit body content entirely.
 Metadata is still filtered. Redaction markers are not hashed secret
 fingerprints: avoid creating an offline dictionary oracle.
 Native session revision fingerprints use only sanitized normalized data.
+SDK resume cursors separately retain local source-integrity fingerprints of
+small raw byte windows, plus hashed path identity, offsets, file identity,
+capture flags, and bounded session/turn metadata. Those private integrity hashes
+are not evidence hashes and are not exposed by APIs or Trail/Agent Glass exports.
+No raw record body or unfinished fragment is retained in a cursor.
 
 Starting Sitrails enables automatic discovery of supported local Copilot stores.
 Discovery first lists filesystem metadata, then reads sessions saved within five
 minutes before startup or changed afterward. Untouched older archives remain
-unread, but an eligible session's existing history is included. The startup
+unread, but an eligible session's existing history is included. Previously
+checkpointed SDK sources continue bounded catch-up after restart even when
+their latest write falls outside the discovery recency window. The startup
 message and GUI disclose recording mode and automatic sources. Use
 `--no-discovery` to opt out (with another capture source enabled), or
 `--copilot-sessions` to narrow collection to one explicit directory.
@@ -85,6 +92,16 @@ Polling does not change the source, routing, credentials, or original file
 permissions. Use `--metadata-only` for metadata-only collection. Original source
 files may still contain secrets; Sitrails neither sanitizes nor takes ownership
 of them. Disabling collection does not delete previously imported evidence.
+SDK files are opened read-only and tailed in bounded batches; rotation searches
+only sibling file metadata to locate the exact previously observed inode.
+Oversized records retain a payload-free gap notice rather than raw content.
+Capture-policy changes replay eligible SDK history in bounded batches, never
+rewrite original evidence, and do not remove previously captured bodies.
+Native snapshots/mutations are also streamed read-only. Their resume rows
+contain only redacted supported request projections and bounded structural
+metadata, not raw drafts, queued input, unsupported bodies, or hidden reasoning.
+Metadata-only native projections omit message/tool bodies entirely. Incomplete
+raw fragments are never persisted; oversized values produce capture gaps.
 Source system/hook events, reasoning parts, unsent drafts, and queued requests
 are excluded. Unsupported types have count-only coverage notices.
 
@@ -141,3 +158,20 @@ The UI displays recording state, active capture surfaces, unavailable surfaces,
 content mode, errors, and per-event redaction category counts. Absence of a
 redaction count is not proof the data is safe. Treat the database, objects,
 backups, and exports as sensitive. There is no automatic retention policy.
+
+`sitrails purge --confirm` permanently deletes recorded Trails, events,
+relationships, captured object files, and resume projections while preserving
+settings and pricing preferences. It requires the recorder to be stopped and
+holds the recorder's exclusive data-directory lock. Source applications' files
+are never purged, and no backup is created. SQLite vacuuming reclaims local
+space; it is not a guarantee of secure erasure on SSDs or external backups.
+
+A purge establishes a fresh recording epoch. Current readers exclude
+pre-purge evidence instead of refilling the store with active archives' old
+history. Numeric usage keeps digest-only technical baselines so unchanged old
+receipts are not backfilled; new or changed reports remain subject to their
+documented whole-turn/session scopes, not a claim of post-purge spend.
+Exact new SDK parent evidence can release a pending numeric receipt even if
+its source database did not change. The epoch and baselines are recording
+state, not retained captured bodies. Older releases can open the core schema
+but do not honor these fresh-start protections.
