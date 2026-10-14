@@ -236,6 +236,44 @@ def test_malformed_complete_record_does_not_advance_cursor_and_can_recover(setti
     assert recorder.state.status == "watching"
 
 
+@pytest.mark.parametrize("content", [True, False])
+def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, content):
+    glass = AgentGlass(content, settings.max_body_bytes)
+    recorder = collector(settings, sdk, content=content, glass=glass)
+    recorder.scan()
+    sessions = glass.snapshot()["sessions"]
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session["agent"] == "Copilot SDK"
+    assert session["status"] == "ok"
+    assert session["active_requests"] == 0
+    payload = session["items"][-1]["payload"]
+    if content:
+        assert payload["input"] == "Hello [REDACTED]"
+        assert "I will call a tool" in payload["response"]
+    else:
+        assert "input" not in payload and "response" not in payload
+    assert CANARY not in json.dumps(session)
+    before = glass.snapshot()
+    recorder.scan()
+    assert glass.snapshot() == before
+    with (sdk / "events.jsonl").open("a") as handle:
+        records = [
+            record("user.message", {"content": "Fast follow-up"}, 20),
+            record("assistant.turn_start", {"turnId": "turn-2"}, 21, "event-20"),
+            record("assistant.message", {"content": "Finished quickly"}, 22, "event-21"),
+            record("assistant.turn_end", {"turnId": "turn-2"}, 23, "event-22"),
+        ]
+        handle.write("".join(json.dumps(item) + "\n" for item in records))
+    recorder.scan()
+    updated = glass.snapshot()["sessions"][0]
+    assert updated["status"] == "ok" and updated["active_requests"] == 0
+    assert len(updated["items"]) == len(session["items"]) + 1
+    if content:
+        assert updated["items"][-1]["payload"]["input"] == "Fast follow-up"
+        assert updated["items"][-1]["payload"]["response"] == "Finished quickly"
+
+
 def test_live_sdk_preview_survives_bounded_batches_and_restart(settings, sdk, monkeypatch):
     monkeypatch.setattr("sitrails.sdk_tail.MAX_BATCH_RECORDS", 2)
     path = sdk / "events.jsonl"

@@ -223,10 +223,16 @@ def test_doctor_without_model_server(settings, monkeypatch, capsys):
 def test_cli_discovery_does_not_read_sources(tmp_path):
     import os
 
-    root = tmp_path / "Code/User/workspaceStorage/workspace/chatSessions"
+    base = tmp_path / "Library/Application Support" if sys.platform == "darwin" else tmp_path
+    root = base / "Code/User/workspaceStorage/workspace/chatSessions"
     root.mkdir(parents=True)
     (root / "unreadable.jsonl").write_text("This is not session data")
-    environment = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path), "HOME": str(tmp_path)}
+    environment = {
+        **os.environ,
+        "XDG_CONFIG_HOME": str(tmp_path),
+        "APPDATA": str(tmp_path),
+        "HOME": str(tmp_path),
+    }
     result = subprocess.run(
         [sys.executable, "-c", "from sitrails.cli import main; main()", "copilot-paths"],
         env=environment,
