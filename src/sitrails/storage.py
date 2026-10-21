@@ -23,6 +23,9 @@ from pydantic import JsonValue
 
 from sitrails.models import (
     Actor,
+    AlertQuery,
+    AlertRule,
+    AlertRuleBundle,
     Event,
     EventQuery,
     Evidence,
@@ -34,9 +37,17 @@ from sitrails.models import (
     now,
 )
 from sitrails.redaction import parse_json, sanitize
+from sitrails.threats import (
+    BUILTIN_RULES,
+    RULE_VERSION,
+    detect,
+    detect_custom,
+    rule_version,
+    tool_arguments,
+)
 from sitrails.timewindow import time_bound, time_window
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 logger = logging.getLogger("sitrails")
 TRAIL_TYPE = """CASE
  WHEN EXISTS(SELECT 1 FROM events k WHERE k.trail_id=t.trail_id AND k.kind='eva.memory.snapshot')
@@ -340,6 +351,10 @@ class Store:
                     db.execute(f"DELETE FROM {table}")
                 db.execute("DELETE FROM sqlite_sequence WHERE name='events'")
                 db.execute(
+                    "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                    "evaluated=0,unavailable=0"
+                )
+                db.execute(
                     "INSERT INTO preferences VALUES ('capture-epoch',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (canonical(epoch.isoformat()).decode(),),
@@ -359,6 +374,179 @@ class Store:
             return {**counts, "objects": len(objects), "object_bytes": removed_bytes}
         finally:
             self.release()
+
+    @staticmethod
+    def _alert_rules(db: sqlite3.Connection) -> list[AlertRule]:
+        row = db.execute("SELECT value FROM preferences WHERE key='alert-rules'").fetchone()
+        return AlertRuleBundle.model_validate_json(row[0]).rules if row else []
+
+    def alert_rules(self) -> dict[str, JsonValue]:
+        with self.connection() as db:
+            custom = self._alert_rules(db)
+        rules: list[JsonValue] = [dict(rule) for rule in BUILTIN_RULES]
+        rules.extend({**rule.model_dump(mode="json"), "builtin": False,
+                      "version": rule_version(rule)} for rule in custom)
+        return {"schema_version": 1, "rules": rules}
+
+    def save_alert_rules(self, bundle: AlertRuleBundle, replace_id: str | None = None) -> None:
+        document = bundle.model_dump(mode="json")
+        if sanitize(document).value != document:
+            raise ValueError("Rules must not contain recognized secrets")
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = {rule.id: rule for rule in self._alert_rules(db)}
+            if replace_id is not None:
+                if replace_id not in existing:
+                    raise KeyError("Custom rule not found")
+                if len(bundle.rules) != 1 or bundle.rules[0].id != replace_id:
+                    raise ValueError("An edited rule must retain its ID")
+            elif any(rule.id in existing for rule in bundle.rules):
+                raise ValueError("A rule ID already exists; edit it instead of importing it")
+            existing.update({rule.id: rule for rule in bundle.rules})
+            saved = AlertRuleBundle(rules=list(existing.values())).model_dump(mode="json")
+            encoded = canonical(saved).decode()
+            if len(encoded.encode()) > 131072:
+                raise ValueError("The custom rule library exceeds 128 KiB")
+            db.execute(
+                "INSERT INTO preferences VALUES ('alert-rules',?) ON CONFLICT(key) "
+                "DO UPDATE SET value=excluded.value", (encoded,),
+            )
+            db.execute(
+                "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                "evaluated=0,unavailable=0"
+            )
+
+    def delete_alert_rule(self, rule_id: str) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = self._alert_rules(db)
+            remaining = [rule for rule in existing if rule.id != rule_id]
+            if len(existing) == len(remaining):
+                raise KeyError("Custom rule not found")
+            encoded = AlertRuleBundle(rules=remaining).model_dump_json()
+            db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
+
+    def scan_threats(self, limit: int = 200) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            custom_rules = self._alert_rules(db)
+            cursor = db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone()
+            rows = db.execute(
+                "SELECT seq,envelope FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+                (cursor["last_seq"], limit),
+            ).fetchall()
+            tool_count = evaluated = unavailable = 0
+            for row in rows:
+                event = Event.model_validate_json(row["envelope"])
+                target = event
+                if event.kind == "capture.payload":
+                    original = db.execute(
+                        "SELECT envelope FROM events WHERE event_id=?",
+                        (str(event.attributes.get("enriches_event_id", "")),),
+                    ).fetchone()
+                    if original is not None:
+                        target = Event.model_validate_json(original["envelope"])
+                if target.kind not in {
+                    "tool.declared", "tool.started", "tool.reported", "tool.completed"
+                }:
+                    continue
+                tool_count += 1
+                try:
+                    payload = self.objects.get(event.payload_ref) if event.payload_ref else None
+                except (OSError, ValueError):
+                    unavailable += 1
+                    continue
+                arguments = tool_arguments(target, payload)
+                if arguments is None:
+                    unavailable += 1
+                    continue
+                evaluated += 1
+                findings = detect(target, payload) + detect_custom(target, payload, custom_rules)
+                for finding in findings:
+                    version = finding.rule_version
+                    alert_id = str(uuid5(target.event_id, f"{finding.rule_id}:{version}"))
+                    db.execute(
+                        "INSERT OR IGNORE INTO threat_alerts "
+                        "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,"
+                        "confidence,title,explanation,timestamp,source) VALUES "
+                        "(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (alert_id, str(target.event_id), str(target.trail_id), finding.rule_id,
+                         version, finding.category, finding.severity, finding.confidence,
+                         finding.title, finding.explanation, target.timestamp.isoformat(),
+                         target.source.type),
+                    )
+            if rows:
+                db.execute(
+                    "UPDATE threat_scan SET last_seq=?,checked=checked+?,"
+                    "tool_events=tool_events+?,evaluated=evaluated+?,unavailable=unavailable+? "
+                    "WHERE id=1",
+                    (rows[-1]["seq"], len(rows), tool_count, evaluated, unavailable),
+                )
+
+    def threat_alerts(self, options: AlertQuery) -> dict[str, JsonValue]:
+        lower, upper = time_window(options.after, options.before)
+        conditions = []
+        values: list[str | int] = []
+        for field in ("severity", "category", "status", "source"):
+            value = getattr(options, field)
+            if value:
+                conditions.append(f"{field}=?")
+                values.append(value)
+        for operator, bound in ((">=", lower), ("<", upper)):
+            if bound is not None:
+                conditions.append(f"timestamp{operator}?")
+                values.append(bound)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        query = (
+            "WITH alerts AS (SELECT a.alert_id,a.event_id,a.trail_id,a.rule_id,a.rule_version,"
+            "a.category,a.severity,a.confidence,a.title,a.explanation,a.timestamp,a.source,"
+            "CASE WHEN EXISTS(SELECT 1 FROM threat_suppressions s WHERE "
+            "s.trail_id=a.trail_id AND s.rule_id=a.rule_id) THEN 'suppressed' "
+            "ELSE a.status END status FROM threat_alerts a) "
+        )
+        with self.connection() as db:
+            total = db.execute(query + "SELECT count(*) FROM alerts" + where, values).fetchone()[0]
+            rows = db.execute(
+                query + "SELECT * FROM alerts" + where
+                + " ORDER BY timestamp DESC,alert_id LIMIT ? OFFSET ?",
+                [*values, options.limit, options.offset],
+            ).fetchall()
+            coverage = dict(db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone())
+            coverage.pop("id")
+            coverage["pending"] = db.execute(
+                "SELECT count(*) FROM events WHERE seq>?", (coverage["last_seq"],)
+            ).fetchone()[0]
+            sources = [row[0] for row in db.execute(
+                "SELECT DISTINCT source FROM threat_alerts ORDER BY source LIMIT 200"
+            )]
+        items: list[JsonValue] = [dict(row) for row in rows]
+        return {
+            "items": items, "total": total, "coverage": coverage, "sources": sources,
+            "rule_version": RULE_VERSION,
+            "notice": "Recorded evidence only; no blocking or independent filesystem/network "
+            "observation. No alerts does not establish safety. Redacted, missing, unsupported "
+            "or oversized arguments can hide activity. Counts include enrichment observations.",
+        }
+
+    def review_alert(self, alert_id: UUID, action: str) -> None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT trail_id,rule_id FROM threat_alerts WHERE alert_id=?", (str(alert_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError("Alert not found")
+            if action == "suppress":
+                db.execute("INSERT OR IGNORE INTO threat_suppressions VALUES (?,?)", tuple(row))
+            elif action == "unsuppress":
+                db.execute(
+                    "DELETE FROM threat_suppressions WHERE trail_id=? AND rule_id=?", tuple(row)
+                )
+            elif action in {"open", "acknowledged", "resolved"}:
+                db.execute(
+                    "UPDATE threat_alerts SET status=? WHERE alert_id=?", (action, str(alert_id))
+                )
+            else:
+                raise ValueError("Unknown alert action")
 
     def receipt_baseline(self, key: str) -> str | None:
         with self.connection() as db:

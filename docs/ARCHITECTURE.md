@@ -104,6 +104,13 @@ preferences and passive-recording switches are validated and stored locally.
 CLI restrictions clamp persisted settings at startup. Policy changes are
 serialized with collectors, rejected during active proxy calls, and protected
 against new proxy admission while being applied. Existing evidence is retained.
+Startup configuration is separately validated and atomically persisted in a
+private `startup.json` anchored to the launch data directory. The Settings API
+reports active versus pending values and explicit launch restrictions. Managed
+CLI launches use a graceful Uvicorn loop: confirmed restart blocks new proxy
+admission, drains the app lifespan, then recreates the app with pending settings.
+Embedded launches expose saving but not automatic restart. Storage-location
+changes require an empty target and never migrate the original evidence.
 Envelope/export versions remain 1. Import batches and their relationships
 commit atomically. Stable event/edge IDs provide restart-safe deduplication;
 in-memory file signatures merely avoid re-reading unchanged files.
@@ -193,6 +200,51 @@ have explicit bounded retrieval so large Trails never silently truncate.
 The GUI renders text through DOM `textContent`, never payload HTML. Exports
 are limited to 10,000 events and 32 MiB of payloads. Relationship retrieval
 has a 10,000-edge limit and fails explicitly above it.
+
+## Threat detection
+
+Schema 5 adds derived threat alerts, Trail-scoped rule suppressions, and an
+incremental scan cursor. Canonical events and payloads remain unchanged. The
+storage gateway evaluates at most 200 recorded events per scan, during startup,
+collector polling, and Alerts refresh. Existing evidence is scanned too; a
+backlog is disclosed rather than silently truncated. Findings and the cursor
+commit together, with deterministic event/rule/version identities. A new rule
+version of a built-in requires an explicit rescan/migration strategy; changing
+the version constant alone does not replay already checked evidence.
+
+The first rule set inspects bounded structured tool arguments from proxy,
+SDK, native-session, and OTLP evidence. It does not classify ordinary prompts,
+assistant prose, or tool output as commands. Supported late payload enrichments
+are evaluated against the original event identity. Missing or corrupt objects,
+missing arguments, and unsupported or oversized argument shapes contribute to
+unavailable coverage. Coverage counts are observations, not unique executions.
+
+Alerts expose separate severity and heuristic confidence, a fixed explanation,
+rule version, source, timestamp, and supporting Trail/event IDs. Review status
+is separate from evidence. Suppression applies only to a rule within a Trail,
+including future findings there, and is reversible without deleting findings.
+Purge removes derived findings and suppressions and resets scan progress.
+
+Custom rule definitions are stored in local preferences, not canonical evidence.
+Their IDs use a reserved `custom-` prefix; built-ins remain read-only. A library
+is capped at 100 custom rules and 128 KiB. Import merges atomically, rejects
+duplicate IDs, and never overwrites existing rules; editing is explicit. Create,
+import, edit, and enable/disable reset scan progress in the same transaction so
+existing evidence is re-evaluated. Findings carry a deterministic revision derived
+from the rule definition, excluding its enabled switch. Prior findings and review
+decisions remain intact when rules change, are disabled, or are deleted. Purge
+preserves rule definitions like other preferences.
+
+Conditions are case-insensitive substring matches on supported command, path,
+and tool-name fields. Every condition must match; within a condition, `contains_any`
+or `contains_all` combines up to 20 literal values of at most 200 characters.
+There are at most 10 conditions per rule. No regex, scripts, templates, dynamic
+imports, remote rule fetching, or arbitrary object paths are evaluated. Custom
+text rules may match quoted text inside a command; built-in shell-specific
+heuristics do not automatically apply to custom conditions.
+
+This is evidence-based detection, not prevention or a model safety assessment.
+See [security limitations](SECURITY.md#threat-alerts).
 
 ## Deferred
 

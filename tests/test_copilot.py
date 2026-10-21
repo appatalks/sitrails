@@ -16,7 +16,7 @@ from sitrails.cli import doctor
 from sitrails.collector import CopilotCollector, discover_directories
 from sitrails.copilot import CopilotAdapter, SessionFormatError, reconstruct
 from sitrails.models import Event
-from sitrails.storage import Store
+from sitrails.storage import SCHEMA_VERSION, Store
 
 CREATED = 1791130000000
 CANARY = "sk-copilotSyntheticCredential123456"
@@ -602,7 +602,7 @@ def test_migration_from_schema_one_preserves_evidence(settings):
     assert store.trail(event.trail_id)["capture_mode"] == "proxy"
     assert store.events(event.trail_id)["items"][0]["subject"] == "Existing evidence"
     with store.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 async def test_passive_api_initial_scan_without_upstream(settings, sdk_source):

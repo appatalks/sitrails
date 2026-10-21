@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from sitrails.models import Actor, Event, Source, TrailImport, TrailQuery
 from sitrails.redaction import sanitize
-from sitrails.storage import ObjectStore, Store, first_line
+from sitrails.storage import SCHEMA_VERSION, ObjectStore, Store, first_line
 
 START = datetime(2026, 10, 4, 12, tzinfo=UTC)
 
@@ -271,7 +271,7 @@ def test_schema_two_backfills_names_without_modifying_evidence(settings):
     store = Store(settings.home)
     assert store.trail(event.trail_id)["title"] == "Historical first input"
     with store.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert db.execute("SELECT envelope FROM events").fetchone()[0] == original
     assert Store(settings.home).trail(event.trail_id)["title"] == "Historical first input"
 
@@ -332,7 +332,7 @@ def test_title_migration_failure_rolls_back_schema_and_can_retry(settings, monke
     monkeypatch.setattr(Store, "_backfill_titles", original)
     store = Store(settings.home)
     with store.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_facets_have_explicit_bounded_choices(settings):

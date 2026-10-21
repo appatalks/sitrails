@@ -12,6 +12,13 @@ multi-user server, network service, or hardened isolation boundary.
   credentials, query strings, fragments, traversal, or non-HTTP schemes.
   Plain HTTP is loopback-only. HTTPS certificate validation remains enabled.
   Redirects and HTTPX environment proxy discovery are disabled.
+- Settings can save a validated pending startup configuration, including routing,
+  local paths, ports, source permissions, and limits. Changes take effect only
+  after a confirmed restart. Explicit CLI/environment privacy disable options
+  remain enforced. Configuration is private, atomically replaced, bounded to
+  16 KiB, and cannot use a symlinked configuration file. Restart rejects active
+  proxy calls, unavailable new ports, and nonempty new data directories. It does
+  not move evidence or configure clients, exporters, public binding, or CORS.
 - Only required authentication/content/trace headers are forwarded; cookies
   and arbitrary client headers are not. Response cookies and hop-by-hop headers
   are not forwarded. Headers are never persisted.
@@ -40,3 +47,80 @@ exist transiently in memory because they must be forwarded.
 Report vulnerabilities privately to repository maintainers through GitHub
 security advisories where available. Do not attach real credentials or traces
 to public issues.
+
+## Threat alerts
+
+Sitrails provides a local, rules-based threat detection foundation over recorded,
+sanitized evidence. It is not antivirus, a model-weight scanner, a sandbox, or
+an execution firewall. It never executes recorded commands, fetches suspicious
+destinations, inspects additional project files, or submits evidence to an LLM.
+
+Initial rules flag credential-bearing path references (including `.env`, SSH
+keys, AWS credentials, and gcloud application credentials), curl commands with
+sensitive-file upload syntax and an HTTP destination, and downloader-to-shell
+pipelines. `.env.example`, `.env.sample`, `.env.template`, and `.env.dist` are
+excluded. Legitimate administration and installation can trigger these rules.
+Severity describes potential impact; confidence describes a heuristic finding,
+not a measured probability or a verdict about intent. Neither a declaration nor
+a reported tool completion proves file contents were read or a transfer arrived.
+
+Rules inspect supported argument fields of at most 64 KiB. They are conservative
+shell-pattern checks, not a shell interpreter or data-flow engine. Obfuscation,
+aliases, nested scripts, encoded commands, alternate networking tools, indirect
+file reads, and multi-step exfiltration can evade them. Prompts, assistant prose,
+and tool output are not scanned as executable commands. Redaction can remove
+signals, and metadata-only capture usually cannot provide arguments.
+
+The Alerts view exposes global scan progress, unavailable argument observations,
+source evidence, and review state. Counts do not imply every tool invocation was
+observed; inspect recording health and source coverage too. An empty alert list
+does not establish safety. Suppressions cover one rule within one Trail, including
+future matching findings there, and can be undone through the Suppressed filter.
+Review state does not change or erase the underlying evidence. Local processes
+can alter the database; findings and review state are not a signed security ledger.
+
+### Custom rules
+
+For walkthroughs and worked examples, see
+[Alert filters and custom rules](ALERT_RULES.md).
+
+The Alerts rule library supports creating, editing, enabling, deleting, importing,
+and exporting custom rules. Built-ins are read-only. Imports require explicit
+confirmation and are validated server-side, capped at 128 KiB, and applied
+atomically without overwriting existing IDs. Recognized secrets in definitions
+are rejected; do not use real credentials as match values. Rule bundles are
+declarative JSON, not code. There is no regex or executable rule language.
+
+All conditions must match. Each condition performs case-insensitive literal
+substring matching on a supported `command`, `path`, or `tool` field; values
+combine using `contains_any` or `contains_all`. A custom rule can match a quoted
+example in command arguments, and a matching rule is not an execution verdict.
+Definitions survive restarts and evidence purge. Changes queue historical
+evidence for bounded rescanning; old findings and decisions are retained, so
+multiple revisions of a rule can have findings for the same event. Disabling
+or deleting a rule stops future evaluation but does not resolve old alerts.
+
+Example import bundle (export uses the same format):
+
+```json
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "custom-network-download",
+      "name": "Review network downloads",
+      "description": "A recorded command references a downloader.",
+      "category": "execution",
+      "severity": "medium",
+      "enabled": true,
+      "conditions": [
+        {
+          "field": "command",
+          "operator": "contains_any",
+          "values": ["curl", "wget"]
+        }
+      ]
+    }
+  ]
+}
+```

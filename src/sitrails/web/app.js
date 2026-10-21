@@ -1,6 +1,8 @@
 import {createMonitoring} from "./monitoring.js";
 import {createAgentGlass} from "./agent-glass.js";
 import {initializeWorkspace} from "./workspace.js";
+import {createAlerts} from "./alerts.js";
+import {createStartupSettings} from "./startup-settings.js";
 const $ = (id) => document.getElementById(id);
 const SOURCE_NAMES = {copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
@@ -108,15 +110,25 @@ const monitoring = createMonitoring({api, node, windowParams, formatTimestamp: s
   select.value = model; state.offset = 0; switchSection("trails").catch((error) => windowError(error));
 }});
 const agentGlass = createAgentGlass({api, node});
+const startupSettings = createStartupSettings({api, node});
+const alerts = createAlerts({api, node, windowParams, formatTimestamp: stamp, async openEvidence(alert) {
+  await switchSection("trails");
+  await selectTrail(alert.trail_id);
+  const event = await api(`/api/events/${alert.event_id}`);
+  await locateEvent(event);
+  await inspect(event);
+}});
 function windowError(failure) { error(failure.message); }
 async function switchSection(section) {
   state.section = section; document.body.dataset.section = section;
   $("section-select").value = section;
-  for (const name of ["trails", "monitoring", "agent-glass"]) $(`nav-${name}`).classList.toggle("active", section === name);
+  for (const name of ["trails", "monitoring", "agent-glass", "alerts"]) $(`nav-${name}`).classList.toggle("active", section === name);
   $("monitoring-section").hidden = section !== "monitoring";
   $("agent-glass-section").hidden = section !== "agent-glass";
+  $("alerts-section").hidden = section !== "alerts";
   if (section === "agent-glass") agentGlass.start(); else agentGlass.stop();
   if (section === "monitoring") await monitoring.refresh(); else if (section === "trails") await refreshTrails();
+  else if (section === "alerts") await alerts.refresh();
 }
 async function refreshStatus() {
   const status = await api("/api/status");
@@ -406,6 +418,9 @@ function scheduleRefresh() {
   }, prefs().refresh_seconds * 1000) : null;
 }
 async function refresh() {
+  if (state.section === "alerts") {
+    await Promise.all([refreshStatus(), alerts.refresh()]); return;
+  }
   if (state.section === "monitoring") {
     await Promise.all([refreshStatus(), refreshFacets(), monitoring.refresh()]); return;
   }
@@ -420,6 +435,7 @@ async function applyWindow() {
   const bounds = windowParams();
   $("time-window-label").textContent = $("relative-window").value.trim() ? `Rolling ${$("relative-window").value.trim()} · ${prefs().timezone} display` : bounds.after || bounds.before ? `Custom window · ${prefs().timezone} display` : `All recorded times · ${prefs().timezone} display`;
   if (state.section === "monitoring") await monitoring.refresh();
+  else if (state.section === "alerts") await alerts.refresh(true);
   else {await refreshTrails(); if (state.trail) await loadFocus();}
   error("");
 }
@@ -435,6 +451,7 @@ async function showSettings() {
   $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
   $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"} · OTLP receiver ${state.settings.fixed.otel_enabled ? "enabled" : "disabled at startup"}`;
+  startupSettings.load(state.settings.startup);
   $("settings-version").textContent = `Running Sitrails ${$("app-version").textContent}`;
   $("settings-error").hidden = true; $("settings-dialog").showModal();
 }
@@ -510,6 +527,7 @@ bind("settings-check-updates", async () => {
 });
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
 bind("nav-agent-glass", () => switchSection("agent-glass"));
+bind("nav-alerts", () => switchSection("alerts"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
 $("setting-theme").addEventListener("change", () => applyTheme($("setting-theme").value));
 $("setting-payloads").addEventListener("change", () => {
@@ -554,4 +572,5 @@ try {
   initializeWorkspace({onError: error});
   $("nav-settings").disabled = false;
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
+  $("nav-alerts").disabled = false;
 } catch (e) {error(e.message);}

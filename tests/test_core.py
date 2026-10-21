@@ -13,7 +13,7 @@ from sitrails.adapters import OpenAIAdapter, normalize_sse
 from sitrails.config import Settings
 from sitrails.models import Actor, Event, Evidence, Relationship, Source
 from sitrails.redaction import parse_json, sanitize
-from sitrails.storage import Store
+from sitrails.storage import SCHEMA_VERSION, Store
 
 
 def event(trail=None, **kwargs):
@@ -144,9 +144,9 @@ def test_migrations_persistence_permissions_and_restart(settings):
         assert store.db.stat().st_mode & 0o777 == 0o600
         assert (store.objects.path / saved.payload_ref).stat().st_mode & 0o777 == 0o600
     with store.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-        db.execute("PRAGMA user_version=5")
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
     with pytest.raises(ValueError, match="newer"):
         Store(settings.home)
 

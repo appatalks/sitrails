@@ -1,0 +1,171 @@
+import {createRuleManager} from "./alert-rules.js";
+
+export function createAlerts({api, node, windowParams, formatTimestamp, openEvidence}) {
+  const $ = (id) => document.getElementById(id);
+  let offset = 0;
+  let generation = 0;
+  let renderedAlerts = new Map();
+  const pageSize = 25;
+  const ruleManager = createRuleManager({api, node, onChanged: () => refresh(true)});
+  function showError(failure) {
+    $("alerts-error").textContent = failure.message;
+    $("alerts-error").hidden = false;
+  }
+  function detailField(parent, label, value, copy = false) {
+    const row = node("div", undefined, "alert-detail-field");
+    row.append(node("span", label, "alert-detail-label"));
+    if (copy) {
+      const input = node("textarea"); input.rows = 2; input.readOnly = true; input.spellcheck = false;
+      input.value = value; input.setAttribute("aria-label", label);
+      const button = node("button", undefined, "button secondary alert-copy");
+      button.type = "button"; button.title = `Copy ${label}`;
+      button.setAttribute("aria-label", `Copy ${label}`);
+      button.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(value);
+          button.title = `${label} copied`; button.setAttribute("aria-label", `${label} copied`);
+        } catch {
+          input.focus(); input.select();
+          button.title = "Clipboard unavailable; selected for manual copying";
+        }
+      });
+      row.append(input, button);
+    } else row.append(node("span", value, "alert-detail-value"));
+    parent.append(row);
+  }
+  async function loadEvidence(alert, container) {
+    container.replaceChildren(node("p", "Loading recorded evidence..."));
+    try {
+      const [event, trail, descriptor] = await Promise.all([
+        api(`/api/events/${alert.event_id}`), api(`/api/trails/${alert.trail_id}`),
+        api(`/api/events/${alert.event_id}/payload`),
+      ]);
+      container.replaceChildren();
+      detailField(container, "Trail", trail.display_name);
+      detailField(container, "Event", event.subject);
+      detailField(container, "Activity", event.kind);
+      detailField(container, "Actor", event.actor.name);
+      detailField(container, "Evidence", event.evidence.type);
+      container.append(node("h4", "Sanitized recorded payload"));
+      if (!descriptor.payload_ref) {
+        container.append(node("p", "No payload available in the recorded evidence.")); return;
+      }
+      const payload = await api(`/api/objects/${descriptor.payload_ref}`);
+      const text = JSON.stringify(payload, null, 2);
+      container.append(node("pre", text.slice(0, 65536), "alert-payload"));
+      if (text.length > 65536) container.append(node("p", "Preview limited to 65,536 characters. Open evidence for the full inspector."));
+    } catch (failure) {
+      container.replaceChildren(node("p", `Evidence unavailable: ${failure.message}`));
+      const retry = node("button", "Retry loading evidence", "button secondary");
+      retry.type = "button"; retry.addEventListener("click", () => loadEvidence(alert, container));
+      container.append(retry);
+    }
+  }
+  async function review(alert, action) {
+    await api(`/api/alerts/${alert.alert_id}`, {
+      method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify({action}),
+    });
+    await refresh();
+  }
+  async function refresh(reset = false) {
+    if (reset) offset = 0;
+    const current = ++generation;
+    $("alerts-error").hidden = true;
+    try {
+      const params = new URLSearchParams({...windowParams(), limit: String(pageSize), offset: String(offset)});
+      for (const key of ["severity", "category", "status", "source"]) params.set(key, $(`alerts-${key}`).value);
+      const [report] = await Promise.all([api(`/api/alerts?${params}`), ruleManager.refresh()]);
+      if (current !== generation) return;
+      if (offset && offset >= report.total) {offset = 0; return refresh();}
+      const coverage = report.coverage;
+      $("alerts-notice").textContent = report.notice;
+      $("alerts-coverage").textContent = `${coverage.checked.toLocaleString()} events scanned / ${coverage.evaluated.toLocaleString()} tool argument observations evaluated / ${coverage.unavailable.toLocaleString()} unavailable / ${coverage.pending.toLocaleString()} events pending`;
+      const selectedSource = $("alerts-source").value;
+      $("alerts-source").replaceChildren(new Option("All sources", ""));
+      for (const source of new Set([...report.sources, selectedSource].filter(Boolean))) $("alerts-source").add(new Option(source, source));
+      $("alerts-source").value = selectedSource;
+      const list = $("alerts-list");
+      const nextAlerts = new Map();
+      const items = [];
+      for (const alert of report.items) {
+        const signature = JSON.stringify(alert);
+        const previous = renderedAlerts.get(alert.alert_id);
+        if (previous?.signature === signature) {
+          nextAlerts.set(alert.alert_id, previous); items.push(previous.item); continue;
+        }
+        const item = node("article", undefined, `alert-item ${alert.severity}`);
+        item.dataset.alertId = alert.alert_id;
+        const heading = node("header");
+        heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
+        item.append(heading, node("p", alert.explanation));
+        item.append(node("p", `${formatTimestamp(alert.timestamp)} / ${alert.source} / ${alert.confidence} confidence / ${alert.status}`, "alert-meta"));
+        const identity = node("details", undefined, "alert-details");
+        identity.open = previous?.item.querySelector("details").open || false;
+        identity.append(node("summary", "Alert details"));
+        const fields = node("div", undefined, "alert-detail-fields");
+        for (const [label, value] of [["Alert ID", alert.alert_id], ["Rule ID", alert.rule_id],
+          ["Trail ID", alert.trail_id], ["Event ID", alert.event_id]]) detailField(fields, label, value, true);
+        detailField(fields, "Rule version", String(alert.rule_version));
+        detailField(fields, "Source", alert.source);
+        detailField(fields, "Event time", formatTimestamp(alert.timestamp));
+        detailField(fields, "Confidence", alert.confidence);
+        const recorded = node("div", undefined, "alert-recorded-evidence");
+        let loaded = false;
+        identity.addEventListener("toggle", () => {
+          if (identity.open && !loaded) {loaded = true; loadEvidence(alert, recorded);}
+        });
+        const collapse = node("button", "Collapse details", "button secondary");
+        collapse.type = "button";
+        collapse.addEventListener("click", () => {
+          identity.open = false; identity.querySelector("summary").focus();
+        });
+        identity.append(fields, recorded, collapse);
+        item.append(identity);
+        const controls = node("div", undefined, "alert-actions");
+        const evidence = node("button", "Open evidence", "button secondary");
+        evidence.type = "button";
+        evidence.addEventListener("click", () => openEvidence(alert).catch(showError));
+        controls.append(evidence);
+        const label = node("label", "Review status ");
+        const status = node("select");
+        status.setAttribute("aria-label", `Review status: ${alert.title}`);
+        for (const [value, text] of [["open", "Open"], ["acknowledged", "Acknowledged"], ["resolved", "Resolved"]]) status.add(new Option(text, value));
+        status.value = alert.status === "suppressed" ? "open" : alert.status;
+        status.disabled = alert.status === "suppressed";
+        status.addEventListener("change", async () => {
+          status.disabled = true;
+          try {await review(alert, status.value);} catch (failure) {showError(failure); status.value = alert.status;}
+          finally {status.disabled = false;}
+        });
+        label.append(status); controls.append(label);
+        const suppress = node("button", alert.status === "suppressed" ? "Unsuppress rule in this Trail" : "Suppress rule in this Trail", "button secondary");
+        suppress.type = "button";
+        suppress.addEventListener("click", async () => {
+          suppress.disabled = true;
+          try {await review(alert, alert.status === "suppressed" ? "unsuppress" : "suppress");}
+          catch (failure) {showError(failure);}
+          finally {suppress.disabled = false;}
+        });
+        controls.append(suppress); item.append(controls);
+        nextAlerts.set(alert.alert_id, {signature, item}); items.push(item);
+      }
+      if (!items.length) items.push(node("p", coverage.pending ? "Scan in progress. No matching findings yet." : "No matching alerts in recorded evidence.", "alerts-empty"));
+      const keep = new Set(items);
+      for (const child of [...list.children]) if (!keep.has(child)) child.remove();
+      items.forEach((item, index) => {
+        if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
+      });
+      renderedAlerts = nextAlerts;
+      $("alerts-range").textContent = report.total ? `${offset + 1}-${offset + report.items.length} of ${report.total}` : "0 alerts";
+      $("alerts-previous").disabled = offset === 0;
+      $("alerts-next").disabled = offset + pageSize >= report.total;
+    } catch (failure) {
+      if (current === generation) showError(failure);
+    }
+  }
+  for (const key of ["severity", "category", "status", "source"]) $(`alerts-${key}`).addEventListener("change", () => refresh(true));
+  $("alerts-refresh").addEventListener("click", () => refresh());
+  $("alerts-previous").addEventListener("click", () => {offset = Math.max(0, offset - pageSize); refresh();});
+  $("alerts-next").addEventListener("click", () => {offset += pageSize; refresh();});
+  return {refresh};
+}

