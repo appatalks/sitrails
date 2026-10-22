@@ -81,6 +81,13 @@ EVENT_LANE = """CASE
  OR kind LIKE 'file.%' THEN 'memory'
  WHEN kind LIKE 'model.%' OR kind LIKE 'assistant.%' OR kind='eva.turn.assistant' THEN 'model'
  ELSE 'other' END"""
+EVENT_ROWS = "WITH keyed AS (SELECT e.*, {LANE} lane FROM events e WHERE trail_id=?)\n".replace(
+    "{LANE}", EVENT_LANE
+)
+METRIC_EVENT_GROUPS = (
+    "WITH keyed AS (SELECT e.*, 'other' lane, 'sequence:0' display_turn "
+    "FROM events e WHERE trail_id=?)\n"
+)
 EVENT_GROUPS = """
 WITH base AS (
  SELECT e.*, {LANE} lane,
@@ -111,12 +118,25 @@ WITH base AS (
  FROM base
 ), keyed AS (
  SELECT grouped.*,
- coalesce((SELECT parent.turn_key FROM grouped parent
+ CASE WHEN json_extract(grouped.envelope,'$.attributes.enriches_event_id') IS NULL
+ THEN turn_key ELSE coalesce((SELECT parent.turn_key FROM grouped parent
  WHERE parent.event_id=json_extract(grouped.envelope,'$.attributes.enriches_event_id')),
- turn_key) display_turn
+ turn_key) END display_turn
  FROM grouped
 )
 """.replace("{LANE}", EVENT_LANE)
+
+
+def _grouped_event_rows(db: sqlite3.Connection, trail_id: UUID) -> str:
+    general = db.execute(
+        "SELECT 1 FROM events WHERE trail_id=? AND (kind!='metric.reported' "
+        "OR coalesce(json_extract(envelope,'$.attributes.request_id'),'')!='' "
+        "OR json_extract(envelope,'$.attributes.enriches_event_id') IS NOT NULL "
+        "OR (json_extract(envelope,'$.source.type')='eva_sqlite' "
+        "AND coalesce(json_extract(envelope,'$.attributes.turn_id'),'')!='')) LIMIT 1",
+        (str(trail_id),),
+    ).fetchone()
+    return EVENT_GROUPS if general else METRIC_EVENT_GROUPS
 
 
 def canonical(value: JsonValue) -> bytes:
@@ -1302,15 +1322,17 @@ class Store:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         order = "timestamp,seq" if options.order == "time" else "seq"
         with self.connection() as db:
+            db.execute("BEGIN")
+            event_rows = _grouped_event_rows(db, trail_id) if options.turn else EVENT_ROWS
             total = db.execute(
-                EVENT_GROUPS + "SELECT count(*) FROM keyed" + where, [str(trail_id), *params]
+                event_rows + "SELECT count(*) FROM keyed" + where, [str(trail_id), *params]
             ).fetchone()[0]
             located: int | None = None
             if options.locate is not None:
                 if options.at:
                     raise ValueError("Choose an event ID or time jump, not both")
                 found = db.execute(
-                    EVENT_GROUPS
+                    event_rows
                     + "SELECT timestamp,seq FROM keyed"
                     + where
                     + (" AND " if where else " WHERE ")
@@ -1327,7 +1349,7 @@ class Store:
                         [found[0], found[0], found[1]] if options.order == "time" else [found[1]]
                     )
                     located = db.execute(
-                        EVENT_GROUPS
+                        event_rows
                         + "SELECT count(*) FROM keyed"
                         + where
                         + (" AND " if where else " WHERE ")
@@ -1340,12 +1362,12 @@ class Store:
                 assert target is not None
                 rank_where = where + (" AND " if where else " WHERE ") + "timestamp<?"
                 rank = db.execute(
-                    EVENT_GROUPS + "SELECT count(*) FROM keyed" + rank_where,
+                    event_rows + "SELECT count(*) FROM keyed" + rank_where,
                     [str(trail_id), *params, target.isoformat()],
                 ).fetchone()[0]
                 offset = (min(rank, max(0, total - 1)) // limit) * limit
             rows = db.execute(
-                EVENT_GROUPS
+                event_rows
                 + "SELECT envelope FROM keyed"
                 + where
                 + f" ORDER BY {order} LIMIT ? OFFSET ?",
@@ -1371,20 +1393,26 @@ class Store:
         clauses, params = event_conditions(options.model_copy(update={"turn": "", "at": ""}))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self.connection() as db:
-            total = db.execute(
-                EVENT_GROUPS + "SELECT count(DISTINCT display_turn) FROM keyed" + where,
-                [str(trail_id), *params],
-            ).fetchone()[0]
+            db.execute("BEGIN")
+            event_rows = _grouped_event_rows(db, trail_id)
             rows = db.execute(
-                EVENT_GROUPS + "SELECT display_turn turn_key,min(timestamp) started_at,"
+                event_rows + "SELECT display_turn turn_key,min(timestamp) started_at,"
                 "max(timestamp) ended_at,count(*) event_count,"
                 "sum(lane='input') input_count,sum(lane='model') model_count,"
-                "sum(lane='tool') tool_count,sum(lane='memory') memory_count "
+                "sum(lane='tool') tool_count,sum(lane='memory') memory_count,"
+                "count(*) OVER() total_groups "
                 "FROM keyed" + where + " GROUP BY display_turn ORDER BY started_at,turn_key "
                 "LIMIT ? OFFSET ?",
                 [str(trail_id), *params, limit, offset],
             ).fetchall()
-        return {"items": [dict(row) for row in rows], "total": total, "offset": offset}
+            total = rows[0]["total_groups"] if rows else db.execute(
+                event_rows + "SELECT count(DISTINCT display_turn) FROM keyed" + where,
+                [str(trail_id), *params],
+            ).fetchone()[0]
+        items = [dict(row) for row in rows]
+        for item in items:
+            item.pop("total_groups")
+        return {"items": items, "total": total, "offset": offset}
 
     def relationships(self, trail_id: UUID, event_ids: list[UUID] | None = None) -> list[JsonValue]:
         params = [str(trail_id), str(trail_id)]

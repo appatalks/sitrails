@@ -12,6 +12,7 @@ const state = {
   edges: [], selected: null, view: "timeline", history: [], groups: [], groupOffset: 0,
   groupTotal: 0, turn: "", listGeneration: 0, focusGeneration: 0, trailGeneration: 0,
   inspectGeneration: 0, contextAllTime: false, timer: null, settings: null, signature: "",
+  focusSignature: "", refreshPending: null, refreshAgain: false,
   section: "trails",
 };
 const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
@@ -293,9 +294,12 @@ function renderTurns() {
   $("turn-page-previous").disabled = state.groupOffset === 0;
   $("turn-page-next").disabled = state.groupOffset + 100 >= state.groupTotal;
 }
+function focusSignature(trail = state.trail, options = eventParams()) {
+  return JSON.stringify([trail, options, state.view, state.turn, state.eventOffset, state.groupOffset]);
+}
 async function loadFocus(extra = {}) {
   if (!state.trail) return;
-  const generation = ++state.focusGeneration, id = state.trail.trail_id;
+  const generation = ++state.focusGeneration, trail = state.trail, id = trail.trail_id;
   const options = eventParams();
   const groups = await api(`/api/trails/${id}/turns?${new URLSearchParams({...options, limit: 100, offset: state.groupOffset})}`);
   if (generation !== state.focusGeneration) return;
@@ -308,6 +312,7 @@ async function loadFocus(extra = {}) {
   state.events = page.items; state.eventTotal = page.total; state.eventOffset = page.offset;
   state.edges = page.items.length ? await api(`/api/trails/${id}/relationships?ids=${page.items.map((event) => event.event_id).join(",")}`) : [];
   if (generation !== state.focusGeneration) return;
+  state.focusSignature = focusSignature(trail, options);
   $("focus-description").textContent = state.contextAllTime ? "Context view: all times. Trail-list time filters are unchanged." : state.turn ? (state.turn.startsWith("sequence:") ? "Chronological display grouping — not proof of causation." : "Aligned by a source-reported request / turn identity.") : "Bounded chronological page. Choose a turn, activity type, error, or time to focus.";
   if (extra.locate && page.located_index === null) $("focus-description").textContent = "The linked event is outside these focus filters. Use Locate in the inspector to open its full context.";
   renderEvents();
@@ -415,10 +420,24 @@ async function inspect(event) {
 function scheduleRefresh() {
   if (state.timer) clearInterval(state.timer);
   state.timer = prefs().refresh_seconds ? setInterval(() => {
-    if (!document.hidden && !$("settings-dialog").open) refresh().catch((e) => error(e.message));
+    if (!document.hidden && !$("settings-dialog").open) return refresh(true).catch((e) => error(e.message));
   }, prefs().refresh_seconds * 1000) : null;
 }
-async function refresh() {
+function refresh(automatic = false) {
+  if (state.refreshPending) {
+    if (!automatic) state.refreshAgain = true;
+    return state.refreshPending;
+  }
+  state.refreshPending = (async () => {
+    do {
+      state.refreshAgain = false;
+      await refreshNow(automatic);
+      automatic = false;
+    } while (state.refreshAgain);
+  })().finally(() => {state.refreshPending = null;});
+  return state.refreshPending;
+}
+async function refreshNow(automatic) {
   if (state.section === "alerts") {
     await Promise.all([refreshStatus(), alerts.refresh()]); return;
   }
@@ -427,7 +446,11 @@ async function refresh() {
   }
   await Promise.all([refreshStatus(), refreshTrails(), refreshFacets()]);
   if (state.trail) {
-    state.trail = await api(`/api/trails/${state.trail.trail_id}`); renderTrail(); await loadFocus();
+    const id = state.trail.trail_id, generation = state.trailGeneration;
+    const trail = await api(`/api/trails/${id}`);
+    if (generation !== state.trailGeneration || state.trail?.trail_id !== id) return;
+    state.trail = trail; renderTrail();
+    if (!automatic || state.focusSignature !== focusSignature() || $("relative-window").value.trim()) await loadFocus();
   }
   error("");
 }

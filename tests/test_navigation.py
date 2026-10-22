@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -80,6 +81,12 @@ def test_event_paging_filters_locating_and_turns(settings):
     assert errors["total"] == 1 and errors["items"][0]["event_id"] == str(ids[77])
     turns = store.turns(trail, query)
     assert turns["total"] == 13
+    paged_turns = store.turns(trail, query, limit=2, offset=10)
+    assert paged_turns["total"] == 13
+    assert paged_turns["items"] == turns["items"][10:12]
+    assert store.turns(trail, query, limit=2, offset=100) == {
+        "items": [], "total": 13, "offset": 100,
+    }
     selected = store.events(
         trail,
         25,
@@ -102,6 +109,157 @@ def test_event_paging_filters_locating_and_turns(settings):
         ),
     )
     assert jumped["offset"] == 100
+
+
+def test_metrics_use_simple_groups_and_detect_new_conversation_events(settings, monkeypatch):
+    store = Store(settings.home)
+    trail = uuid4()
+    for index in range(30):
+        store.append(Event(
+            trail_id=trail, timestamp=ANCHOR + timedelta(seconds=index),
+            source=Source(type="copilot_otel", name="Metrics", instance="local"),
+            actor=Actor(type="system", name="Metrics"), kind="metric.reported",
+            subject=f"Metric {index}", status="error" if index == 5 else "ok",
+        ))
+    with monkeypatch.context() as patch:
+        patch.setattr("sitrails.storage.EVENT_GROUPS", "General grouping must not be used")
+        groups = store.turns(trail)
+        assert groups["total"] == 1
+        assert groups["items"][0]["turn_key"] == "sequence:0"
+        assert groups["items"][0]["event_count"] == 30
+        page = store.events(trail, 10, options=EventQuery(turn="sequence:0"))
+        assert page["total"] == 30 and len(page["items"]) == 10
+        filtered = store.turns(trail, EventQuery(q="Metric", lane="other", status="error"))
+        assert filtered["items"][0]["event_count"] == 1
+        assert store.turns(trail, EventQuery(lane="input"))["total"] == 0
+        assert store.turns(trail, offset=100)["total"] == 1
+        assert store.turns(uuid4()) == {"items": [], "total": 0, "offset": 0}
+    store.append(Event(
+        trail_id=trail, timestamp=ANCHOR + timedelta(minutes=1),
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Human"), kind="user.message", subject="New turn",
+    ))
+    assert store.turns(trail)["total"] == 2
+
+
+@pytest.mark.parametrize(
+    "source_type,attributes,expected",
+    [
+        ("fixture", {"request_id": "reported-request"}, "request:reported-request"),
+        ("eva_sqlite", {"turn_id": "reported-turn"}, "turn:reported-turn"),
+        ("fixture", {"enriches_event_id": str(uuid4())}, "sequence:0"),
+    ],
+)
+def test_metric_with_group_metadata_preserves_general_path(
+    settings, monkeypatch, source_type, attributes, expected
+):
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), source=Source(type=source_type, name="Metrics", instance="local"),
+        actor=Actor(type="system", name="Metrics"), kind="metric.reported",
+        subject="Metric with explicit request identity",
+        attributes=attributes,
+    )
+    store.append(event)
+    monkeypatch.setattr("sitrails.storage.METRIC_EVENT_GROUPS", "Simple grouping must not be used")
+    groups = store.turns(event.trail_id)
+    assert groups["items"][0]["turn_key"] == expected
+
+
+@pytest.mark.parametrize("method", ["events", "turns"])
+def test_metric_classification_and_page_share_read_snapshot(settings, monkeypatch, method):
+    from sitrails import storage
+
+    store = Store(settings.home)
+    trail = uuid4()
+    store.append(Event(
+        trail_id=trail, timestamp=ANCHOR,
+        source=Source(type="copilot_otel", name="Metrics", instance="local"),
+        actor=Actor(type="system", name="Metrics"), kind="metric.reported", subject="Metric",
+    ))
+    original = storage._grouped_event_rows
+
+    def concurrent_append(database, trail_id):
+        rows = original(database, trail_id)
+        store.append(Event(
+            trail_id=trail, timestamp=ANCHOR + timedelta(seconds=1),
+            source=Source(type="fixture", name="Fixture", instance="local"),
+            actor=Actor(type="human", name="Human"), kind="user.message", subject="New input",
+        ))
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_grouped_event_rows", concurrent_append)
+        result = (
+            store.events(trail, options=EventQuery(turn="sequence:0"))
+            if method == "events" else store.turns(trail)
+        )
+        assert result["total"] == 1
+        if method == "turns":
+            assert result["items"][0]["event_count"] == 1
+    assert store.turns(trail)["total"] == 2
+
+
+def test_turn_page_computes_groups_once(settings, monkeypatch):
+    store = Store(settings.home)
+    trail, _ = add_events(store, 20)
+    statements = []
+    with store.connection() as database:
+        database.set_trace_callback(statements.append)
+        monkeypatch.setattr(store, "connection", lambda: nullcontext(database))
+        assert store.turns(trail)["total"] == 2
+    assert sum(statement.lstrip().startswith("WITH base AS") for statement in statements) == 1
+
+
+def test_turn_groups_preserve_enrichment_parent(settings):
+    store = Store(settings.home)
+    trail, ids = add_events(store, 20)
+    enrichment = Event(
+        trail_id=trail,
+        timestamp=ANCHOR + timedelta(minutes=25),
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="system", name="Fixture"),
+        kind="capture.payload",
+        subject="Earlier turn payload",
+        attributes={"enriches_event_id": str(ids[0])},
+    )
+    store.append(enrichment, {"content": "Earlier input"})
+    groups = store.turns(trail, EventQuery(include_details=True))
+    assert groups["total"] == 2
+    assert groups["items"][0]["event_count"] == 11
+    page = store.events(
+        trail, options=EventQuery(turn=groups["items"][0]["turn_key"]),
+    )
+    assert page["total"] == 11
+    assert str(enrichment.event_id) in {event["event_id"] for event in page["items"]}
+
+
+def test_all_turns_pages_do_not_compute_turn_groups(settings, monkeypatch):
+    store = Store(settings.home)
+    trail, ids = add_events(store)
+    monkeypatch.setattr("sitrails.storage.EVENT_GROUPS", "Turn grouping must not be used")
+    page = store.events(trail, 25)
+    assert page["total"] == 130
+    assert page["items"][0]["event_id"] == str(ids[0])
+    errors = store.events(trail, 25, options=EventQuery(lane="tool", status="error"))
+    assert errors["total"] == 1
+    assert errors["items"][0]["event_id"] == str(ids[77])
+    located = store.events(trail, 25, options=EventQuery(order="time", locate=ids[77]))
+    assert located["located_index"] == 77 and located["offset"] == 75
+    jumped = store.events(
+        trail, 25,
+        options=EventQuery(order="time", at=(ANCHOR + timedelta(minutes=110)).isoformat()),
+    )
+    assert jumped["offset"] == 100
+    filtered = store.events(
+        trail, 25,
+        options=EventQuery(
+            q="Tool", lane="tool", include_details=False,
+            after=(ANCHOR + timedelta(minutes=76)).isoformat(),
+            before=(ANCHOR + timedelta(minutes=79)).isoformat(),
+        ),
+    )
+    assert filtered["total"] == 3
 
 
 def test_trail_window_matches_an_event_not_only_last_activity(settings):
