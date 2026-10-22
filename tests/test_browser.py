@@ -152,6 +152,101 @@ def test_gui_critical_path_and_xss(settings, request):
                 browser.close()
 
 
+def test_refresh_reuses_unchanged_focus_and_prevents_overlapping_requests(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from uuid import uuid4
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.models import Actor, Event, Source
+    from sitrails.storage import Store
+
+    store = Store(settings.home)
+    trail = uuid4()
+
+    def append_metric(subject):
+        store.append(Event(
+            trail_id=trail, source=Source(type="copilot_otel", name="Metrics", instance="local"),
+            actor=Actor(type="system", name="Metrics"), kind="metric.reported", subject=subject,
+        ))
+
+    append_metric("First metric")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                page.add_init_script("""(() => {
+                    const original = window.setInterval;
+                    window.setInterval = (callback, delay, ...args) => {
+                        if (delay === 5000) {
+                            window.refreshTick = () => callback(...args);
+                            return 2147483646;
+                        }
+                        return original(callback, delay, ...args);
+                    };
+                })()""")
+                failures = []
+                page.on("pageerror", lambda failure: failures.append(str(failure)))
+                page.goto(base)
+                page.locator(".trail-card").click()
+                expect(page.locator(".event-button")).to_have_count(1)
+                page.wait_for_load_state("networkidle")
+                focus_requests = []
+                page.on("request", lambda item: focus_requests.append(item.url)
+                        if f"/api/trails/{trail}/turns?" in item.url
+                        or f"/api/trails/{trail}/events?" in item.url else None)
+                page.evaluate("() => window.refreshTick()")
+                assert not focus_requests
+                append_metric("Second metric")
+                page.evaluate("() => window.refreshTick()")
+                expect(page.locator(".event-button")).to_have_count(2)
+                page.wait_for_load_state("networkidle")
+                assert len(focus_requests) == 2
+                with page.expect_response(lambda item: f"/api/trails/{trail}/events?" in item.url):
+                    page.locator("#refresh").click()
+                page.wait_for_load_state("networkidle")
+                page.evaluate("() => window.refreshTick()")
+                assert len(focus_requests) == 4
+
+                held = []
+                page.route("**/api/status", lambda route: held.append(route))
+                with page.expect_request("**/api/status"):
+                    page.evaluate("() => {void window.refreshTick();}")
+                page.evaluate("""() => {
+                    for (let index = 0; index < 4; index++) void window.refreshTick();
+                }""")
+                assert len(held) == 1
+                page.locator("#refresh").click()
+                held[0].continue_()
+                page.unroute("**/api/status")
+                page.evaluate("() => window.refreshTick()")
+                page.wait_for_load_state("networkidle")
+                assert len(focus_requests) == 6
+
+                page.locator("#relative-window").fill("-24h")
+                with page.expect_response(lambda item: f"/api/trails/{trail}/events?" in item.url):
+                    page.locator("#window-form").evaluate("form => form.requestSubmit()")
+                page.wait_for_load_state("networkidle")
+                count = len(focus_requests)
+                page.evaluate("() => window.refreshTick()")
+                assert len(focus_requests) == count + 2
+                page.route(
+                    "**/api/status",
+                    lambda route: route.fulfill(status=503, json={"detail": "Synthetic failure"}),
+                    times=1,
+                )
+                page.evaluate("() => window.refreshTick()")
+                expect(page.locator("#error")).to_have_text("Synthetic failure")
+                page.wait_for_load_state("networkidle")
+                page.evaluate("() => window.refreshTick()")
+                expect(page.locator("#error")).to_be_hidden()
+                assert not failures
+            finally:
+                browser.close()
+
+
 def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_path, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
