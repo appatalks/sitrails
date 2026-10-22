@@ -370,6 +370,7 @@ class Store:
                 ):
                     db.execute(f"DELETE FROM {table}")
                 db.execute("DELETE FROM sqlite_sequence WHERE name='events'")
+                db.execute("DELETE FROM preferences WHERE key LIKE 's3-forwarding:%'")
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
@@ -689,6 +690,16 @@ class Store:
                 (clean.timestamp.isoformat(), str(clean.trail_id)),
             )
         return clean
+
+    def forwarding_batch(self, after: int, limit: int = 100) -> list[tuple[int, Event]]:
+        if after < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid forwarding batch bounds")
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT seq,envelope FROM events WHERE seq>? ORDER BY seq LIMIT ?",
+                (after, limit),
+            ).fetchall()
+        return [(row["seq"], Event.model_validate_json(row["envelope"])) for row in rows]
 
     def source_checkpoint(self, source: str) -> dict[str, JsonValue] | None:
         with self.connection() as db:

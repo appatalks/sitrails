@@ -41,6 +41,7 @@ from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
+from sitrails.s3_forwarding import S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.updater import UpdateError, check_for_updates
@@ -97,6 +98,7 @@ def create_app(
     settings = settings or Settings.from_env()
     startup = startup or StartupManager(settings)
     store = Store(settings.home)
+    s3 = S3Forwarder.create(store, settings) if settings.s3_bucket else None
     monitoring = Monitoring(store)
     defaults = UserPreferences(
         capture_content=settings.capture_content,
@@ -225,10 +227,13 @@ def create_app(
         store.acquire()
         stop = asyncio.Event()
         watcher: asyncio.Task[None] | None = None
+        s3_watcher: asyncio.Task[None] | None = None
         try:
             await anyio.to_thread.run_sync(store.recover)
             await scan()
             watcher = asyncio.create_task(watch(stop))
+            if s3 is not None:
+                s3_watcher = asyncio.create_task(s3.watch(stop))
             yield
         finally:
             stop.set()
@@ -237,15 +242,23 @@ def create_app(
                     await watcher
             finally:
                 try:
-                    if lmstudio is not None:
-                        await lmstudio.close()
+                    if s3_watcher is not None:
+                        await s3_watcher
                 finally:
-                    if eva is not None:
-                        eva.close()
-                    if vscode_usage is not None:
-                        vscode_usage.close()
-                    await client.aclose()
-                    store.release()
+                    try:
+                        if s3 is not None:
+                            s3.close()
+                    finally:
+                        try:
+                            if lmstudio is not None:
+                                await lmstudio.close()
+                        finally:
+                            if eva is not None:
+                                eva.close()
+                            if vscode_usage is not None:
+                                vscode_usage.close()
+                            await client.aclose()
+                            store.release()
 
     app = FastAPI(
         title="Sitrails local API",
@@ -262,6 +275,7 @@ def create_app(
     app.state.eva = eva
     app.state.lmstudio = lmstudio
     app.state.vscode_usage = vscode_usage
+    app.state.s3_forwarder = s3
 
     app.add_middleware(LocalBoundary, port=settings.port)
 
@@ -313,6 +327,8 @@ def create_app(
             "degraded": degraded,
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
+            "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
+            if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},

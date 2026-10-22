@@ -1,5 +1,15 @@
 # Privacy and recording disclosure
 
+Optional S3 forwarding explicitly sends already-redacted, committed event
+envelopes and payloads to your configured AWS bucket. It is off unless
+`SITRAILS_S3_BUCKET` is set, and enabling it includes all retained history.
+This is user-directed export, not telemetry. Redaction is best-effort: remote
+copies can still contain sensitive content, including previously recorded
+bodies when current capture is metadata-only. AWS credentials use the SDK's
+standard credential chain and are not persisted in Sitrails settings. Local
+purge never deletes remote objects; bucket access, retention, and deletion are
+your responsibility. See [S3 forwarding](../readme-2.md#optional-s3-forwarding).
+
 Persisted by default: sanitized model input/output, tool definitions and declared
 tool calls, model identity, timing, HTTP status, supplied usage, evidence links.
 Not collected: filesystem, shell, MCP execution, hidden internal reasoning,

@@ -21,6 +21,9 @@ dependencies = [
 [project.scripts]
 sitrails = "sitrails.cli:main"
 
+[project.optional-dependencies]
+s3 = ["boto3>=1.35,<2"]
+
 [tool.hatch.version]
 path = "src/sitrails/__init__.py"
 
@@ -53,5 +56,5 @@ strict = true
 files = ["src/sitrails"]
 
 [[tool.mypy.overrides]]
-module = ["ijson"]
+module = ["ijson", "boto3", "botocore.config"]
 ignore_missing_imports = true

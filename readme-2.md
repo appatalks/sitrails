@@ -9,6 +9,7 @@ and developer guidance for Sitrails.
 
 - [Getting started](#quick-start-passive-copilot-capture)
 - [Optional model proxy](#optional-model-proxy)
+- [Optional S3 forwarding](#optional-s3-forwarding)
 - [Trails and inspection](#trails-and-inspection)
 - [Focused navigation](#focused-navigation-no-growing-page)
 - [Time windows](#time-windows)
@@ -30,6 +31,69 @@ capable of connecting future model, memory, tool, file, and artifact adapters.
 The proxy records model traffic and tool-call **declarations**. The passive
 collector records **session-reported** messages and tool activity, not independent
 proof of execution.
+
+## Optional S3 forwarding
+
+S3 forwarding is disabled by default. To send captured evidence to your own
+AWS S3 bucket, install the optional SDK and explicitly configure a destination:
+
+```sh
+uv sync --extra s3
+export SITRAILS_S3_BUCKET=my-private-evidence-bucket
+export SITRAILS_S3_PREFIX=sitrails/workstation-name
+export SITRAILS_S3_REGION=us-east-1
+uv run sitrails start
+```
+
+For a package installation, install `sitrails[s3]` instead of `sitrails`.
+The bucket must already exist. Use the AWS SDK's standard credential chain
+(for example an AWS profile selected with `AWS_PROFILE`, or a workload role).
+Sitrails does not store AWS credentials in its settings or captured evidence.
+S3 options are environment-only and require a recorder restart; the Settings UI
+does not configure them. Unset `SITRAILS_S3_BUCKET` and restart to disable uploads.
+No bucket creation or remote deletion is performed.
+
+**Enabling forwarding uploads all retained captured events, including history,
+not only events recorded after enabling it.** Every capture source goes through
+the same persisted-event reader: Copilot sessions, EVA, LM Studio, proxy, and
+OTLP trace/usage events. Only already-redacted, committed event envelopes and
+their integrity-checked payloads are uploaded. Metadata-only events have a null
+payload. Existing recorded bodies remain eligible even if new recording is now
+metadata-only. Redaction is best-effort; remote copies can contain sensitive data.
+
+Each object is JSON with `schema_version`, `event`, and `payload`, stored at:
+
+```text
+<prefix>/events/<trail-id>/<event-id>.json
+```
+
+The default prefix is `sitrails`; an empty prefix is permitted. This forwards
+captured event logging, not application diagnostic logs, raw source files,
+in-memory Agent Glass-only output, relationship tables, settings, or a restorable
+database backup.
+
+Uploads use TLS and request SSE-S3 (`AES256`) encryption. Grant only
+`s3:PutObject` for the selected bucket prefix. No bucket listing or read access
+is needed. Buckets requiring SSE-KMS rather than SSE-S3 are not supported by
+this version. Keep S3 Block Public Access enabled and configure bucket retention
+and lifecycle policies according to your requirements. Custom S3-compatible
+endpoints are not supported; SDK endpoint environment overrides are ignored.
+
+A separate background worker sends at most 100 events per batch, normally
+checking for new events every two seconds. Failures retry after 30 seconds and
+never block local capture. Successful uploads advance a durable local checkpoint
+per destination. Delivery is at least once: an interruption after upload can
+repeat a PUT, but the event key and content stay the same. Versioned buckets may
+retain duplicate versions. Changing bucket, prefix, or configured region starts
+a fresh backfill for that destination. A corrupt or missing payload pauses
+delivery at that event rather than silently skipping evidence.
+
+Run `sitrails status` or inspect `/api/status` for `s3_forwarding`, including
+`pending_events` and `last_error`. Errors expose only the exception class, not
+AWS exception text or captured content. Local recording health is separate from
+forwarding health. Shutdown finishes the current upload, leaving the rest on disk.
+Local purge resets forwarding checkpoints but **does not delete S3 objects**.
+Removing local evidence also removes any not-yet-forwarded backlog.
 
 ## Quick start: passive Copilot capture
 

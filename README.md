@@ -143,6 +143,8 @@ examples, privacy boundaries, and other local engines.
 ## Your data. Your workstation.
 
 Sitrails runs locally and redacts recognized secrets before storing evidence.
+Optional [S3 forwarding](readme-2.md#optional-s3-forwarding) exports captured
+evidence to your own bucket only when explicitly configured; it is off by default.
 Recording status and controls stay visible. Redaction is best-effort; recorded
 content can still be sensitive.
 
