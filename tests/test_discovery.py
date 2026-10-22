@@ -33,6 +33,32 @@ def sdk_directory(home, name):
     return source
 
 
+async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(
+    settings, discovery_home, monkeypatch
+):
+    monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
+    directory = discovery_home / ".config/Code/User/workspaceStorage/workspace/chatSessions"
+    directory.mkdir(parents=True)
+    for index in range(2):
+        document = native_document()
+        document["sessionId"] = f"coverage-session-{index}"
+        document["requests"][0]["message"]["text"] = "synthetic oversize " * 64
+        write_log(directory / f"{uuid4()}.jsonl", [{"kind": 0, "v": document}])
+    app = create_app(replace(settings, copilot_auto_discover=True, proxy_enabled=False))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            status = (await client.get("/api/status")).json()
+            assert status["recording"] is True
+            assert status["degraded"] is False
+            assert status["coverage_gaps"] == 2
+            assert status["copilot"]["coverage_gaps"] == 2
+            assert status["copilot"]["sources"][0]["coverage_gaps"] == 2
+            assert status["copilot"]["coverage_warnings"]
+            assert not status["copilot"]["errors"]
+
+
 def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_home):
     sdk = sdk_directory(discovery_home, "recent-sdk")
     native = discovery_home / ".config/Code - Insiders/User/workspaceStorage/workspace/chatSessions"

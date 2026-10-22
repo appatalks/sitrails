@@ -61,6 +61,21 @@ def test_config_defaults_and_endpoints(monkeypatch):
         Settings(home=Settings().home.parent)
 
 
+@pytest.mark.parametrize("limit", [1024, 16 * 1024 * 1024, 64 * 1024 * 1024])
+def test_otel_body_limit_configuration(monkeypatch, limit):
+    monkeypatch.setenv("SITRAILS_OTEL_MAX_BODY_BYTES", str(limit))
+    configured = Settings.from_env()
+    assert configured.otel_max_body_bytes == limit
+    assert configured.max_body_bytes == Settings().max_body_bytes
+
+
+@pytest.mark.parametrize("limit", [0, 1023, 64 * 1024 * 1024 + 1, "invalid"])
+def test_invalid_otel_body_limit_configuration(monkeypatch, limit):
+    monkeypatch.setenv("SITRAILS_OTEL_MAX_BODY_BYTES", str(limit))
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+
 def test_redaction_structured_strings_and_reasoning():
     canaries = [
         "synthetic-password",

@@ -157,6 +157,25 @@ tool schemas, arguments, and results. Content is redacted before storage, but
 may still contain sensitive code or personal data. `--metadata-only` prevents
 message and tool content from being persisted; metrics remain metadata.
 
+OTLP exports have a separate 16 MiB batch limit because one export can contain
+multiple spans and their content. Set `SITRAILS_OTEL_MAX_BODY_BYTES` to change
+it within 1 KiB to 64 MiB, then restart Sitrails. The model/proxy body limit
+remains separate. Oversized exports are rejected in full with HTTP 413;
+receipt counters do not prove complete capture. Check `/api/status` for each
+receiver's effective limit and rejected-batch diagnostics. Rejected content
+is not retained for replay.
+
+Saved native Copilot sessions have separate streaming limits: 2 MiB per encoded
+JSON string, a 4 MiB parser byte budget per request, and 20,000 request nodes.
+New native gap events report `limit_diagnostics` with the limit kind, threshold,
+and observed size/count; the byte budget is a parser accounting measure, not the
+source file's exact size. Content is omitted for the affected request while
+metadata and a gap event remain. Existing gap records without measurements are
+not rewritten. Watched-source omissions appear as **Recording with coverage
+gaps**, separately from current read/parse/storage errors that degrade recording.
+The coverage count describes watched checkpoints, not all historical gap events;
+removing a source does not delete its recorded evidence.
+
 This is span-level delivery, not token-by-token streaming. The exporter reports
 reasoning-token counts when available but does not guarantee raw visible
 thinking text. Sitrails separates explicitly typed reasoning parts only when
@@ -580,7 +599,8 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_UPSTREAM` | unset | Set a fixed upstream base URL to enable the optional proxy |
 | `SITRAILS_PORT` | `8000` | Loopback listener |
 | `SITRAILS_HOME` | `~/.sitrails` | Private database and objects |
-| `SITRAILS_MAX_BODY_BYTES` | `2097152` | Request limit and response capture limit |
+| `SITRAILS_MAX_BODY_BYTES` | `2097152` | Model/proxy request limit and response capture limit |
+| `SITRAILS_OTEL_MAX_BODY_BYTES` | `16777216` | OTLP trace/metric export batch limit; 1 KiB to 64 MiB |
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |
 | `SITRAILS_MAX_CONCURRENT` | `16` | Maximum simultaneous proxy calls |
 | `SITRAILS_CAPTURE_CONTENT` | `true` | Set `false` for metadata-only capture |

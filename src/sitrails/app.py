@@ -187,7 +187,7 @@ def create_app(
         CopilotOTelCollector(
             store,
             preferences.capture_content,
-            settings.max_body_bytes,
+            settings.otel_max_body_bytes,
             preferences.capture_copilot_reasoning,
             on_trace_update=agent_glass.sync_copilot,
         )
@@ -195,7 +195,7 @@ def create_app(
         else None
     )
     otel_metrics = (
-        CopilotOTelMetricsCollector(store, settings.max_body_bytes)
+        CopilotOTelMetricsCollector(store, settings.otel_max_body_bytes)
         if settings.otel_enabled
         else None
     )
@@ -311,6 +311,7 @@ def create_app(
             "recording": enabled and not degraded,
             "paused": not enabled,
             "degraded": degraded,
+            "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
@@ -329,6 +330,7 @@ def create_app(
             "capture_content": preferences.capture_content,
             "capture_copilot_reasoning": preferences.capture_copilot_reasoning,
             "max_body_bytes": settings.max_body_bytes,
+            "otel_max_body_bytes": settings.otel_max_body_bytes,
             "otel_enabled": settings.otel_enabled,
             "observing": observing,
             "not_observing": [
@@ -350,6 +352,7 @@ def create_app(
                 "upstream": settings.upstream,
                 "port": settings.port,
                 "max_body_bytes": settings.max_body_bytes,
+                "otel_max_body_bytes": settings.otel_max_body_bytes,
             },
             "notice": (
                 "Disabling capture does not delete stored evidence. "
@@ -750,10 +753,10 @@ def create_app(
         async def otel_traces(request: Request) -> Response:
             body = bytearray()
             async for chunk in request.stream():
-                body.extend(chunk)
-                if len(body) > settings.max_body_bytes:
+                if len(body) + len(chunk) > settings.otel_max_body_bytes:
                     otel.record_rejection("OTLP request exceeds the configured body limit")
                     raise HTTPException(413, "OTLP request exceeds the configured body limit")
+                body.extend(chunk)
             try:
                 await anyio.to_thread.run_sync(
                     partial(
@@ -775,10 +778,10 @@ def create_app(
         async def otel_metric_export(request: Request) -> Response:
             body = bytearray()
             async for chunk in request.stream():
-                body.extend(chunk)
-                if len(body) > settings.max_body_bytes:
+                if len(body) + len(chunk) > settings.otel_max_body_bytes:
                     otel_metrics.record_rejection("OTLP request exceeds the configured body limit")
                     raise HTTPException(413, "OTLP request exceeds the configured body limit")
+                body.extend(chunk)
             try:
                 await anyio.to_thread.run_sync(
                     partial(

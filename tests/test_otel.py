@@ -187,6 +187,89 @@ async def post_metrics(app, body, content_type="application/json"):
             )
 
 
+@pytest.mark.parametrize("signal", ["traces", "metrics"])
+async def test_otlp_batch_limit_is_independent_of_model_body_limit(settings, signal):
+    configured = replace(settings, otel_enabled=True)
+    app = create_app(configured)
+    request = trace_request() if signal == "traces" else metrics_request()
+    body = json.dumps(request).encode()
+    body += b" " * (configured.max_body_bytes + 1 - len(body))
+    post = post_traces if signal == "traces" else post_metrics
+    response = await post(app, body)
+    assert response.status_code == 200
+    assert app.state.store.trails()["total"] > 0
+    assert configured.max_body_bytes == 2 * 1024 * 1024
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "application/x-protobuf"])
+async def test_otlp_large_multi_span_content_is_captured(settings, content_type):
+    configured = replace(settings, otel_enabled=True)
+    app = create_app(configured)
+    request = trace_request()
+    spans = request["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    content = "synthetic context " * 65536
+    messages = json.dumps([{"role": "system", "content": content}])
+    for item in spans[:2]:
+        item["attributes"] = [
+            attribute for attribute in item["attributes"]
+            if attribute["key"] != "gen_ai.input.messages"
+        ]
+        item["attributes"].append(attr("gen_ai.input.messages", messages))
+    if content_type == "application/x-protobuf":
+        for item in spans:
+            for key in ("traceId", "spanId", "parentSpanId"):
+                if key in item:
+                    item[key] = base64.b64encode(bytes.fromhex(item[key])).decode()
+    body = (
+        json.dumps(request).encode()
+        if content_type == "application/json"
+        else ParseDict(request, ExportTraceServiceRequest()).SerializeToString()
+    )
+    assert configured.max_body_bytes < len(body) < configured.otel_max_body_bytes
+    response = await post_traces(app, body, content_type)
+    assert response.status_code == 200
+    exported = app.state.store.export(UUID(hex=TRACE_ID))
+    inputs = [event for event in exported["events"] if event["kind"] == "model.request"]
+    assert len(inputs) == 2
+    assert content in json.dumps(exported)
+
+
+@pytest.mark.parametrize("signal", ["traces", "metrics"])
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_otlp_batch_limit_boundary_and_diagnostics(settings, signal, extra, streamed):
+    configured = replace(settings, otel_enabled=True, otel_max_body_bytes=8192)
+    app = create_app(configured)
+    request = trace_request() if signal == "traces" else metrics_request()
+    body = json.dumps(request).encode()
+    body += b" " * (configured.otel_max_body_bytes + extra - len(body))
+
+    async def chunks():
+        for offset in range(0, len(body), 4096):
+            yield body[offset:offset + 4096]
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            response = await client.post(
+                f"/v1/{signal}",
+                content=chunks() if streamed else body,
+                headers={"content-type": "application/json"},
+            )
+            assert response.status_code == (413 if extra else 200)
+            status = (await client.get("/api/status")).json()
+            assert status["max_body_bytes"] == configured.max_body_bytes
+            assert status["otel_max_body_bytes"] == configured.otel_max_body_bytes
+            assert status["otel"][signal]["max_body_bytes"] == configured.otel_max_body_bytes
+            assert status["otel"][signal]["rejected_batches"] == extra
+            assert status["otel"][signal]["received_batches"] == 1 - extra
+            fixed = (await client.get("/api/settings")).json()["fixed"]
+            assert fixed["otel_max_body_bytes"] == configured.otel_max_body_bytes
+    assert (app.state.store.trails()["total"] > 0) is (extra == 0)
+
+
 @pytest.mark.asyncio
 async def test_otlp_receiver_explicitly_disabled(settings):
     app = create_app(settings)
@@ -395,7 +478,7 @@ async def test_agent_glass_does_not_create_empty_otel_sessions(settings):
 
 @pytest.mark.asyncio
 async def test_otlp_rejects_oversize_and_invalid_payload(settings):
-    configured = replace(settings, otel_enabled=True, max_body_bytes=1024)
+    configured = replace(settings, otel_enabled=True, otel_max_body_bytes=1024)
     app = create_app(configured)
     too_large = await post_traces(app, b" " * 1025)
     assert too_large.status_code == 413
@@ -429,7 +512,7 @@ async def test_otlp_rejects_invalid_token_counters_without_persisting(settings, 
 
 
 async def test_otlp_rejections_are_visible_without_payload_or_secret_content(settings):
-    app = create_app(replace(settings, otel_enabled=True, max_body_bytes=1024))
+    app = create_app(replace(settings, otel_enabled=True, otel_max_body_bytes=1024))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),

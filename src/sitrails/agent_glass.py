@@ -562,7 +562,7 @@ class AgentGlass:
 
         active = {turn_requests[turn_id] for turn_id in open_turns if turn_id in turn_requests}
         previous = self.copilot_active.get(batch.trail_id, set())
-        changed = active | previous
+        changed = set(request_order) | previous
         if not changed:
             return
 
@@ -607,10 +607,12 @@ class AgentGlass:
             snapshot_key = (batch.trail_id, request_id)
             if self.copilot_snapshots.get(snapshot_key) != signature:
                 self._append(session, "copilot_snapshot", clean)
-            if request_id in active:
-                self.copilot_snapshots[snapshot_key] = signature
-            else:
-                self.copilot_snapshots.pop(snapshot_key, None)
+            self.copilot_snapshots[snapshot_key] = signature
+
+        retained_requests = set(request_order)
+        for snapshot_key in list(self.copilot_snapshots):
+            if snapshot_key[0] == batch.trail_id and snapshot_key[1] not in retained_requests:
+                self.copilot_snapshots.pop(snapshot_key)
 
         if active:
             self.copilot_active[batch.trail_id] = active

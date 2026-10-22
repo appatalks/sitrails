@@ -43,6 +43,7 @@ class Settings:
     upstream: str = "http://127.0.0.1:1234/v1"
     port: int = 8000
     max_body_bytes: int = 2 * 1024 * 1024
+    otel_max_body_bytes: int = 16 * 1024 * 1024
     timeout_seconds: float = 120
     max_concurrent: int = 16
     capture_content: bool = True
@@ -63,6 +64,8 @@ class Settings:
             raise ValueError("LM Studio port must be valid and different from the recorder port")
         if not 1024 <= self.max_body_bytes <= 64 * 1024 * 1024:
             raise ValueError("Body limit must be between 1 KiB and 64 MiB")
+        if not 1024 <= self.otel_max_body_bytes <= 64 * 1024 * 1024:
+            raise ValueError("OTLP body limit must be between 1 KiB and 64 MiB")
         if not 1 <= self.timeout_seconds <= 3600:
             raise ValueError("Timeout must be between 1 and 3600 seconds")
         if not 1 <= self.max_concurrent <= 256:
@@ -122,6 +125,9 @@ class Settings:
         try:
             port = int(os.getenv("SITRAILS_PORT", "8000"))
             body_limit = int(os.getenv("SITRAILS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
+            otel_body_limit = int(
+                os.getenv("SITRAILS_OTEL_MAX_BODY_BYTES", str(16 * 1024 * 1024))
+            )
             timeout = float(os.getenv("SITRAILS_TIMEOUT_SECONDS", "120"))
             concurrent = int(os.getenv("SITRAILS_MAX_CONCURRENT", "16"))
             lmstudio_port = int(os.getenv("SITRAILS_LMSTUDIO_PORT", "1234"))
@@ -132,6 +138,7 @@ class Settings:
             upstream=os.getenv("SITRAILS_UPSTREAM", "http://127.0.0.1:1234/v1"),
             port=port,
             max_body_bytes=body_limit,
+            otel_max_body_bytes=otel_body_limit,
             timeout_seconds=timeout,
             max_concurrent=concurrent,
             capture_content=capture == "true",
