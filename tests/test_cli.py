@@ -30,10 +30,16 @@ def test_bare_command_starts_recorder(settings, monkeypatch, capsys):
     app = object()
     started = {}
     monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
-    monkeypatch.setattr("sitrails.app.create_app", lambda configured: app)
-    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda target, **kwargs: started.update(
-        target=target, **kwargs
-    ))
+    monkeypatch.setattr("sitrails.runtime.create_app", lambda configured, **kwargs: app)
+
+    class Server:
+        def __init__(self, config):
+            started.update(target=config.app, host=config.host, port=config.port)
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
     monkeypatch.setattr(sys, "argv", ["sitrails"])
 
     main()
@@ -63,8 +69,18 @@ def test_cli_otel_default_and_explicit_opt_out(
     if environment is not None:
         monkeypatch.setenv("SITRAILS_OTEL_ENABLED", environment)
     configured = []
-    monkeypatch.setattr("sitrails.app.create_app", lambda value: configured.append(value))
-    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "sitrails.runtime.create_app", lambda value, **kwargs: configured.append(value)
+    )
+
+    class Server:
+        def __init__(self, config):
+            pass
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
     monkeypatch.setattr(sys, "argv", ["sitrails", *arguments])
     main()
     assert configured[0].otel_enabled is expected

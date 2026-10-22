@@ -9,7 +9,7 @@ from test_copilot import sdk_records, write_log
 
 from sitrails.collector import CopilotCollector
 from sitrails.models import Actor, Event, Source, TrailImport, now
-from sitrails.storage import Store
+from sitrails.storage import SCHEMA_VERSION, Store
 from sitrails.vscode_usage import VSCodeUsageCollector
 
 
@@ -90,7 +90,7 @@ def test_purge_epoch_does_not_reimport_old_sdk_archive(settings, tmp_path):
 def test_auxiliary_resume_tables_do_not_upgrade_core_schema(settings):
     store = Store(settings.home)
     with store.connection() as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert db.execute(
             "SELECT count(*) FROM sqlite_master WHERE name IN ('source_cursors','sdk_records')"
         ).fetchone()[0] == 2

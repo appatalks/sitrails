@@ -200,7 +200,24 @@ def test_explicit_source_overrides_automatic_discovery(settings, discovery_home)
     assert app.state.collector.disclosure()["mode"] == "explicit"
 
 
-def test_default_cli_start_needs_no_source_argument(settings, discovery_home, monkeypatch, capsys):
+@pytest.fixture
+def cli_apps(monkeypatch):
+    apps = []
+
+    class Server:
+        def __init__(self, config):
+            apps.append(config.app)
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
+    return apps
+
+
+def test_default_cli_start_needs_no_source_argument(
+    settings, discovery_home, monkeypatch, capsys, cli_apps
+):
     from sitrails.cli import main
 
     monkeypatch.setenv("SITRAILS_HOME", str(settings.home))
@@ -212,8 +229,7 @@ def test_default_cli_start_needs_no_source_argument(settings, discovery_home, mo
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr("sys.argv", ["sitrails", "start", "--metadata-only"])
-    apps = []
-    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda app, **kwargs: apps.append(app))
+    apps = cli_apps
     main()
     assert isinstance(apps[0].state.collector, AutomaticCopilotCollector)
     assert not apps[0].state.recorder.settings.proxy_enabled
@@ -226,6 +242,7 @@ def test_explicit_proxy_cli_preserves_proxy_only_workflow(
     discovery_home,
     monkeypatch,
     capsys,
+    cli_apps,
 ):
     from sitrails.cli import main
 
@@ -240,8 +257,7 @@ def test_explicit_proxy_cli_preserves_proxy_only_workflow(
             "--no-discovery",
         ],
     )
-    apps = []
-    monkeypatch.setattr("sitrails.cli.uvicorn.run", lambda app, **kwargs: apps.append(app))
+    apps = cli_apps
     main()
     assert apps[0].state.collector is None
     assert apps[0].state.recorder.settings.proxy_enabled

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sqlite3
 import sys
 import webbrowser
@@ -11,10 +12,10 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
-import uvicorn
 
 from sitrails import __version__
 from sitrails.config import Settings
+from sitrails.startup import load_startup
 from sitrails.storage import SCHEMA_VERSION
 from sitrails.updater import UpdateError, update
 
@@ -198,6 +199,7 @@ def main() -> None:
             from sitrails.storage import Store
 
             home = args.home.expanduser() if args.home else settings.home
+            home = load_startup(home / "startup.json", replace(settings, home=home)).home
             result = Store(home).purge_evidence()
             print(json.dumps(result))
             print("Settings preserved. Recording will not re-import pre-purge evidence.")
@@ -220,43 +222,35 @@ def main() -> None:
                 eva_enabled=False if args.no_eva else settings.eva_enabled,
                 lmstudio_enabled=False if args.no_lmstudio else settings.lmstudio_enabled,
             )
-            from sitrails.app import create_app
+            from sitrails.runtime import run_recorder
 
             logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
             logging.getLogger("sitrails").setLevel(logging.INFO)
-            print(f"Sitrails: http://127.0.0.1:{settings.port} (Ctrl-C to stop)", flush=True)
-            print(
-                f"Local OTLP/HTTP receiver enabled at http://127.0.0.1:{settings.port} "
-                "(VS Code export must be configured separately)."
-                if settings.otel_enabled
-                else "Local OTLP/HTTP receiver disabled.",
-                flush=True,
-            )
-            if settings.copilot_sessions is not None:
-                print(
-                    "Read-only Copilot collection enabled; client routing is unchanged.", flush=True
-                )
-            elif settings.copilot_auto_discover:
-                print(
-                    "Automatically discovering active Copilot sessions; "
-                    "client routing is unchanged.",
-                    flush=True,
-                )
-            print(
-                "Body capture enabled (redacted, best-effort)."
-                if settings.capture_content
-                else "Metadata-only capture; conversation and tool bodies are not persisted.",
-                flush=True,
-            )
-            uvicorn.run(
-                create_app(settings),
-                host="127.0.0.1",
-                port=settings.port,
-                access_log=False,
-                proxy_headers=False,
-                limit_concurrency=settings.max_concurrent * 4,
-            )
+            restricted = {
+                "capture_content": args.metadata_only or (
+                    os.getenv("SITRAILS_CAPTURE_CONTENT", "").lower() == "false"
+                ),
+                "proxy_enabled": args.passive_only or (
+                    os.getenv("SITRAILS_PROXY_ENABLED", "").lower() == "false"
+                ),
+                "otel_enabled": args.otel is False or (args.otel is None and (
+                    os.getenv("SITRAILS_OTEL_ENABLED", "").lower() == "false"
+                )),
+                "copilot_auto_discover": args.no_discovery or (
+                    os.getenv("SITRAILS_COPILOT_AUTO_DISCOVER", "").lower() == "false"
+                ),
+                "eva_enabled": args.no_eva or (
+                    os.getenv("SITRAILS_CAPTURE_EVA", "").lower() == "false"
+                ),
+                "lmstudio_enabled": args.no_lmstudio or (
+                    os.getenv("SITRAILS_CAPTURE_LMSTUDIO", "").lower() == "false"
+                ),
+            }
+            run_recorder(settings, {key: False for key, disabled in restricted.items() if disabled})
             return
+        settings = load_startup(settings.home / "startup.json", settings)
+        if args.port is not None:
+            settings = replace(settings, port=args.port)
         base = f"http://127.0.0.1:{settings.port}"
         if args.command == "open":
             if not webbrowser.open(base):

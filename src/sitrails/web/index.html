@@ -7,6 +7,7 @@
   <title>Sitrails · AI provenance</title>
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/agent-glass.css">
+  <link rel="stylesheet" href="/assets/alerts.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body data-section="trails">
@@ -16,6 +17,7 @@
     <button id="nav-trails" class="nav active" type="button">⌁ <span>Trails</span></button>
     <button id="nav-agent-glass" class="nav" type="button" disabled>◉ <span>Agent Glass</span></button>
     <button id="nav-monitoring" class="nav" type="button" disabled>◷ <span>Monitoring</span></button>
+    <button id="nav-alerts" class="nav" type="button" disabled>! <span>Alerts</span></button>
     <button id="nav-settings" class="nav" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" disabled>⚙ <span>Settings</span></button>
     <div class="sidebar-bottom">
       <span class="local-dot"></span> Local-first. Yours only.
@@ -26,7 +28,7 @@
     <header class="topbar">
       <span>Workspace <span class="slash">/</span> <strong>Activity</strong></span>
       <span id="content-mode" class="mini-label"></span>
-      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option></select>
+      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option><option value="alerts">Alerts</option></select>
       <button id="settings-open" class="button secondary" type="button">Settings</button>
       <details class="recording-panel">
         <summary><span id="recording-dot" class="dot offline"></span><span id="recording">Connecting</span><span class="chevron">⌄</span></summary>
@@ -145,6 +147,57 @@
         <div id="inspector-content" class="muted inspector-placeholder">Select an event to inspect the source, payload, and provenance.</div>
       </aside>
     </section>
+    <section id="alerts-section" aria-label="Threat alerts" data-view="findings" hidden>
+      <div class="alerts-heading"><h2>Threat alerts</h2><button id="alerts-refresh" class="button secondary" type="button" title="Refresh alerts" aria-label="Refresh alerts">&#8635;</button></div>
+      <div class="alerts-view-tabs" role="tablist" aria-label="Alerts workspace"><button id="alerts-view-findings" role="tab" aria-selected="true" aria-controls="alerts-findings" type="button">Alerts</button><button id="alerts-view-rules" role="tab" aria-selected="false" aria-controls="alert-rules-panel" type="button">Rules</button></div>
+      <div class="alerts-layout">
+      <div id="alerts-findings">
+      <div id="alerts-error" role="alert" hidden></div>
+      <p id="alerts-coverage" role="status"></p>
+      <p id="alerts-notice"></p>
+      <div class="alerts-controls">
+        <label>Severity<select id="alerts-severity"><option value="">All severities</option><option value="high">High</option><option value="medium">Medium</option></select></label>
+        <label>Category<select id="alerts-category"><option value="">All categories</option><option value="sensitive_access">Sensitive access</option><option value="exfiltration">Potential exfiltration</option><option value="execution">Risky execution</option></select></label>
+        <label>Status<select id="alerts-status"><option value="open">Open</option><option value="">All statuses</option><option value="acknowledged">Acknowledged</option><option value="resolved">Resolved</option><option value="suppressed">Suppressed</option></select></label>
+        <label>Source<select id="alerts-source"><option value="">All sources</option></select></label>
+      </div>
+      <div id="alerts-list"></div>
+      <div class="alerts-pagination"><button id="alerts-previous" class="button secondary" type="button" aria-label="Previous alerts" disabled>&#8592;</button><span id="alerts-range"></span><button id="alerts-next" class="button secondary" type="button" aria-label="Next alerts" disabled>&#8594;</button></div>
+      </div>
+      <aside id="alert-rules-panel" aria-label="Alert rules">
+        <header class="rules-heading"><div><h3>Alert rules</h3><span id="rules-count"></span></div><div class="rule-actions"><button id="rule-new" class="button secondary rule-icon" type="button" title="New rule" aria-label="New rule">+</button><button id="rules-import" class="button secondary rule-icon" type="button" title="Import rules" aria-label="Import rules">&#8593;</button><button id="rules-export" class="button secondary rule-icon" type="button" title="Export custom rules" aria-label="Export custom rules" disabled>&#8595;</button></div></header>
+        <div id="rules-error" role="alert" hidden></div>
+        <div id="rules-list"></div>
+      </aside>
+      </div>
+    </section>
+    <dialog id="rule-editor-dialog" aria-labelledby="rule-editor-title">
+      <form id="rule-editor-form">
+        <h2 id="rule-editor-title">New rule</h2><div id="rule-editor-error" role="alert" hidden></div>
+        <div class="rule-editor-fields">
+          <label>Rule ID<input id="rule-id" required pattern="custom-[a-z0-9][a-z0-9-]{0,63}" maxlength="71"></label>
+          <label>Name<input id="rule-name" required maxlength="120"></label>
+          <label class="rule-wide">Description<textarea id="rule-description" required maxlength="1000" rows="2"></textarea></label>
+          <label>Severity<select id="rule-severity"><option value="medium">Medium</option><option value="high">High</option></select></label>
+          <label>Category<select id="rule-category"><option value="execution">Risky execution</option><option value="sensitive_access">Sensitive access</option><option value="exfiltration">Potential exfiltration</option></select></label>
+        </div>
+        <label class="rule-enabled-label"><input id="rule-enabled" type="checkbox" checked> Enabled</label>
+        <h3>All conditions must match</h3><div id="rule-conditions"></div>
+        <button id="rule-add-condition" class="button secondary" type="button">+ Add condition</button>
+        <div class="rule-dialog-actions"><button id="rule-editor-cancel" class="button secondary" type="button">Cancel</button><button id="rule-save" class="button" type="submit">Save rule</button></div>
+      </form>
+    </dialog>
+    <dialog id="rule-import-dialog" aria-labelledby="rule-import-title">
+      <h2 id="rule-import-title">Import rules</h2>
+      <label class="rule-file-label">Rule bundle<input id="rule-import-file" type="file" accept=".json,application/json"></label>
+      <div id="rule-import-error" role="alert" hidden></div><div id="rule-import-preview"></div>
+      <div class="rule-dialog-actions"><button id="rule-import-cancel" class="button secondary" type="button">Cancel</button><button id="rule-import-confirm" class="button" type="button" disabled>Import rules</button></div>
+    </dialog>
+    <dialog id="rule-delete-dialog" aria-labelledby="rule-delete-title">
+      <h2 id="rule-delete-title">Delete custom rule?</h2><p id="rule-delete-name"></p><p>Existing findings and review decisions will be retained.</p>
+      <div id="rule-delete-error" role="alert" hidden></div>
+      <div class="rule-dialog-actions"><button id="rule-delete-cancel" class="button secondary" type="button">Cancel</button><button id="rule-delete-confirm" class="button" type="button">Delete rule</button></div>
+    </dialog>
     <section id="monitoring-section" aria-label="Usage monitoring" hidden>
       <div class="monitor-heading"><div><div class="eyebrow">MODEL ACTIVITY AND RESOURCE USE</div><h2>Usage monitoring</h2><p>Recorded usage, transparent coverage, estimated—not billed—costs.</p></div><button id="pricing-open" class="button secondary" type="button">Pricing &amp; overrides</button></div>
       <div class="monitor-controls"><label>Capture source<select id="monitor-source"><option value="">All sources</option></select></label><label>Trend buckets<select id="monitor-bucket"><option value="auto">Automatic</option><option value="hour">Hourly</option><option value="day">Daily</option><option value="week">Weekly</option><option value="month">Monthly</option></select></label><label>Chart measure<select id="monitor-measure"><option value="responses">Recorded responses</option><option value="tokens">Reported tokens</option><option value="cost">Estimated USD</option></select></label><button id="monitor-refresh" class="button secondary" type="button">Refresh</button></div>
@@ -207,7 +260,7 @@
         <p>Captures only supported, persisted Copilot thinking parts from native session files or SDK events. It is sensitive and stored in Trails when payload capture is enabled; hidden internal reasoning is never inferred.</p>
         <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>
         <label><input id="setting-lmstudio" type="checkbox"> Observe LM Studio diagnostics / endpoint availability</label>
-        <p>Disabling recording does not delete existing evidence. Startup privacy restrictions cannot be overridden here. Model proxy routing, paths, ports, and size limits are configured at startup.</p>
+        <p>Disabling recording does not delete existing evidence. Recording preferences apply immediately; service configuration below applies after restart.</p>
         <p id="settings-fixed"></p>
       </fieldset>
       <fieldset><legend>Updates</legend>
@@ -219,6 +272,41 @@
       <div id="settings-error" role="alert" hidden></div>
       <button id="settings-save" class="button" type="submit">Save settings</button>
     </form>
+    <form id="startup-form">
+      <fieldset><legend>Service configuration · apply on restart</legend>
+        <p id="startup-status" role="status"></p><p id="startup-locks"></p>
+        <div class="startup-grid">
+          <label>Recorder port<input id="startup-port" type="number" min="1" max="65535" required></label>
+          <label>LM Studio port<input id="startup-lmstudio_port" type="number" min="1" max="65535" required></label>
+          <label class="startup-wide">Upstream base URL<input id="startup-upstream" type="url" maxlength="1000" required></label>
+          <label class="startup-wide">Data directory<input id="startup-home" maxlength="1000" required></label>
+          <label class="startup-wide">Copilot session directory (blank for automatic discovery)<input id="startup-copilot_sessions" maxlength="1000"></label>
+          <label class="startup-wide">EVA database path<input id="startup-eva_db" maxlength="1000" required></label>
+          <label>Payload limit (bytes)<input id="startup-max_body_bytes" type="number" min="1024" max="67108864" required></label>
+          <label>Upstream timeout (seconds)<input id="startup-timeout_seconds" type="number" min="1" max="3600" step="any" required></label>
+          <label>Maximum proxy concurrency<input id="startup-max_concurrent" type="number" min="1" max="256" required></label>
+        </div>
+        <div class="startup-toggles">
+          <label><input id="startup-proxy_enabled" type="checkbox"> Enable model proxy</label>
+          <label><input id="startup-otel_enabled" type="checkbox"> Enable local OTLP receiver</label>
+          <label><input id="startup-capture_content" type="checkbox"> Allow redacted payload capture</label>
+          <label><input id="startup-copilot_auto_discover" type="checkbox"> Allow automatic Copilot discovery</label>
+          <label><input id="startup-eva_enabled" type="checkbox"> Allow EVA capture</label>
+          <label><input id="startup-lmstudio_enabled" type="checkbox"> Allow LM Studio capture</label>
+        </div>
+        <p>Changing the recorder port also requires updating client and OTLP exporter addresses. Data-directory changes start a separate store in a new empty directory; existing evidence is not moved. Source permissions do not automatically enable saved recording preferences.</p>
+        <p id="startup-config-path"></p>
+        <p id="startup-manual" hidden>This launch does not support in-app restart. Saved changes apply when relaunched with sitrails start.</p>
+        <div id="startup-error" role="alert" hidden></div>
+        <div class="startup-actions"><button id="startup-save" class="button" type="submit">Save startup changes</button><button id="startup-discard" class="button secondary" type="button" disabled>Discard pending changes</button><button id="startup-restart" class="button secondary" type="button" disabled>Restart recorder</button></div>
+        <a id="startup-reconnect" class="button secondary" hidden>Open restarted recorder</a>
+      </fieldset>
+    </form>
+  </dialog>
+  <dialog id="restart-confirm-dialog" aria-labelledby="restart-confirm-title">
+    <h2 id="restart-confirm-title">Restart recorder?</h2><p>The recorder will briefly stop accepting traffic. Active proxy calls must finish first.</p>
+    <ul id="restart-changes"></ul><p id="restart-next-url"></p><div id="restart-error" role="alert" hidden></div>
+    <div class="startup-actions"><button id="restart-cancel" class="button secondary" type="button">Cancel</button><button id="restart-confirm" class="button" type="button">Restart now</button></div>
   </dialog>
   <dialog id="pricing-dialog" aria-labelledby="pricing-title">
     <div class="settings-heading"><h2 id="pricing-title">Pricing and local overrides</h2><button id="pricing-close" class="button secondary" type="button">Close</button></div>

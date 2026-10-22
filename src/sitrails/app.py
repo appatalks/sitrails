@@ -15,6 +15,7 @@ import anyio
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import JsonValue, ValidationError
+from starlette.background import BackgroundTask
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -26,6 +27,9 @@ from sitrails.config import Settings
 from sitrails.eva import EvaCollector
 from sitrails.lmstudio import LMStudioCollector
 from sitrails.models import (
+    AlertQuery,
+    AlertReview,
+    AlertRuleBundle,
     EventQuery,
     MonitoringQuery,
     PricingOverrides,
@@ -37,6 +41,7 @@ from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
+from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
@@ -87,8 +92,10 @@ class LocalBoundary:
 def create_app(
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    startup: StartupManager | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    startup = startup or StartupManager(settings)
     store = Store(settings.home)
     monitoring = Monitoring(store)
     defaults = UserPreferences(
@@ -204,6 +211,7 @@ def create_app(
                 await anyio.to_thread.run_sync(eva.scan)
             if lmstudio is not None:
                 await lmstudio.tick()
+            await anyio.to_thread.run_sync(store.scan_threats)
 
     async def watch(stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -350,11 +358,46 @@ def create_app(
                 "Disabling capture does not delete stored evidence. "
                 "CLI privacy restrictions take precedence."
             ),
+            "startup": startup.report(),
         }
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, JsonValue]:
         return settings_response()
+
+    @app.put("/api/startup-settings")
+    async def update_startup_settings(request: Request) -> dict[str, JsonValue]:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 16384:
+                raise HTTPException(413, "Startup settings exceed 16 KiB")
+        try:
+            desired = StartupSettings.model_validate(parse_json(bytes(body)))
+            await anyio.to_thread.run_sync(partial(startup.save, desired))
+        except (ValueError, RecursionError):
+            raise HTTPException(
+                422, "Invalid startup settings or launch restriction; check paths, ports, "
+                "upstream URL and limits"
+            ) from None
+        return startup.report()
+
+    @app.post("/api/restart")
+    async def restart_recorder() -> Response:
+        async with collector_lock:
+            if recorder.active:
+                raise HTTPException(
+                    409, "Wait for active proxy requests to finish before restarting"
+                )
+            try:
+                next_url = startup.prepare_restart()
+            except (ValueError, OSError) as exc:
+                raise HTTPException(409, str(exc)) from None
+            recorder.configuration_transition = True
+            return JSONResponse(
+                {"restarting": True, "url": next_url},
+                background=BackgroundTask(startup.restart) if startup.restart else None,
+            )
 
     @app.post("/api/updates/check")
     async def check_updates() -> dict[str, JsonValue]:
@@ -363,6 +406,67 @@ def create_app(
         except UpdateError as exc:
             logging.getLogger("sitrails").warning("Update check failed: %s", exc)
             raise HTTPException(502, str(exc)) from None
+
+    @app.get("/api/alert-rules")
+    async def alert_rules() -> dict[str, JsonValue]:
+        return await anyio.to_thread.run_sync(store.alert_rules)
+
+    async def read_rule_bundle(request: Request) -> AlertRuleBundle:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 131072:
+                raise HTTPException(413, "Rule imports are limited to 128 KiB")
+        try:
+            return AlertRuleBundle.model_validate(parse_json(bytes(body)))
+        except (ValueError, RecursionError):
+            raise HTTPException(
+                422, "Invalid rule bundle: check schema, IDs and conditions"
+            ) from None
+
+    async def save_rules(request: Request, rule_id: str | None = None) -> dict[str, JsonValue]:
+        bundle = await read_rule_bundle(request)
+        try:
+            await anyio.to_thread.run_sync(partial(store.save_alert_rules, bundle, rule_id))
+        except KeyError:
+            raise HTTPException(404, "Custom rule not found") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return await anyio.to_thread.run_sync(store.alert_rules)
+
+    @app.post("/api/alert-rules")
+    async def import_alert_rules(request: Request) -> dict[str, JsonValue]:
+        return await save_rules(request)
+
+    @app.put("/api/alert-rules/{rule_id}")
+    async def edit_alert_rule(rule_id: str, request: Request) -> dict[str, JsonValue]:
+        return await save_rules(request, rule_id)
+
+    @app.delete("/api/alert-rules/{rule_id}")
+    async def delete_alert_rule(rule_id: str) -> dict[str, JsonValue]:
+        try:
+            await anyio.to_thread.run_sync(partial(store.delete_alert_rule, rule_id))
+        except KeyError:
+            raise HTTPException(404, "Custom rule not found") from None
+        return {"deleted": True}
+
+    @app.get("/api/alerts")
+    async def alerts_report(
+        options: Annotated[AlertQuery, Depends()],
+    ) -> dict[str, JsonValue]:
+        try:
+            await anyio.to_thread.run_sync(store.scan_threats)
+            return await anyio.to_thread.run_sync(partial(store.threat_alerts, options))
+        except ValueError:
+            raise HTTPException(422, "Invalid alert time window") from None
+
+    @app.put("/api/alerts/{alert_id}")
+    async def review_alert(alert_id: UUID, review: AlertReview) -> dict[str, JsonValue]:
+        try:
+            await anyio.to_thread.run_sync(partial(store.review_alert, alert_id, review.action))
+        except KeyError:
+            raise HTTPException(404, "Alert not found") from None
+        return {"updated": True}
 
     @app.get("/api/monitoring")
     async def monitoring_report(
@@ -400,6 +504,8 @@ def create_app(
     @app.put("/api/settings")
     async def update_settings(request: Request) -> dict[str, JsonValue]:
         nonlocal preferences, collector, eva, lmstudio, vscode_usage
+        if startup.restarting:
+            raise HTTPException(409, "Restart is in progress; retry after reconnecting")
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -744,10 +850,14 @@ def create_app(
         if name not in {
             "agent-glass.css",
             "agent-glass.js",
+            "alerts.css",
+            "alerts.js",
+            "alert-rules.js",
             "app.js",
             "style.css",
             "monitoring.js",
             "workspace.js",
+            "startup-settings.js",
         }:
             raise HTTPException(404, "Asset not found")
         return FileResponse(

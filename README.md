@@ -39,6 +39,16 @@ inspect, and connect over time.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
   top bar, including a manual check for newer releases.
+- **Review potential threats.** The Alerts view flags sensitive-file references,
+  potential credential-file uploads, and download-to-shell commands in recorded
+  tool arguments. Findings link to their supporting evidence and can be reviewed
+  or suppressed for one rule in one Trail. Local rules do not block actions or
+  prove malicious intent; missing evidence and scan coverage remain visible.
+  A right-side rule library lists built-ins and custom rules. Create text-match
+  rules, preview and import JSON bundles, export your custom rules, or edit and
+  disable them. On mobile, open the Rules tab.
+  See the [alert filters and custom rules guide](docs/ALERT_RULES.md) for a
+  step-by-step walkthrough, examples, and an importable rule bundle.
 
 ## Start with the tools you use
 
@@ -141,7 +151,7 @@ Read the [privacy guide](docs/PRIVACY.md) and
 
 ## Built in the open
 
-Sitrails is an **early v0.3 release**. Contributions, bug reports, and feedback
+Sitrails is an **early v0.4 release**. Contributions, bug reports, and feedback
 are welcome.
 
 [Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)

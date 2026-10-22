@@ -397,11 +397,34 @@ default timeline/activity-columns view, default relative window, and recording
 detail visibility. Payload recording and passive Copilot/EVA/LM Studio collectors
 can also be enabled/disabled. Existing evidence is never deleted by these switches.
 
-Startup privacy restrictions take precedence: a recorder started metadata-only
-cannot enable payloads through the GUI, and CLI-disabled collectors stay disabled.
 Capture-policy changes wait for idle proxy activity and close/drain subscriptions
-before replacing collectors. Routing, paths, ports, size limits, and privileged
-interception are not editable here; they require explicit startup configuration.
+before replacing collectors. Existing evidence is retained.
+
+**Service configuration** edits the upstream URL, recorder and LM Studio ports,
+data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture
+source permissions. **Save startup changes** persists a pending configuration;
+it does not change the running recorder. **Discard pending changes** restores the
+active configuration. **Restart recorder** shows a confirmation with the changes,
+gracefully stops collectors and the listener, and reconnects the browser. Active
+proxy requests block restart; retry when they finish. Embedded launches without
+managed restart display manual restart guidance instead.
+
+Explicit privacy restrictions still take precedence: `--metadata-only`,
+`--passive-only`, `--no-otel`, `--no-discovery`, `--no-eva`, `--no-lmstudio`, and
+explicitly false matching environment options cannot be enabled through the GUI.
+Relaunch without those restrictions to unlock them. Source permissions do not
+automatically enable previously disabled recording preferences.
+
+Configuration is written atomically with private permissions to `startup.json`
+inside the original launch data directory. Subsequent `sitrails start` launches
+using that directory load saved settings ahead of ordinary CLI/environment
+defaults, while explicit privacy restrictions remain enforced. Keep using that
+original launch directory even after changing the storage location. To return to
+CLI/environment-only configuration, stop Sitrails and remove that configuration
+file. Changing the data directory requires a new empty directory and starts a
+separate store; it does not migrate evidence. Changing the recorder port requires
+updating client and OTLP exporter addresses. Public binding, permissive CORS, and
+privileged interception remain unavailable.
 
 ### Monitoring
 

@@ -169,6 +169,62 @@ class UserPreferences(StrictModel):
         return value
 
 
+class AlertQuery(StrictModel):
+    severity: Literal["", "medium", "high"] = ""
+    category: Literal["", "sensitive_access", "exfiltration", "execution"] = ""
+    status: Literal["", "open", "acknowledged", "resolved", "suppressed"] = ""
+    source: str = Field(default="", max_length=100)
+    after: str = Field(default="", max_length=100)
+    before: str = Field(default="", max_length=100)
+    limit: int = Field(default=50, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=1000000)
+
+
+class AlertReview(StrictModel):
+    action: Literal["open", "acknowledged", "resolved", "suppress", "unsuppress"]
+
+
+class RuleCondition(StrictModel):
+    field: Literal["command", "path", "tool"]
+    operator: Literal["contains_any", "contains_all"] = "contains_any"
+    values: list[str] = Field(min_length=1, max_length=20)
+
+    @field_validator("values")
+    @classmethod
+    def valid_values(cls, values: list[str]) -> list[str]:
+        if any(not value.strip() or len(value) > 200 for value in values):
+            raise ValueError("Each match value must contain 1-200 nonblank characters")
+        return values
+
+
+class AlertRule(StrictModel):
+    id: str = Field(pattern=r"^custom-[a-z0-9][a-z0-9-]{0,63}$")
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=1000)
+    category: Literal["sensitive_access", "exfiltration", "execution"] = "execution"
+    severity: Literal["medium", "high"] = "medium"
+    enabled: bool = Field(default=True, strict=True)
+    conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+
+    @field_validator("name", "description")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Rule text must not be blank")
+        return value
+
+
+class AlertRuleBundle(StrictModel):
+    schema_version: Literal[1] = 1
+    rules: list[AlertRule] = Field(max_length=100)
+
+    @model_validator(mode="after")
+    def unique_ids(self) -> AlertRuleBundle:
+        if len({rule.id for rule in self.rules}) != len(self.rules):
+            raise ValueError("Rule IDs must be unique")
+        return self
+
+
 class MonitoringQuery(StrictModel):
     after: str = Field(default="", max_length=100)
     before: str = Field(default="", max_length=100)
