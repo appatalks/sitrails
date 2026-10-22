@@ -38,6 +38,22 @@ def test_startup_rejects_symlink(settings, tmp_path):
     assert target.read_text() == "unchanged"
 
 
+def test_s3_startup_roundtrip_and_legacy_configuration(settings):
+    path = settings.home / "startup.json"
+    configured = replace(
+        settings, s3_bucket="audit-test-bucket", s3_prefix="audit/workstation",
+        s3_region="us-east-1", s3_profile="audit",
+    )
+    desired = StartupSettings.from_settings(configured)
+    save_startup(path, desired, settings)
+    assert load_startup(path, settings) == configured
+    legacy = desired.model_dump(exclude={"s3_bucket", "s3_prefix", "s3_region", "s3_profile"})
+    assert StartupSettings.model_validate(legacy).apply(configured) == configured
+    with pytest.raises(ValueError, match="bucket"):
+        save_startup(path, desired.model_copy(update={"s3_bucket": "s3://invalid"}), settings)
+    assert load_startup(path, settings) == configured
+
+
 async def test_startup_api_pending_validation_and_restart(settings):
     import httpx
 
@@ -60,6 +76,17 @@ async def test_startup_api_pending_validation_and_restart(settings):
         assert saved.json()["restart_required"]
         assert saved.json()["active"]["max_body_bytes"] == settings.max_body_bytes
         assert saved.json()["pending"]["max_body_bytes"] == 4096
+        forwarding = {
+            **options, "s3_bucket": "audit-test-bucket", "s3_prefix": "audit/test",
+            "s3_region": "us-east-1", "s3_profile": "audit",
+        }
+        forwarded = await client.put("/api/startup-settings", json=forwarding)
+        assert forwarded.status_code == 200
+        assert forwarded.json()["pending"]["s3_bucket"] == "audit-test-bucket"
+        assert forwarded.json()["active"]["s3_bucket"] == ""
+        assert (await client.put("/api/startup-settings", json={
+            **forwarding, "s3_bucket": "s3://invalid",
+        })).status_code == 422
         invalid = {**options, "upstream": "http://example.invalid"}
         assert (await client.put("/api/startup-settings", json=invalid)).status_code == 422
         assert (await client.put("/api/startup-settings", json={
@@ -104,6 +131,7 @@ def test_managed_restart_reloads_configuration(settings, monkeypatch):
             if len(launched) == 1:
                 desired = StartupSettings.from_settings(replace(
                     managers[-1].active, max_body_bytes=4096,
+                    s3_bucket="audit-test-bucket", s3_region="us-east-1", s3_profile="audit",
                 ))
                 managers[-1].save(desired)
                 managers[-1].prepare_restart()
@@ -115,6 +143,8 @@ def test_managed_restart_reloads_configuration(settings, monkeypatch):
     run_recorder(settings, {"capture_content": False})
     assert len(launched) == 2
     assert launched[1].max_body_bytes == 4096
+    assert launched[1].s3_bucket == "audit-test-bucket"
+    assert launched[1].s3_profile == "audit"
     assert not launched[1].capture_content
 
 
@@ -164,15 +194,25 @@ def test_cli_purge_follows_saved_storage_location(settings, tmp_path, monkeypatc
     assert purged == [destination]
 
 
-def test_startup_settings_browser(settings, request, tmp_path):
+def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from dataclasses import replace
+    from unittest.mock import Mock
 
     from network import serve
     from playwright.sync_api import expect, sync_playwright
 
     from sitrails.app import create_app
+
+    vault = {}
+    backend = Mock()
+    backend.get_password.side_effect = lambda service, username: vault.get(username)
+    backend.set_password.side_effect = (
+        lambda service, username, value: vault.update({username: value})
+    )
+    backend.delete_password.side_effect = lambda service, username: vault.pop(username)
+    monkeypatch.setattr("sitrails.s3_credentials.native_backend", lambda: backend)
 
     def factory(port):
         configured = replace(settings, port=port, capture_content=False)
@@ -191,10 +231,44 @@ def test_startup_settings_browser(settings, request, tmp_path):
                 page.locator("#settings-open").click()
                 expect(page.locator("#startup-capture_content")).to_be_disabled()
                 expect(page.locator("#startup-restart")).to_be_disabled()
+                expect(page.locator("#s3-keyring-status")).to_have_text(
+                    "No credentials stored in the system keyring."
+                )
+                for credential_id in (
+                    "s3-access-key-id", "s3-secret-access-key", "s3-session-token",
+                ):
+                    expect(page.locator(f"#{credential_id}")).to_have_attribute("type", "password")
+                page.locator("#s3-access-key-id").fill("synthetic-browser-id")
+                page.locator("#s3-secret-access-key").fill("synthetic-browser-secret")
+                page.locator("#s3-session-token").fill("synthetic-browser-token")
+                page.locator("#s3-credentials-save").click()
+                expect(page.locator("#s3-keyring-status")).to_have_text(
+                    "Credentials stored in the system keyring."
+                )
+                expect(page.locator("#s3-secret-access-key")).to_have_value("")
+                expect(page.locator("#s3-access-key-id")).to_have_value("")
+                expect(page.locator("#s3-session-token")).to_have_value("")
+                expect(page.locator("#startup-restart")).to_be_enabled()
+                assert "synthetic-browser-secret" not in page.request.get(
+                    base + "/api/settings"
+                ).text()
+                assert "synthetic-browser-secret" not in page.evaluate(
+                    "JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"
+                )
+                expect(page.locator("#forwarding-status")).to_have_text("Forwarding is disabled.")
+                page.locator("#startup-s3_bucket").fill("audit-test-bucket")
+                page.locator("#startup-s3_prefix").fill("audit/test")
+                page.locator("#startup-s3_region").fill("us-east-1")
+                page.locator("#startup-s3_profile").fill("audit")
+                page.locator("#startup-s3_use_keyring").check()
                 page.locator("#startup-max_body_bytes").fill("4096")
                 page.locator("#startup-save").click()
+                expect(page.locator("#startup-save")).to_be_enabled()
                 expect(page.locator("#startup-status")).to_contain_text("pending a restart")
                 expect(page.locator("#startup-restart")).to_be_enabled()
+                assert page.request.get(base + "/api/settings").json()["startup"][
+                    "pending"
+                ]["s3_bucket"] == "audit-test-bucket"
                 page.locator("#startup-restart").click()
                 expect(page.locator("#restart-changes")).to_contain_text("max_body_bytes")
                 app.state.recorder.active = 1
@@ -203,7 +277,9 @@ def test_startup_settings_browser(settings, request, tmp_path):
                 app.state.recorder.active = 0
                 page.locator("#restart-cancel").click()
                 page.locator("#startup-discard").click()
-                expect(page.locator("#startup-status")).to_contain_text("No pending")
+                expect(page.locator("#startup-status")).to_contain_text("pending a restart")
+                expect(page.locator("#startup-s3_bucket")).to_have_value("")
+                expect(page.locator("#startup-s3_use_keyring")).not_to_be_checked()
                 expect(page.locator("#startup-max_body_bytes")).to_have_value(
                     str(settings.max_body_bytes)
                 )
@@ -217,6 +293,15 @@ def test_startup_settings_browser(settings, request, tmp_path):
                     "element => element.scrollWidth <= element.clientWidth + 1"
                 )
                 page.screenshot(path=str(tmp_path / "startup-mobile.png"), full_page=True)
+                page.once("dialog", lambda dialog: dialog.accept())
+                page.locator("#s3-credentials-remove").click()
+                expect(page.locator("#s3-keyring-status")).to_have_text(
+                    "No credentials stored in the system keyring."
+                )
+                assert not vault
+                page.locator("#s3-secret-access-key").fill("discard-on-close")
+                page.locator("#settings-close").click()
+                expect(page.locator("#s3-secret-access-key")).to_have_value("")
                 assert not failures
             finally:
                 browser.close()

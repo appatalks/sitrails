@@ -41,6 +41,7 @@ from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
+from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
 from sitrails.s3_forwarding import S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
@@ -397,6 +398,43 @@ def create_app(
                 "upstream URL and limits"
             ) from None
         return startup.report()
+
+    credential_store = S3CredentialStore(settings.home)
+
+    @app.get("/api/s3-credentials")
+    async def s3_credentials_status() -> dict[str, bool]:
+        return await anyio.to_thread.run_sync(credential_store.report)
+
+    @app.put("/api/s3-credentials")
+    async def save_s3_credentials(request: Request) -> dict[str, bool]:
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "Credentials require application/json")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 16384:
+                raise HTTPException(413, "Credential request exceeds 16 KiB")
+        try:
+            credentials = S3Credentials.model_validate(parse_json(bytes(body)))
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid AWS credential fields") from None
+        finally:
+            body.clear()
+        try:
+            await anyio.to_thread.run_sync(partial(credential_store.save, credentials))
+        except KeyringUnavailable:
+            raise HTTPException(503, "System keyring is unavailable or locked") from None
+        startup.credentials_changed = True
+        return {"available": True, "stored": True}
+
+    @app.delete("/api/s3-credentials")
+    async def remove_s3_credentials() -> dict[str, bool]:
+        try:
+            await anyio.to_thread.run_sync(credential_store.remove)
+        except KeyringUnavailable:
+            raise HTTPException(503, "System keyring is unavailable or locked") from None
+        startup.credentials_changed = True
+        return {"available": True, "stored": False}
 
     @app.post("/api/restart")
     async def restart_recorder() -> Response:

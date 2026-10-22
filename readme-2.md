@@ -49,8 +49,32 @@ For a package installation, install `sitrails[s3]` instead of `sitrails`.
 The bucket must already exist. Use the AWS SDK's standard credential chain
 (for example an AWS profile selected with `AWS_PROFILE`, or a workload role).
 Sitrails does not store AWS credentials in its settings or captured evidence.
-S3 options are environment-only and require a recorder restart; the Settings UI
-does not configure them. Unset `SITRAILS_S3_BUCKET` and restart to disable uploads.
+Alternatively, open **Settings > Audit-log forwarding** to configure the bucket,
+object prefix, AWS region, and an optional local AWS profile name. Save startup
+changes and restart the recorder to apply them. Leave the bucket blank, save,
+and restart to disable uploads. Saved startup settings take precedence over the
+environment defaults. The optional S3 SDK must be installed before enabling forwarding.
+
+For in-app credentials, select **Use system-keyring credentials** and enter the
+access key ID, secret access key, and optional temporary session token in the
+masked fields. **Save / replace credentials** stores them in the native OS
+keyring, separately from startup settings and captured evidence. Save the startup
+configuration and restart the recorder to apply the selection. Credential-only
+replacements and removals also require a restart because a running S3 client can
+retain credentials in memory. **Remove credentials** does not revoke them at AWS.
+
+Supported native backends are Linux Secret Service, macOS Keychain, and Windows
+Credential Manager. Linux requires a running, unlocked Secret Service such as
+GNOME Keyring; headless sessions may not have one. Unavailable or locked keyrings
+and non-native backends are refused, with no plaintext fallback. Keyring mode
+never falls back to AWS profiles or environment credentials. Leave it unchecked
+to keep using the AWS SDK credential chain. AWS SSO or temporary credentials are
+preferred; temporary credentials entered here must be replaced when they expire.
+Keyring entries are scoped to the current data directory; changing directories
+requires entering credentials again. Secrets are never returned by the API or
+saved to browser storage. They exist transiently in browser/server memory and
+travel only over the loopback connection; the workstation and local processes
+remain trusted.
 No bucket creation or remote deletion is performed.
 
 **Enabling forwarding uploads all retained captured events, including history,

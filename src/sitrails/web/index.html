@@ -273,6 +273,28 @@
       <button id="settings-save" class="button" type="submit">Save settings</button>
     </form>
     <form id="startup-form">
+      <fieldset><legend>Audit-log forwarding</legend>
+        <p id="forwarding-status" role="status"></p>
+        <div class="startup-grid">
+          <label class="startup-wide">AWS S3 bucket (blank disables forwarding)<input id="startup-s3_bucket" maxlength="63" placeholder="my-private-audit-bucket" autocomplete="off"></label>
+          <label>Object prefix<input id="startup-s3_prefix" maxlength="800" placeholder="sitrails/workstation"></label>
+          <label>AWS region<input id="startup-s3_region" maxlength="100" placeholder="us-east-1"></label>
+          <label class="startup-wide">AWS profile (blank uses default credentials)<input id="startup-s3_profile" maxlength="200" placeholder="default" autocomplete="off"></label>
+        </div>
+        <label><input id="startup-s3_use_keyring" type="checkbox"> Use system-keyring credentials instead of an AWS profile</label>
+        <p id="s3-keyring-status" role="status" aria-live="polite"></p>
+        <div class="startup-grid">
+          <label class="startup-wide">Access key ID<input id="s3-access-key-id" type="password" autocomplete="off" maxlength="256" spellcheck="false"></label>
+          <label class="startup-wide">Secret access key<input id="s3-secret-access-key" type="password" autocomplete="new-password" maxlength="4096" spellcheck="false"></label>
+          <label class="startup-wide">Session token (optional)<input id="s3-session-token" type="password" autocomplete="off" maxlength="8192" spellcheck="false"></label>
+        </div>
+        <div class="startup-actions"><button id="s3-credentials-save" class="button secondary" type="button" disabled>Save / replace credentials</button><button id="s3-credentials-remove" class="button secondary" type="button" disabled>Remove credentials</button></div>
+        <div id="s3-credentials-error" role="alert" hidden></div>
+        <p>Credentials are stored only in the native system keyring for this data directory, never in startup settings. There is no plaintext fallback. Credential changes require a recorder restart; removing them does not revoke keys at AWS.</p>
+        <p>Enabling forwarding uploads all retained captured events, including history and stored payloads, to AWS S3. Redaction is best-effort; remote copies can contain sensitive data. AWS charges may apply.</p>
+        <p>Requires the optional S3 SDK, an existing private bucket, and AWS credentials with s3:PutObject permission. Uploads request SSE-S3 encryption.</p>
+        <p>Changes apply after saving startup changes and restarting the recorder.</p>
+      </fieldset>
       <fieldset><legend>Service configuration · apply on restart</legend>
         <p id="startup-status" role="status"></p><p id="startup-locks"></p>
         <div class="startup-grid">

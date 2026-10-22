@@ -30,6 +30,11 @@ class StartupSettings(StrictModel):
     eva_db: str = Field(min_length=1, max_length=1000)
     lmstudio_enabled: bool = Field(strict=True)
     lmstudio_port: int = Field(ge=1, le=65535, strict=True)
+    s3_bucket: str = Field(default="", max_length=63)
+    s3_prefix: str = Field(default="sitrails", max_length=800)
+    s3_region: str = Field(default="", max_length=100)
+    s3_profile: str = Field(default="", max_length=200)
+    s3_use_keyring: bool = Field(default=False, strict=True)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> StartupSettings:
@@ -50,6 +55,10 @@ class StartupSettings(StrictModel):
             copilot_auto_discover=self.copilot_auto_discover,
             eva_enabled=self.eva_enabled, eva_db=Path(self.eva_db).expanduser(),
             lmstudio_enabled=self.lmstudio_enabled, lmstudio_port=self.lmstudio_port,
+            **{
+                key: getattr(self, key) if key in self.model_fields_set else getattr(base, key)
+                for key in ("s3_bucket", "s3_prefix", "s3_region", "s3_profile", "s3_use_keyring")
+            },
         )
 
 
@@ -94,6 +103,7 @@ class StartupManager:
         self.locked = locked or {}
         self.restart: Callable[[], None] | None = None
         self.restarting = False
+        self.credentials_changed = False
 
     def pending(self) -> Settings:
         saved = load_startup(self.path, self.active)
@@ -108,7 +118,9 @@ class StartupManager:
         active = StartupSettings.from_settings(self.active).model_dump(mode="json")
         desired = StartupSettings.from_settings(pending).model_dump(mode="json")
         return {
-            "active": active, "pending": desired, "restart_required": active != desired,
+            "active": active, "pending": desired,
+            "restart_required": active != desired or self.credentials_changed,
+            "credentials_changed": self.credentials_changed,
             "restart_supported": self.restart is not None, "restarting": self.restarting,
             "locked": list(self.locked), "config_path": str(self.path),
             "next_url": f"http://127.0.0.1:{pending.port}",

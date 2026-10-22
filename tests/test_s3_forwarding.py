@@ -28,6 +28,128 @@ class FakeS3:
         pass
 
 
+def test_system_keyring_storage_and_failure(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
+
+    backend = Mock()
+    backend.get_password.return_value = None
+    monkeypatch.setattr("sitrails.s3_credentials.native_backend", lambda: backend)
+    vault = S3CredentialStore(settings.home)
+    credentials = S3Credentials(access_key_id="fixture-id", secret_access_key="fixture-secret")
+    assert "fixture-secret" not in repr(credentials)
+    assert vault.report() == {"available": True, "stored": False}
+    vault.save(credentials)
+    backend.get_password.return_value = backend.set_password.call_args.args[2]
+    assert vault.load() == credentials
+    assert vault.report() == {"available": True, "stored": True}
+    vault.remove()
+    backend.delete_password.assert_called_once_with(vault.service, vault.username)
+    backend.get_password.side_effect = RuntimeError("fixture-secret")
+    assert vault.report() == {"available": False, "stored": False}
+    with pytest.raises(KeyringUnavailable, match="unavailable or locked") as failure:
+        vault.load()
+    assert "fixture-secret" not in str(failure.value)
+
+
+async def test_keyring_credentials_api(client, monkeypatch):
+    from unittest.mock import Mock
+
+    backend = Mock()
+    backend.get_password.return_value = None
+    monkeypatch.setattr("sitrails.s3_credentials.native_backend", lambda: backend)
+    http, _ = client
+    secret = "synthetic-api-secret"
+    body = {"access_key_id": "fixture-id", "secret_access_key": secret}
+    response = await http.put("/api/s3-credentials", json=body)
+    assert response.status_code == 200
+    assert response.json() == {"available": True, "stored": True}
+    assert response.headers["cache-control"] == "no-store"
+    assert secret not in response.text
+    assert secret not in (await http.get("/api/settings")).text
+    assert (await http.get("/api/settings")).json()["startup"]["credentials_changed"]
+    assert (await http.get("/api/settings")).json()["startup"]["restart_required"]
+    assert (await http.put("/api/s3-credentials", json={**body, "unexpected": secret})).json() == {
+        "detail": "Invalid AWS credential fields",
+    }
+    assert (await http.put("/api/s3-credentials", json=body, headers={
+        "origin": "https://example.invalid",
+    })).status_code == 403
+    assert (await http.put("/api/s3-credentials", content=b"x" * 16385, headers={
+        "content-type": "application/json",
+    })).status_code == 413
+    assert (await http.delete("/api/s3-credentials")).status_code == 200
+    backend.set_password.side_effect = RuntimeError(secret)
+    failed = await http.put("/api/s3-credentials", json=body)
+    assert failed.status_code == 503
+    assert secret not in failed.text
+
+
+def test_keyring_credentials_do_not_fall_back(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    boto3 = pytest.importorskip("boto3")
+    from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
+
+    factory = Mock()
+    monkeypatch.setattr(boto3, "Session", factory)
+    monkeypatch.setattr(S3CredentialStore, "load", lambda self: None)
+    forwarder = S3Forwarder(
+        Store(settings.home), replace(
+            settings, s3_bucket="test-bucket", s3_use_keyring=True, s3_profile="ignored-profile",
+        ),
+    )
+    with pytest.raises(KeyringUnavailable):
+        forwarder.connect()
+    factory.assert_not_called()
+    credentials = S3Credentials(
+        access_key_id="fixture-id", secret_access_key="fixture-secret",
+        session_token="fixture-token",
+    )
+    monkeypatch.setattr(S3CredentialStore, "load", lambda self: credentials)
+    forwarder.connect()
+    factory.assert_called_once_with(
+        aws_access_key_id="fixture-id", aws_secret_access_key="fixture-secret",
+        aws_session_token="fixture-token",
+    )
+
+
+def test_plaintext_keyring_backend_is_rejected(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    keyring = pytest.importorskip("keyring")
+    from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
+
+    backend = Mock()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    vault = S3CredentialStore(settings.home)
+    credentials = S3Credentials(access_key_id="fixture-id", secret_access_key="fixture-secret")
+    with pytest.raises(KeyringUnavailable):
+        vault.save(credentials)
+    backend.set_password.assert_not_called()
+
+
+def test_locked_linux_keyring_is_rejected_without_prompt(monkeypatch):
+    from unittest.mock import Mock
+
+    keyring = pytest.importorskip("keyring")
+    secretstorage = pytest.importorskip("secretstorage")
+    from sitrails.s3_credentials import KeyringUnavailable, native_backend
+
+    backend_type = type("Keyring", (), {
+        "__module__": "keyring.backends.SecretService", "priority": 5,
+    })
+    collection = Mock()
+    collection.is_locked.return_value = True
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend_type())
+    monkeypatch.setattr(secretstorage, "dbus_init", Mock())
+    monkeypatch.setattr(secretstorage, "Collection", Mock(return_value=collection))
+    with pytest.raises(KeyringUnavailable):
+        native_backend()
+    collection.unlock.assert_not_called()
+
+
 def captured(store, source="fixture", payload=None):
     event = Event(
         trail_id=uuid4(), source=Source(type=source, name="Fixture", instance="local"),
@@ -161,6 +283,23 @@ def test_sdk_permission_failure_and_retry(settings, monkeypatch):
         assert forwarder.forward_once() == 1
         requests.assert_no_pending_responses()
     forwarder.close()
+
+
+def test_sdk_uses_configured_profile(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    boto3 = pytest.importorskip("boto3")
+    session = Mock()
+    factory = Mock(return_value=session)
+    monkeypatch.setattr(boto3, "Session", factory)
+    configured = replace(
+        settings, s3_bucket="test-bucket", s3_profile="audit", s3_region="us-east-1",
+    )
+    forwarder = S3Forwarder(Store(settings.home), configured)
+    assert forwarder.connect() is session.client.return_value
+    factory.assert_called_once_with(profile_name="audit")
+    assert session.client.call_args.kwargs["region_name"] == "us-east-1"
+    assert session.client.call_args.kwargs["config"].ignore_configured_endpoint_urls
 
 
 @pytest.mark.parametrize("prefix", ["../logs", "logs/./events", "logs\\events", "x" * 801])

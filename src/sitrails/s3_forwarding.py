@@ -10,6 +10,7 @@ import anyio
 from pydantic import JsonValue
 
 from sitrails.config import Settings
+from sitrails.s3_credentials import KeyringUnavailable, S3CredentialStore
 from sitrails.storage import Store, canonical
 
 logger = logging.getLogger("sitrails")
@@ -33,6 +34,10 @@ class S3Forwarder:
         self.bucket = settings.s3_bucket
         self.prefix = settings.s3_prefix.strip("/")
         self.region = settings.s3_region
+        self.profile = settings.s3_profile
+        self.credential_store = (
+            S3CredentialStore(settings.home) if settings.s3_use_keyring else None
+        )
         destination = canonical([self.bucket, self.prefix, settings.s3_region])
         self.checkpoint_key = "s3-forwarding:" + hashlib.sha256(destination).hexdigest()
         self.last_error: str | None = None
@@ -52,7 +57,18 @@ class S3Forwarder:
         import boto3
         from botocore.config import Config
 
-        client: S3Client = boto3.client(
+        if self.credential_store is not None:
+            credentials = self.credential_store.load()
+            if credentials is None:
+                raise KeyringUnavailable("No S3 credentials are stored in the system keyring")
+            session = boto3.Session(
+                aws_access_key_id=credentials.access_key_id.get_secret_value(),
+                aws_secret_access_key=credentials.secret_access_key.get_secret_value(),
+                aws_session_token=credentials.session_token.get_secret_value() or None,
+            )
+        else:
+            session = boto3.Session(profile_name=self.profile) if self.profile else boto3
+        client: S3Client = session.client(
             "s3", region_name=self.region or None,
             config=Config(
                 connect_timeout=5, read_timeout=10,

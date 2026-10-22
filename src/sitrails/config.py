@@ -59,6 +59,8 @@ class Settings:
     s3_bucket: str = ""
     s3_prefix: str = "sitrails"
     s3_region: str = ""
+    s3_profile: str = ""
+    s3_use_keyring: bool = False
 
     def __post_init__(self) -> None:
         if self.s3_bucket and (
