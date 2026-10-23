@@ -37,6 +37,37 @@ printf 'Installing Sitrails from the latest main branch\n'
 UV_TOOL_BIN_DIR="$bin_dir" "$uv_bin" tool install --force \
   https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 
+if [[ "$(uname -s)" == Linux ]]; then
+  applications_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+  mkdir -p "$applications_dir"
+  launcher_bin="${bin_dir}/sitrails"
+  launcher_bin="${launcher_bin//\\/\\\\}"
+  launcher_bin="${launcher_bin//\"/\\\"}"
+  launcher_bin="${launcher_bin//\`/\\\`}"
+  launcher_bin="${launcher_bin//\$/\\\$}"
+  launcher_bin="${launcher_bin//%/%%}"
+  launcher_bin="${launcher_bin//\\/\\\\}"
+  printf '%s\n' \
+    '[Desktop Entry]' \
+    'Type=Application' \
+    'Name=Sitrails' \
+    'Comment=Local-first provenance for AI systems' \
+    "Exec=\"${launcher_bin}\" start --otel" \
+    'Icon=utilities-system-monitor' \
+    'Terminal=true' \
+    'Categories=Development;Utility;' \
+    'Actions=OpenDashboard;' \
+    '' \
+    '[Desktop Action OpenDashboard]' \
+    'Name=Open Dashboard' \
+    "Exec=\"${launcher_bin}\" open" \
+    > "${applications_dir}/sitrails.desktop"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$applications_dir" || true
+  fi
+  printf 'Installed application launcher at %s/sitrails.desktop\n' "$applications_dir"
+fi
+
 export PATH="${bin_dir}:${PATH}"
 printf 'Starting Sitrails with the local OpenTelemetry receiver enabled\n'
 exec "${bin_dir}/sitrails" start --otel

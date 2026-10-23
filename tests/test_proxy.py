@@ -13,6 +13,34 @@ from sitrails.app import create_app
 BODY = {"model": "local-model", "messages": [{"role": "user", "content": "Hello"}]}
 
 
+async def test_clear_completed_glass_survives_reload_without_deleting_evidence(client):
+    from sitrails.models import Actor, Event, Source
+
+    http, app = client
+    assert (await http.post("/v1/chat/completions", json=BODY)).is_success
+    before = (await http.get("/api/agent-glass")).json()
+    completed_id = before["sessions"][0]["session_id"]
+    live = Event(
+        trail_id=uuid4(), kind="model.request", subject="Live stream",
+        actor=Actor(type="model", name="fixture"),
+        source=Source(type="openai_proxy", name="Fixture", instance="local"),
+    )
+    app.state.agent_glass.start(live, BODY, group_key="active-clear-fixture")
+    trails_before = app.state.store.trails()["total"]
+    assert (await http.post("/api/agent-glass/clear-completed", headers={
+        "origin": "https://example.invalid",
+    })).status_code == 403
+    response = await http.post("/api/agent-glass/clear-completed")
+    assert response.json() == {"cleared": [completed_id]}
+    reloaded = (await http.get("/api/agent-glass")).json()
+    assert [session["session_id"] for session in reloaded["sessions"]] == [str(live.event_id)]
+    assert reloaded["cursor"] >= before["cursor"]
+    assert app.state.store.trails()["total"] == trails_before
+    assert (await http.post("/api/agent-glass/clear-completed")).json() == {"cleared": []}
+    assert (await http.post("/v1/chat/completions", json=BODY)).is_success
+    assert len((await http.get("/api/agent-glass")).json()["sessions"]) == 2
+
+
 async def test_agent_glass_title_uses_first_sanitized_user_request(client):
     http, _ = client
     body = {

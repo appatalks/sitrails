@@ -39,8 +39,18 @@ multi-user server, network service, or hardened isolation boundary.
   Source schemas and sizes are bounded. JSONL operations mutate only an in-memory
   document, never the source filesystem. Error messages exclude recorded content.
 
-No API authentication is claimed against another local process. No encryption
-at rest is provided: use workstation full-disk encryption. Redaction is
+S3 credentials entered through Settings are stored only in an approved native
+system keyring, never in startup JSON, evidence, or browser storage. Keyring
+selection is explicit and fails closed if the backend is missing, locked, or
+not native. The credential API is same-origin, loopback-only, bounded to 16 KiB,
+returns only availability/presence flags, uses no-store responses, and excludes
+submitted values and backend exceptions from validation errors. Credential changes
+require restarting the S3 client; removal is not AWS key revocation. Keyring
+protection does not protect against a compromised browser, unlocked desktop, or
+trusted local process. Python/browser memory is not guaranteed to be zeroized.
+
+No API authentication is claimed against another local process. Evidence encryption
+at rest is not provided: use workstation full-disk encryption. Redaction is
 best-effort, so use metadata-only mode for sensitive workloads. Secrets may
 exist transiently in memory because they must be forwarded.
 

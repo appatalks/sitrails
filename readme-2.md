@@ -9,6 +9,7 @@ and developer guidance for Sitrails.
 
 - [Getting started](#quick-start-passive-copilot-capture)
 - [Optional model proxy](#optional-model-proxy)
+- [Optional S3 forwarding](#optional-s3-forwarding)
 - [Trails and inspection](#trails-and-inspection)
 - [Focused navigation](#focused-navigation-no-growing-page)
 - [Time windows](#time-windows)
@@ -30,6 +31,96 @@ capable of connecting future model, memory, tool, file, and artifact adapters.
 The proxy records model traffic and tool-call **declarations**. The passive
 collector records **session-reported** messages and tool activity, not independent
 proof of execution.
+
+## Optional S3 forwarding
+
+S3 forwarding is disabled by default. To send captured evidence to your own
+AWS S3 bucket, install the optional SDK and explicitly configure a destination:
+
+```sh
+uv sync --extra s3
+export SITRAILS_S3_BUCKET=my-private-evidence-bucket
+export SITRAILS_S3_PREFIX=sitrails/workstation-name
+export SITRAILS_S3_REGION=us-east-1
+uv run sitrails start
+```
+
+For a package installation, install `sitrails[s3]` instead of `sitrails`.
+The bucket must already exist. Use the AWS SDK's standard credential chain
+(for example an AWS profile selected with `AWS_PROFILE`, or a workload role).
+Sitrails does not store AWS credentials in its settings or captured evidence.
+Alternatively, open **Settings > Audit-log forwarding** to configure the bucket,
+object prefix, AWS region, and an optional local AWS profile name. Click **Save
+and restart**, then confirm the restart to apply them. Leave the bucket blank, save,
+and restart to disable uploads. Saved startup settings take precedence over the
+environment defaults. The optional S3 SDK must be installed before enabling forwarding.
+
+For in-app credentials, enter the
+access key ID, secret access key, and optional temporary session token in the
+masked fields, then click **Save and restart** and confirm. Saving new keys
+automatically selects system-keyring credentials and clears the AWS profile.
+Keys are stored in the native OS keyring, separately from startup settings and
+captured evidence. To use keys already stored there, select **Use system-keyring
+credentials** without re-entering them. **Save startup changes** saves without
+restarting; **Save / replace credentials** saves only the keys. Credential-only
+replacements and removals also require a restart because a running S3 client can
+retain credentials in memory. **Remove credentials** does not revoke them at AWS.
+
+Supported native backends are Linux Secret Service, macOS Keychain, and Windows
+Credential Manager. Linux requires a running, unlocked Secret Service such as
+GNOME Keyring; headless sessions may not have one. Unavailable or locked keyrings
+and non-native backends are refused, with no plaintext fallback. Keyring mode
+never falls back to AWS profiles or environment credentials. Leave it unchecked
+to keep using the AWS SDK credential chain. AWS SSO or temporary credentials are
+preferred; temporary credentials entered here must be replaced when they expire.
+Keyring entries are scoped to the current data directory; changing directories
+requires entering credentials again. Secrets are never returned by the API or
+saved to browser storage. They exist transiently in browser/server memory and
+travel only over the loopback connection; the workstation and local processes
+remain trusted.
+No bucket creation or remote deletion is performed.
+
+**Enabling forwarding uploads all retained captured events, including history,
+not only events recorded after enabling it.** Every capture source goes through
+the same persisted-event reader: Copilot sessions, EVA, LM Studio, proxy, and
+OTLP trace/usage events. Only already-redacted, committed event envelopes and
+their integrity-checked payloads are uploaded. Metadata-only events have a null
+payload. Existing recorded bodies remain eligible even if new recording is now
+metadata-only. Redaction is best-effort; remote copies can contain sensitive data.
+
+Each object is JSON with `schema_version`, `event`, and `payload`, stored at:
+
+```text
+<prefix>/events/<trail-id>/<event-id>.json
+```
+
+The default prefix is `sitrails`; an empty prefix is permitted. This forwards
+captured event logging, not application diagnostic logs, raw source files,
+in-memory Agent Glass-only output, relationship tables, settings, or a restorable
+database backup.
+
+Uploads use TLS and request SSE-S3 (`AES256`) encryption. Grant only
+`s3:PutObject` for the selected bucket prefix. No bucket listing or read access
+is needed. Buckets requiring SSE-KMS rather than SSE-S3 are not supported by
+this version. Keep S3 Block Public Access enabled and configure bucket retention
+and lifecycle policies according to your requirements. Custom S3-compatible
+endpoints are not supported; SDK endpoint environment overrides are ignored.
+
+A separate background worker sends at most 100 events per batch, normally
+checking for new events every two seconds. Failures retry after 30 seconds and
+never block local capture. Successful uploads advance a durable local checkpoint
+per destination. Delivery is at least once: an interruption after upload can
+repeat a PUT, but the event key and content stay the same. Versioned buckets may
+retain duplicate versions. Changing bucket, prefix, or configured region starts
+a fresh backfill for that destination. A corrupt or missing payload pauses
+delivery at that event rather than silently skipping evidence.
+
+Run `sitrails status` or inspect `/api/status` for `s3_forwarding`, including
+`pending_events` and `last_error`. Errors expose only the exception class, not
+AWS exception text or captured content. Local recording health is separate from
+forwarding health. Shutdown finishes the current upload, leaving the rest on disk.
+Local purge resets forwarding checkpoints but **does not delete S3 objects**.
+Removing local evidence also removes any not-yet-forwarded backlog.
 
 ## Quick start: passive Copilot capture
 
@@ -252,8 +343,11 @@ send a stable `X-Sitrails-Agent` or `X-Sitrails-Trail-ID` header.
 
 Terminals stay in first-seen order rather than moving when another event
 arrives or a request completes. New streams append at the end, and updates
-do not change the current page. **Clear completed** explicitly removes
-completed panes and closes those gaps.
+do not change the current page. **Clear completed** removes completed streams
+from the recorder's in-memory Agent Glass buffer, so they stay cleared after
+refreshing the page. Active streams and recorded Trails/payloads are preserved.
+New activity can create a fresh pane for a cleared stream. This is not a local
+evidence purge, and cleared buffered streams are no longer available to Save JSONL.
 
 Titles prefer an explicit client label such as `X-Sitrails-Agent`; otherwise,
 they use the first nonblank line of the first captured user request, after
@@ -383,7 +477,9 @@ documented last-activity semantics.
 ### Settings
 
 Open Settings from the sidebar or the top-bar button. Both open the same
-preferences dialog; the top-bar button remains available on mobile.
+full-page view at `/#settings`; it is also available in the mobile section menu.
+Browser back/forward navigation and refreshing the page preserve the selected
+section. Saving display preferences keeps Settings open.
 
 **Check for updates** contacts GitHub only when clicked and compares the running
 version with the latest stable release. It shows the release link, an update
@@ -404,10 +500,19 @@ before replacing collectors. Existing evidence is retained.
 data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture
 source permissions. **Save startup changes** persists a pending configuration;
 it does not change the running recorder. **Discard pending changes** restores the
-active configuration. **Restart recorder** shows a confirmation with the changes,
+active configuration. **Save and restart** saves current edits and shows a confirmation,
 gracefully stops collectors and the listener, and reconnects the browser. Active
 proxy requests block restart; retry when they finish. Embedded launches without
 managed restart display manual restart guidance instead.
+
+**Local storage > Purge local logs...** opens a confirmation before permanently
+removing all local Trails, events, relationships, and captured payloads. Cancel
+leaves evidence unchanged. Confirming briefly stops the recorder, runs the purge,
+restarts capture with a fresh boundary, and returns to Settings with removal
+counts or an error. Settings, credentials, original source logs, and uploaded S3
+objects are preserved. No backup is created. Apply pending startup changes and
+wait for active proxy requests to finish before purging. Embedded launches must
+use the stopped-recorder CLI procedure below instead.
 
 Explicit privacy restrictions still take precedence: `--metadata-only`,
 `--passive-only`, `--no-otel`, `--no-discovery`, `--no-eva`, `--no-lmstudio`, and
@@ -646,7 +751,8 @@ See [the supported session formats, recovery behavior, and limits](docs/ADAPTERS
 
 There is no automatic retention deletion. Storage grows with usage.
 To permanently clear recorded evidence and captured payloads without deleting
-settings or source archives, stop the app and run:
+settings or source archives, use **Settings > Local storage > Purge local logs...**
+and confirm. Alternatively, stop the app and run:
 
 ```sh
 sitrails purge --confirm

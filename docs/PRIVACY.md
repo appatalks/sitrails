@@ -1,5 +1,21 @@
 # Privacy and recording disclosure
 
+Optional S3 forwarding explicitly sends already-redacted, committed event
+envelopes and payloads to your configured AWS bucket. It is off unless a bucket
+is configured through `SITRAILS_S3_BUCKET` or saved startup settings. Saved
+settings take precedence over environment defaults; unsetting the variable does
+not disable a saved destination. Clear the bucket in Settings and save/restart
+to disable forwarding. Enabling it includes all retained history.
+This is user-directed export, not telemetry. Redaction is best-effort: remote
+copies can still contain sensitive content, including previously recorded
+bodies when current capture is metadata-only. AWS credentials can use the SDK's
+standard credential chain (including the selected AWS profile), or explicit
+system-keyring mode. In keyring mode, entered credentials are stored in the
+native OS keyring, not startup settings, and missing keys never fall back to
+the SDK chain. Credential changes require a recorder restart. Local
+purge never deletes remote objects; bucket access, retention, and deletion are
+your responsibility. See [S3 forwarding](../readme-2.md#optional-s3-forwarding).
+
 Persisted by default: sanitized model input/output, tool definitions and declared
 tool calls, model identity, timing, HTTP status, supplied usage, evidence links.
 Not collected: filesystem, shell, MCP execution, hidden internal reasoning,
@@ -26,6 +42,20 @@ from ordinary response content; neither proves editor visibility. Explicit
 filtered unless included as an explicitly opted-in provider-reported part.
 This is best-effort and may remove legitimate literal-tag content. Category
 counts are retained without original secrets or paths.
+
+Context-secret alerts additionally retain bounded reviewer-identification metadata
+for newly captured context: a format-based provider/type hint, the first four and
+last four characters of recognized API-key formats of at least 16 characters,
+and a SHA-256 comparison fingerprint of sufficiently long recognized values.
+Payload bodies remain fully redacted. JWT contents, private-key material,
+Basic-auth values, and short values have no visible-character previews;
+Basic-auth and short values have no fingerprint. Arbitrary passwords and secret
+assignments do not receive identification metadata unless a recognized format
+also matches. Up to 16 distinct identifiers are retained per captured event.
+These identifiers are sensitive, secret-derived metadata, exposed through linked
+alert/event evidence and included in event exports or configured S3 forwarding.
+They do not establish the provider, account/project owner, or credential validity.
+Existing fully redacted data cannot reconstruct missing identifiers.
 
 Agent Glass is a separate bounded, in-memory live view. Proxy traffic appears
 while it is forwarded. VS Code Copilot Chat appears only as the sanitized
@@ -69,8 +99,11 @@ malformed, and oversized captures explicitly omit the payload.
 
 Regexes cannot recognize all secrets, personal information, or proprietary
 content. Set `SITRAILS_CAPTURE_CONTENT=false` to omit body content entirely.
-Metadata is still filtered. Redaction markers are not hashed secret
-fingerprints: avoid creating an offline dictionary oracle.
+Metadata is still filtered. Redaction markers themselves remain fixed strings,
+not hashes. The separately retained reviewer fingerprints are intentionally
+comparable and can reveal matches for guessable token-like values; protect
+event metadata and exports accordingly. Disabling body capture prevents new
+payload-derived identifiers but does not delete existing metadata.
 Native session revision fingerprints use only sanitized normalized data.
 SDK resume cursors separately retain local source-integrity fingerprints of
 small raw byte windows, plus hashed path identity, offsets, file identity,

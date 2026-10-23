@@ -182,5 +182,27 @@ def test_agent_glass_keeps_terminals_and_pages_pinned_during_updates(settings, r
                 ) == first_page_ids
                 page.locator("#glass-next").click()
                 expect(page.locator(".glass-pane h3").last).to_have_text("Input 101")
+                page.route("**/api/agent-glass/clear-completed", lambda route: route.fulfill(
+                    status=503, json={"detail": "Synthetic clear failure"},
+                ))
+                page.locator("#glass-clear").click()
+                expect(page.locator("#glass-error")).to_contain_text("Could not clear")
+                expect(page.locator("#glass-count")).to_have_text("1 live · 9 streams")
+                page.unroute("**/api/agent-glass/clear-completed")
+                page.locator("#glass-clear").click()
+                expect(page.locator("#glass-count")).to_have_text("1 live · 1 streams")
+                expect(page.locator(".glass-pane h3")).to_have_text("Live test stream")
+                page.reload()
+                expect(page.locator("#glass-count")).to_have_text("1 live · 1 streams")
+                expect(page.locator(".glass-pane h3")).to_have_text("Live test stream")
+                response = page.request.post(
+                    base + "/v1/traces",
+                    data=json.dumps(trace(102, window_number=7)),
+                    headers={"content-type": "application/json"},
+                )
+                assert response.status == 200
+                expect(page.locator("#glass-count")).to_have_text("1 live · 2 streams")
+                expect(page.locator("#glass-grid")).to_contain_text("Output 102")
+                expect(page.locator("#glass-grid")).not_to_contain_text("Output 99")
             finally:
                 browser.close()

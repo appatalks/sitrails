@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -55,8 +56,26 @@ class Settings:
     eva_db: Path = Path.home() / ".eva/memory.db"
     lmstudio_enabled: bool = True
     lmstudio_port: int = 1234
+    s3_bucket: str = ""
+    s3_prefix: str = "sitrails"
+    s3_region: str = ""
+    s3_profile: str = ""
+    s3_use_keyring: bool = False
 
     def __post_init__(self) -> None:
+        if self.s3_bucket and (
+            not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", self.s3_bucket)
+            or ".." in self.s3_bucket
+            or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", self.s3_bucket)
+        ):
+            raise ValueError("S3 bucket must be a valid bucket name, not a URL or ARN")
+        if (
+            len(self.s3_prefix.encode()) > 800
+            or any(ord(character) < 32 for character in self.s3_prefix)
+            or "\\" in self.s3_prefix
+            or any(part in {".", ".."} for part in self.s3_prefix.split("/"))
+        ):
+            raise ValueError("Invalid S3 object prefix")
         object.__setattr__(self, "upstream", upstream_url(self.upstream))
         if not 1 <= self.port <= 65535:
             raise ValueError("Port must be between 1 and 65535")
@@ -154,6 +173,9 @@ class Settings:
             lmstudio_enabled=lmstudio == "true",
             otel_enabled=otel == "true" if otel_enabled is None else otel_enabled,
             lmstudio_port=lmstudio_port,
+            s3_bucket=os.getenv("SITRAILS_S3_BUCKET", ""),
+            s3_prefix=os.getenv("SITRAILS_S3_PREFIX", "sitrails"),
+            s3_region=os.getenv("SITRAILS_S3_REGION", ""),
             copilot_sessions=Path(os.environ["SITRAILS_COPILOT_SESSIONS"]).expanduser()
             if os.getenv("SITRAILS_COPILOT_SESSIONS")
             else None,

@@ -11,13 +11,55 @@ These controls do different jobs:
 | Control | Purpose | Changes recorded evidence? |
 | --- | --- | --- |
 | Alert filters | Narrow the findings displayed in Alerts | No |
-| Detection rules | Generate findings from supported recorded tool arguments | No |
+| Detection rules | Built-ins inspect context redaction counts or tool arguments; custom rules match tool arguments | No |
 | Review status | Record your decision about a finding | No |
 | Trail-scoped suppression | Mark one rule's findings as suppressed within one Trail | No |
 
 An alert is a reason to inspect evidence, not a verdict. Sitrails does not block
 commands or prove that a file was read or an upload succeeded. It only evaluates
 activity its sources actually recorded.
+
+## Secret patterns in context
+
+The built-in **Secret pattern in model context** rule creates a **High** severity
+finding in **Sensitive access** when recognized credential formats were redacted
+from a recorded model request, user message, or EVA user input. This includes
+system instructions, conversation history, and other content supplied in a
+captured model request, including supported structured credential fields.
+
+Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS access
+key IDs, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
+and Bearer/Basic authorization strings. Detection uses redaction category counts;
+the finding never includes the full credential value. It does not validate credentials
+or establish that a model received them. Synthetic examples can also match.
+Assistant-output events, omitted reasoning, and sensitive field names alone do
+not trigger this rule. It does not detect every arbitrary password or unknown
+token format. Model-request history is still context even when it contains a
+previous assistant response or tool result.
+
+For newly captured context, the alert includes a likely provider/type and a
+SHA-256 comparison fingerprint for sufficiently long recognized values. API-key
+formats of at least 16 characters also show the first four and last four characters,
+for example `ghp_...[REDACTED]...3456`. Captured payloads still use full redaction.
+JWT contents, private-key material, Basic-auth values, and short values do not
+receive visible character previews. Basic-auth and short values have no fingerprint.
+Up to 16 distinct identifiers are retained per captured event.
+
+These identifiers help a reviewer compare keys in the relevant provider's
+console or internal inventory; a fingerprint is SHA-256 of the matched value,
+not the provider's key ID or an OpenSSH public-key fingerprint. Provider labels
+are format-based hints, not verified ownership. Use the linked source, Trail,
+and event to investigate the owning account/project before revoking a key.
+The masked identifiers and fingerprints are retained in local event metadata
+and can be included in event exports and configured S3 forwarding. Existing
+fully redacted history cannot be used to reconstruct missing previews.
+
+Existing evidence is queued once for a bounded rescan. Historical events can
+only be flagged if the necessary redaction counts were retained. Metadata-only
+capture, omitted bodies, or sources without those counts can leave gaps; zero
+findings is not proof that no secrets were passed. Review, resolve, and suppress
+these findings like other alerts. Custom text rules remain limited to supported
+recorded tool arguments.
 
 ## Find the alerts you need
 
@@ -29,10 +71,18 @@ activity its sources actually recorded.
    All selected filters must match. These are display filters, not saved rules.
 4. Select **Open evidence** on a finding to inspect its supporting Trail and event.
 
-Expand **Alert details** to view the supporting event, Trail name, and sanitized
+Findings show a concise one-line summary; long custom-rule summaries are capped
+at 160 characters and visually truncated to fit. Expand **Alert details** for the
+complete explanation, supporting event, Trail name, and sanitized
 payload directly in Alerts. Rule and evidence IDs have labelled, selectable
 fields with copy buttons. Details stay expanded across automatic refreshes;
 use the heading or **Collapse details** to close them deliberately.
+
+Secret-context findings also show **Captured secret** directly below **Evidence**
+and above **Sanitized recorded payload**. This quick view lists retained provider
+hints, masked values, and copyable SHA-256 fingerprints without searching a large
+payload. Older evidence without retained identifiers shows an explicit unavailable
+message instead of attempting to recover the original secret.
 
 For example, to review recent potential uploads, choose **24h**, severity
 **High**, category **Potential exfiltration**, and status **Open**. Leave Source

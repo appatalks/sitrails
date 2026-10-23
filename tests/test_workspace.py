@@ -66,7 +66,7 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 expect(page.locator(".graph-node")).to_have_count(10)
                 assert page.evaluate("document.documentElement.scrollHeight <= innerHeight + 1")
                 page.locator("#nav-settings").click()
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 page.locator("#setting-page-size").select_option("50")
                 page.locator("#setting-refresh").select_option("0")
                 page.locator("#setting-timezone").select_option("utc")
@@ -76,11 +76,12 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 page.locator("#setting-window").fill("-24h")
                 page.locator("#setting-payloads").uncheck()
                 page.locator("#settings-save").click()
-                expect(page.locator("#settings-dialog")).not_to_be_visible()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 expect(page.locator("#content-mode")).to_have_text("METADATA ONLY")
                 page.reload()
                 page.locator("#settings-open").click()
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 assert page.locator("#setting-page-size").input_value() == "50"
                 assert page.locator("#setting-refresh").input_value() == "0"
                 assert page.locator("#setting-timezone").input_value() == "utc"
@@ -178,6 +179,10 @@ def test_resizable_workspace_persists_widths_and_shows_trail_icons(settings, req
                 assert page.locator("#detail-column").bounding_box()["width"] >= 200
                 saved_width = int(trails.get_attribute("aria-valuenow"))
                 page.set_viewport_size({"width": 800, "height": 1000})
+                page.wait_for_function(
+                    "() => document.getElementById('detail-column')"
+                    ".getBoundingClientRect().width >= 200"
+                )
                 expect(trails).to_be_visible()
                 assert page.locator("#trail-column").bounding_box()["width"] >= 150
                 assert page.locator("#inspector").bounding_box()["width"] >= 180
@@ -194,14 +199,14 @@ def test_resizable_workspace_persists_widths_and_shows_trail_icons(settings, req
                 expect(inspector).to_have_attribute("aria-valuenow", "305")
 
                 page.locator("#nav-settings").click()
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 page.locator("#settings-close").click()
                 page.set_viewport_size({"width": 390, "height": 844})
                 expect(trails).to_be_hidden()
                 expect(inspector).to_be_hidden()
                 expect(page.locator("#nav-settings")).to_be_hidden()
                 page.locator("#settings-open").click()
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 page.locator("#settings-close").click()
                 expect(page.locator(".trail-icon").first).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")

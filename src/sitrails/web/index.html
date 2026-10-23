@@ -18,7 +18,7 @@
     <button id="nav-agent-glass" class="nav" type="button" disabled>◉ <span>Agent Glass</span></button>
     <button id="nav-monitoring" class="nav" type="button" disabled>◷ <span>Monitoring</span></button>
     <button id="nav-alerts" class="nav" type="button" disabled>! <span>Alerts</span></button>
-    <button id="nav-settings" class="nav" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" disabled>⚙ <span>Settings</span></button>
+    <button id="nav-settings" class="nav" type="button" aria-controls="settings-section" disabled>⚙ <span>Settings</span></button>
     <div class="sidebar-bottom">
       <span class="local-dot"></span> Local-first. Yours only.
       <p>No accounts. No telemetry.</p>
@@ -28,7 +28,7 @@
     <header class="topbar">
       <span>Workspace <span class="slash">/</span> <strong>Activity</strong></span>
       <span id="content-mode" class="mini-label"></span>
-      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option><option value="alerts">Alerts</option></select>
+      <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option><option value="alerts">Alerts</option><option value="settings">Settings</option></select>
       <button id="settings-open" class="button secondary" type="button">Settings</button>
       <details class="recording-panel">
         <summary><span id="recording-dot" class="dot offline"></span><span id="recording">Connecting</span><span class="chevron">⌄</span></summary>
@@ -237,11 +237,9 @@
       </div>
       <div id="glass-grid"></div>
     </section>
-    <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · Hidden internal reasoning is not captured</footer>
-  </main>
-  <dialog id="settings-dialog" aria-labelledby="settings-title">
+  <section id="settings-section" aria-labelledby="settings-title" hidden>
     <form id="settings-form">
-      <div class="settings-heading"><h2 id="settings-title">Settings</h2><button id="settings-close" type="button" class="button secondary">Close</button></div>
+      <div class="settings-heading"><h1 id="settings-title" tabindex="-1">Settings</h1><button id="settings-close" type="button" class="button secondary">Back to Trails</button></div>
       <fieldset><legend>Navigation and display</legend>
         <label>Auto-refresh<select id="setting-refresh"><option value="0">Paused</option><option value="5">Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="30">Every 30 seconds</option></select></label>
         <label>Events per page<select id="setting-page-size"><option value="25">25</option><option value="50">50</option><option value="100">100</option></select></label>
@@ -270,9 +268,33 @@
         <div id="settings-update-result" role="status" aria-live="polite"></div>
       </fieldset>
       <div id="settings-error" role="alert" hidden></div>
+      <p id="settings-saved" role="status" hidden>Settings saved.</p>
       <button id="settings-save" class="button" type="submit">Save settings</button>
     </form>
     <form id="startup-form">
+      <fieldset><legend>Audit-log forwarding</legend>
+        <p id="forwarding-status" role="status"></p>
+        <p id="forwarding-health" role="status" aria-live="polite"></p>
+        <div class="startup-grid">
+          <label class="startup-wide">AWS S3 bucket (blank disables forwarding)<input id="startup-s3_bucket" maxlength="63" placeholder="my-private-audit-bucket" autocomplete="off"></label>
+          <label>Object prefix<input id="startup-s3_prefix" maxlength="800" placeholder="sitrails/workstation"></label>
+          <label>AWS region<input id="startup-s3_region" maxlength="100" placeholder="us-east-1"></label>
+          <label class="startup-wide">AWS profile (blank uses default credentials)<input id="startup-s3_profile" maxlength="200" placeholder="default" autocomplete="off"></label>
+        </div>
+        <label><input id="startup-s3_use_keyring" type="checkbox"> Use system-keyring credentials instead of an AWS profile</label>
+        <p id="s3-keyring-status" role="status" aria-live="polite"></p>
+        <div class="startup-grid">
+          <label class="startup-wide">Access key ID<input id="s3-access-key-id" type="password" autocomplete="off" maxlength="256" spellcheck="false"></label>
+          <label class="startup-wide">Secret access key<input id="s3-secret-access-key" type="password" autocomplete="new-password" maxlength="4096" spellcheck="false"></label>
+          <label class="startup-wide">Session token (optional)<input id="s3-session-token" type="password" autocomplete="off" maxlength="8192" spellcheck="false"></label>
+        </div>
+        <div class="startup-actions"><button id="s3-credentials-save" class="button secondary" type="button" disabled>Save / replace credentials</button><button id="s3-credentials-remove" class="button secondary" type="button" disabled>Remove credentials</button></div>
+        <div id="s3-credentials-error" role="alert" hidden></div>
+        <p>Credentials are stored only in the native system keyring for this data directory, never in startup settings. There is no plaintext fallback. Credential changes require a recorder restart; removing them does not revoke keys at AWS.</p>
+        <p>Enabling forwarding uploads all retained captured events, including history and stored payloads, to AWS S3. Redaction is best-effort; remote copies can contain sensitive data. AWS charges may apply.</p>
+        <p>Requires the optional S3 SDK, an existing private bucket, and AWS credentials with s3:PutObject permission. Uploads request SSE-S3 encryption.</p>
+        <p>Changes apply after saving startup changes and restarting the recorder.</p>
+      </fieldset>
       <fieldset><legend>Service configuration · apply on restart</legend>
         <p id="startup-status" role="status"></p><p id="startup-locks"></p>
         <div class="startup-grid">
@@ -298,10 +320,29 @@
         <p id="startup-config-path"></p>
         <p id="startup-manual" hidden>This launch does not support in-app restart. Saved changes apply when relaunched with sitrails start.</p>
         <div id="startup-error" role="alert" hidden></div>
-        <div class="startup-actions"><button id="startup-save" class="button" type="submit">Save startup changes</button><button id="startup-discard" class="button secondary" type="button" disabled>Discard pending changes</button><button id="startup-restart" class="button secondary" type="button" disabled>Restart recorder</button></div>
+        <div class="startup-actions"><button id="startup-save" class="button" type="submit">Save startup changes</button><button id="startup-discard" class="button secondary" type="button" disabled>Discard pending changes</button><button id="startup-restart" class="button secondary" type="button" disabled>Save and restart</button></div>
         <a id="startup-reconnect" class="button secondary" hidden>Open restarted recorder</a>
       </fieldset>
     </form>
+    <div id="settings-storage">
+      <fieldset><legend>Local storage</legend>
+        <p id="purge-storage"></p>
+        <p>Permanently remove all locally recorded Trails, events, relationships, and captured payloads. Settings and saved credentials are preserved. Original source logs and S3 copies are not deleted.</p>
+        <p>The recorder briefly stops, clears local evidence, and restarts with a fresh capture boundary so old source history is not imported again. New activity will continue to be recorded.</p>
+        <p id="purge-availability"></p>
+        <p id="purge-result" role="status" hidden></p>
+        <button id="purge-open" class="button danger" type="button" disabled>Purge local logs...</button>
+      </fieldset>
+    </div>
+  </section>
+    <footer>Stored on this workstation · Redaction is best-effort; evidence can remain sensitive · Hidden internal reasoning is not captured</footer>
+  </main>
+  <dialog id="purge-confirm-dialog" aria-labelledby="purge-confirm-title" aria-describedby="purge-confirm-description">
+    <h2 id="purge-confirm-title">Purge all local logs?</h2>
+    <p id="purge-confirm-description">This permanently deletes all Sitrails Trails, logged events, relationships, and captured payloads on this machine. This cannot be undone. The recorder will restart.</p>
+    <p>Settings, saved credentials, original source logs, and uploaded S3 objects will not be deleted.</p>
+    <div id="purge-error" role="alert" hidden></div>
+    <div class="startup-actions"><button id="purge-cancel" class="button secondary" type="button" autofocus>Cancel</button><button id="purge-confirm" class="button danger" type="button">Purge local logs</button></div>
   </dialog>
   <dialog id="restart-confirm-dialog" aria-labelledby="restart-confirm-title">
     <h2 id="restart-confirm-title">Restart recorder?</h2><p>The recorder will briefly stop accepting traffic. Active proxy calls must finish first.</p>

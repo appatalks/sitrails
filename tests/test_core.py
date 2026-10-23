@@ -46,6 +46,21 @@ def test_invalid_upstream(value):
         Settings(upstream=value)
 
 
+def test_forwarding_batch_reads_committed_redacted_events(tmp_path):
+    store = Store(tmp_path / "data")
+    original = event(subject="Authorization: Bearer synthetic-forward-secret")
+    store.append(original, {"password": "synthetic-payload-secret", "content": "hello"})
+    batch = store.forwarding_batch(0, 1)
+    assert len(batch) == 1
+    sequence, captured = batch[0]
+    assert captured.event_id == original.event_id
+    assert "synthetic-forward-secret" not in captured.model_dump_json()
+    assert "synthetic-payload-secret" not in json.dumps(store.objects.get(captured.payload_ref))
+    assert store.forwarding_batch(sequence) == []
+    with pytest.raises(ValueError):
+        store.forwarding_batch(0, 101)
+
+
 def test_config_defaults_and_endpoints(monkeypatch):
     assert Settings().endpoint("/v1/models") == "http://127.0.0.1:1234/v1/models"
     assert Settings(upstream="https://example.com").endpoint("/v1/models").endswith("/v1/models")

@@ -41,6 +41,8 @@ from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
+from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
+from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.updater import UpdateError, check_for_updates
@@ -97,6 +99,7 @@ def create_app(
     settings = settings or Settings.from_env()
     startup = startup or StartupManager(settings)
     store = Store(settings.home)
+    s3 = S3Forwarder.create(store, settings) if settings.s3_bucket else None
     monitoring = Monitoring(store)
     defaults = UserPreferences(
         capture_content=settings.capture_content,
@@ -225,10 +228,13 @@ def create_app(
         store.acquire()
         stop = asyncio.Event()
         watcher: asyncio.Task[None] | None = None
+        s3_watcher: asyncio.Task[None] | None = None
         try:
             await anyio.to_thread.run_sync(store.recover)
             await scan()
             watcher = asyncio.create_task(watch(stop))
+            if s3 is not None:
+                s3_watcher = asyncio.create_task(s3.watch(stop))
             yield
         finally:
             stop.set()
@@ -237,15 +243,23 @@ def create_app(
                     await watcher
             finally:
                 try:
-                    if lmstudio is not None:
-                        await lmstudio.close()
+                    if s3_watcher is not None:
+                        await s3_watcher
                 finally:
-                    if eva is not None:
-                        eva.close()
-                    if vscode_usage is not None:
-                        vscode_usage.close()
-                    await client.aclose()
-                    store.release()
+                    try:
+                        if s3 is not None:
+                            s3.close()
+                    finally:
+                        try:
+                            if lmstudio is not None:
+                                await lmstudio.close()
+                        finally:
+                            if eva is not None:
+                                eva.close()
+                            if vscode_usage is not None:
+                                vscode_usage.close()
+                            await client.aclose()
+                            store.release()
 
     app = FastAPI(
         title="Sitrails local API",
@@ -262,6 +276,7 @@ def create_app(
     app.state.eva = eva
     app.state.lmstudio = lmstudio
     app.state.vscode_usage = vscode_usage
+    app.state.s3_forwarder = s3
 
     app.add_middleware(LocalBoundary, port=settings.port)
 
@@ -313,6 +328,8 @@ def create_app(
             "degraded": degraded,
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
+            "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
+            if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
@@ -375,12 +392,82 @@ def create_app(
         try:
             desired = StartupSettings.model_validate(parse_json(bytes(body)))
             await anyio.to_thread.run_sync(partial(startup.save, desired))
+        except S3DependencyUnavailable as exc:
+            raise HTTPException(422, str(exc)) from None
         except (ValueError, RecursionError):
             raise HTTPException(
                 422, "Invalid startup settings or launch restriction; check paths, ports, "
                 "upstream URL and limits"
             ) from None
         return startup.report()
+
+    credential_store = S3CredentialStore(settings.home)
+
+    @app.get("/api/s3-credentials")
+    async def s3_credentials_status() -> dict[str, bool]:
+        return await anyio.to_thread.run_sync(credential_store.report)
+
+    @app.put("/api/s3-credentials")
+    async def save_s3_credentials(request: Request) -> dict[str, bool]:
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "Credentials require application/json")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 16384:
+                raise HTTPException(413, "Credential request exceeds 16 KiB")
+        try:
+            credentials = S3Credentials.model_validate(parse_json(bytes(body)))
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid AWS credential fields") from None
+        finally:
+            body.clear()
+        try:
+            await anyio.to_thread.run_sync(partial(credential_store.save, credentials))
+        except KeyringUnavailable:
+            raise HTTPException(503, "System keyring is unavailable or locked") from None
+        startup.credentials_changed = True
+        return {"available": True, "stored": True}
+
+    @app.delete("/api/s3-credentials")
+    async def remove_s3_credentials() -> dict[str, bool]:
+        try:
+            await anyio.to_thread.run_sync(credential_store.remove)
+        except KeyringUnavailable:
+            raise HTTPException(503, "System keyring is unavailable or locked") from None
+        startup.credentials_changed = True
+        return {"available": True, "stored": False}
+
+    @app.post("/api/purge")
+    async def purge_local_evidence(request: Request) -> Response:
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "Purge confirmation requires application/json")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 1024:
+                raise HTTPException(413, "Purge confirmation exceeds 1 KiB")
+        try:
+            confirmed = parse_json(bytes(body)) == {"confirm": "purge-local-events"}
+        except (ValueError, RecursionError):
+            confirmed = False
+        if not confirmed:
+            raise HTTPException(422, "Explicit confirmation is required to purge local evidence")
+        async with collector_lock:
+            if recorder.active:
+                raise HTTPException(409, "Wait for active proxy requests to finish before purging")
+            if startup.report()["restart_required"]:
+                raise HTTPException(409, "Apply pending startup changes before purging local logs")
+            try:
+                next_url = startup.prepare_restart()
+            except (ValueError, OSError) as exc:
+                raise HTTPException(409, str(exc)) from None
+            startup.purge_requested = True
+            recorder.configuration_transition = True
+            return JSONResponse(
+                {"purging": True, "url": next_url},
+                background=BackgroundTask(startup.restart) if startup.restart else None,
+            )
 
     @app.post("/api/restart")
     async def restart_recorder() -> Response:
@@ -631,6 +718,11 @@ def create_app(
         since: int = Query(default=0, ge=0),
     ) -> dict[str, JsonValue]:
         return agent_glass.snapshot(since)
+
+    @app.post("/api/agent-glass/clear-completed")
+    async def clear_completed_glass_sessions() -> dict[str, list[str]]:
+        async with collector_lock:
+            return {"cleared": agent_glass.clear_completed()}
 
     @app.get("/api/agent-glass/{session_id}/log")
     async def agent_glass_log(session_id: UUID) -> Response:

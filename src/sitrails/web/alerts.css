@@ -46,6 +46,8 @@ body[data-section=alerts] .page-heading { display: none; }
 .alert-item header { display: flex; align-items: center; gap: 10px; }
 .alert-item h3 { margin: 0; font-size: 14px; }
 .alert-item p { font-size: 12px; line-height: 1.7; }
+.alert-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.alert-explanation { white-space: pre-wrap; overflow-wrap: anywhere; }
 .alert-severity { color: #987016; font-size: 10px; font-weight: 700; flex-shrink: 0; }
 .high .alert-severity { color: #c54b4b; }
 .alert-item .alert-meta, .alert-item details { color: var(--muted); font-size: 11px; }
@@ -62,6 +64,9 @@ html[data-theme=dark] .alert-detail-fields, html[data-theme=dark] .alert-recorde
 .alert-copy::before, .alert-copy::after { content: ""; position: absolute; top: 7px; left: 8px; width: 10px; height: 12px; border: 1px solid currentColor; border-radius: 1px; }
 .alert-copy::after { transform: translate(4px, 4px); background: inherit; }
 .alert-recorded-evidence h4 { margin: 16px 0 8px; font-size: 12px; }
+.alert-captured-secret { border-left: 3px solid var(--line); padding-left: 12px; margin: 16px 0; }
+.alert-captured-secret > h4 { margin-top: 0; }
+.alert-captured-secret > p { overflow-wrap: anywhere; }
 .alert-payload { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; padding: 12px; font-size: 12px; line-height: 1.7; user-select: text; }
 .alert-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
 .alert-actions .button { white-space: normal; text-align: left; }

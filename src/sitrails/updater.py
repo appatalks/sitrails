@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from importlib.util import find_spec
 
 import httpx
 from pydantic import JsonValue
@@ -62,10 +63,11 @@ def install_release(release: Release) -> None:
     uv = shutil.which("uv")
     if uv is None:
         raise UpdateError("uv is required to update Sitrails")
-    result = subprocess.run(
-        [uv, "tool", "install", "--force", SOURCE_URL.format(tag=release.tag)],
-        check=False,
-    )
+    command = [uv, "tool", "install", "--force"]
+    if find_spec("boto3") is not None or find_spec("keyring") is not None:
+        command.extend(["--extra", "s3"])
+    command.append(SOURCE_URL.format(tag=release.tag))
+    result = subprocess.run(command, check=False)
     if result.returncode != 0:
         raise UpdateError("uv could not install the release")
 

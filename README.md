@@ -39,7 +39,8 @@ inspect, and connect over time.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
   top bar, including a manual check for newer releases.
-- **Review potential threats.** The Alerts view flags sensitive-file references,
+- **Review potential threats.** The Alerts view flags recognized secret patterns
+  redacted from recorded input/context, sensitive-file references,
   potential credential-file uploads, and download-to-shell commands in recorded
   tool arguments. Findings link to their supporting evidence and can be reviewed
   or suppressed for one rule in one Trail. Local rules do not block actions or
@@ -73,6 +74,11 @@ installs Sitrails from the current `main` branch, and starts the local
 OTLP/HTTP receiver. It does not change VS Code settings; follow the
 [Copilot Chat exporter setup](readme-2.md#capture-built-in-copilot-chat-through-opentelemetry)
 to enable VS Code content export.
+
+On Linux, the installer also adds **Sitrails** to your application menu. The
+launcher starts the recorder in a terminal; closing it stops recording. Use the
+launcher's **Open Dashboard** action to open the running app in your browser.
+The launcher is stored in `${XDG_DATA_HOME:-~/.local/share}/applications`.
 
 Open **http://127.0.0.1:8000** and continue using your AI tools normally.
 
@@ -143,6 +149,8 @@ examples, privacy boundaries, and other local engines.
 ## Your data. Your workstation.
 
 Sitrails runs locally and redacts recognized secrets before storing evidence.
+Optional [S3 forwarding](readme-2.md#optional-s3-forwarding) exports captured
+evidence to your own bucket only when explicitly configured; it is off by default.
 Recording status and controls stay visible. Redaction is best-effort; recorded
 content can still be sensitive.
 
@@ -151,7 +159,7 @@ Read the [privacy guide](docs/PRIVACY.md) and
 
 ## Built in the open
 
-Sitrails is an **early v0.4 release**. Contributions, bug reports, and feedback
+Sitrails is an **early v0.6 release**. Contributions, bug reports, and feedback
 are welcome.
 
 [Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)

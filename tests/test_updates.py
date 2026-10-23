@@ -104,7 +104,7 @@ def test_settings_update_check_button_is_manual_and_retryable(settings, request,
                 page = browser.new_page(viewport={"width": 1540, "height": 1000})
                 page.goto(base)
                 page.locator("#nav-settings").click()
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 assert github["requests"] == []
                 button = page.get_by_role("button", name="Check for updates", exact=True)
                 result = page.locator("#settings-update-result")
@@ -114,7 +114,7 @@ def test_settings_update_check_button_is_manual_and_retryable(settings, request,
                 expect(result.get_by_role("link")).to_have_attribute(
                     "href", "https://github.com/appatalks/sitrails/releases/tag/v0.3.4"
                 )
-                expect(page.locator("#settings-dialog")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
                 github["tag"] = "v0.3.3"
                 button.click()
                 expect(result).to_contain_text("Sitrails 0.3.3 is up to date")

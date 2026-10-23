@@ -649,6 +649,15 @@ class AgentGlass:
             None,
         )
 
+    def clear_completed(self) -> list[str]:
+        completed = [
+            session_id for session_id, session in self.sessions.items()
+            if session.status != "active" and session.active_requests == 0
+        ]
+        for session_id in completed:
+            del self.sessions[session_id]
+        return [str(session_id) for session_id in completed]
+
     def snapshot(self, since: int = 0, item_limit: int = 300) -> dict[str, JsonValue]:
         changed: list[JsonValue] = []
         for session in self.sessions.values():
