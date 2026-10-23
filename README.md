@@ -74,6 +74,11 @@ OTLP/HTTP receiver. It does not change VS Code settings; follow the
 [Copilot Chat exporter setup](readme-2.md#capture-built-in-copilot-chat-through-opentelemetry)
 to enable VS Code content export.
 
+On Linux, the installer also adds **Sitrails** to your application menu. The
+launcher starts the recorder in a terminal; closing it stops recording. Use the
+launcher's **Open Dashboard** action to open the running app in your browser.
+The launcher is stored in `${XDG_DATA_HOME:-~/.local/share}/applications`.
+
 Open **http://127.0.0.1:8000** and continue using your AI tools normally.
 
 The local OTLP receiver is enabled by default for ordinary Sitrails launches
