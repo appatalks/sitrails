@@ -14,7 +14,7 @@ system-keyring mode. In keyring mode, entered credentials are stored in the
 native OS keyring, not startup settings, and missing keys never fall back to
 the SDK chain. Credential changes require a recorder restart. Local
 purge never deletes remote objects; bucket access, retention, and deletion are
-your responsibility. See [S3 forwarding](../readme-2.md#optional-s3-forwarding).
+your responsibility. See [S3 forwarding](TECHNICAL_GUIDE.md#optional-s3-forwarding).
 
 Persisted by default: sanitized model input/output, tool definitions and declared
 tool calls, model identity, timing, HTTP status, supplied usage, evidence links.

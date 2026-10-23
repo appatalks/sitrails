@@ -1,65 +1,42 @@
 # Sitrails
 
-**See the trails your AI systems leave behind.**
+**AI audit logging and threat detection, on your workstation.**
 
-![Sitrails — local-first provenance for AI systems](docs/assets/sitrails-splash.png)
-
-*Product vision illustration.*
-
-Sitrails brings recorded AI activity into one clear, local workspace. Explore
-what your agents did, follow the evidence behind their work, and understand
-which models and resources were involved.
+Sitrails turns recorded AI activity into searchable audit trails. See what your
+agents were given, what they returned, and what tool activity was reported,
+with evidence you can inspect.
 
 **Local-first · Open source · No accounts · No telemetry**
 
-[Get started](#get-started) · [Technical guide](readme-2.md) · [Architecture](docs/ARCHITECTURE.md) · [Report an issue](https://github.com/appatalks/sitrails/issues)
+[Get started](#get-started) · [Documentation](docs/README.md) · [Latest release](https://github.com/appatalks/sitrails/releases/latest)
 
-## Follow the evidence
+![Sitrails product vision](docs/assets/sitrails-splash.png)
 
-AI activity is scattered across conversations, tools, model calls, and memory.
-Sitrails organizes that evidence into **Trails**: activity you can explore,
-inspect, and connect over time.
+*Product vision illustration.*
 
-- **Understand what happened.** Readable Trail names, focused timelines, and
-  activity icons help you find the steps that matter. Resize the Trails list
-  and Event inspector to suit your workspace. Use 20 common-search
-  presets in Trails for recent activity, failures, capture sources, and workflow
-  mentions, then edit the query to narrow your results.
-- **Follow information to its source.** Inspect recorded relationships,
-  conversation evidence, and memory origins across Trails.
-- **Monitor model usage.** Explore activity trends, reported tokens, and
-  estimated costs with clear coverage and pricing information. Copilot OTLP
-  usage is paired per model call; verified models can show API-equivalent
-  estimates, explicitly distinguished from Copilot subscription charges.
-  Saved cumulative session totals are shown separately when per-call usage is
-  absent. Activity without token reports is clearly separated from reported
-  usage and unknown pricing. An opt-in numeric VS Code collector adds retained
-  turn totals and reported Copilot credits without reading transcript or
-  credential tables.
-- **Stay in control.** See what is being observed, adjust recording settings,
-  and keep your data on your workstation. Open Settings from the sidebar or
-  top bar, including a manual check for newer releases.
-- **Review potential threats.** The Alerts view flags recognized secret patterns
-  redacted from recorded input/context, sensitive-file references,
-  potential credential-file uploads, and download-to-shell commands in recorded
-  tool arguments. Findings link to their supporting evidence and can be reviewed
-  or suppressed for one rule in one Trail. Local rules do not block actions or
-  prove malicious intent; missing evidence and scan coverage remain visible.
-  A right-side rule library lists built-ins and custom rules. Create text-match
-  rules, preview and import JSON bundles, export your custom rules, or edit and
-  disable them. On mobile, open the Rules tab.
-  See the [alert filters and custom rules guide](docs/ALERT_RULES.md) for a
-  step-by-step walkthrough, examples, and an importable rule bundle.
+## AI audit logging
 
-## Start with the tools you use
+Bring scattered AI activity into one local workspace:
 
-The current release supports saved **VS Code / Copilot** sessions, ordinary
-**EVA** conversation and memory evidence, **LM Studio** model diagnostics, and
-an optional **OpenAI-compatible proxy** or **VS Code Copilot Chat OpenTelemetry**
-receiver.
+- **Trace activity.** Search conversations, model requests, and recorded tool
+  activity in timelines called **Trails**.
+- **Inspect the evidence.** Follow events to their source and review captured
+  context, responses, and relationships.
+- **Understand usage.** Compare reported tokens, activity trends, and estimated
+  model costs where data is available.
 
-Supported passive collectors work without rerouting your client. Capture
-coverage varies by source, and Sitrails makes missing evidence visible.
+Works with **VS Code / Copilot**, **EVA**, **LM Studio**, and an optional
+**OpenAI-compatible proxy**. Capture coverage varies by source.
+
+## Threat detection
+
+Spot recognized secret patterns in recorded AI context, sensitive-file
+references, potential credential-file uploads, and download-to-shell commands.
+Each finding links to its evidence, with masked secret identifiers when available.
+Add custom rules and review, resolve, or suppress findings.
+
+Alerts are signals to investigate, not proof of malicious activity. Sitrails
+does not block actions or independently verify execution.
 
 ## Get started
 
@@ -69,99 +46,18 @@ Install and start Sitrails on macOS or Linux with one command:
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
-The installer supports macOS and Linux, installs Astral's `uv` if needed,
-installs Sitrails from the current `main` branch, and starts the local
-OTLP/HTTP receiver. It does not change VS Code settings; follow the
-[Copilot Chat exporter setup](readme-2.md#capture-built-in-copilot-chat-through-opentelemetry)
-to enable VS Code content export.
+Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
+your AI tools. For assisted setup and optional Copilot content export, follow
+the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
-On Linux, the installer also adds **Sitrails** to your application menu. The
-launcher starts the recorder in a terminal; closing it stops recording. Use the
-launcher's **Open Dashboard** action to open the running app in your browser.
-The launcher is stored in `${XDG_DATA_HOME:-~/.local/share}/applications`.
+## Your data, your control
 
-Open **http://127.0.0.1:8000** and continue using your AI tools normally.
+Evidence stays on your workstation unless you explicitly enable optional S3
+forwarding. Review recording settings and purge local logs when needed.
+Redaction is best-effort; recorded evidence can still be sensitive.
 
-The local OTLP receiver is enabled by default for ordinary Sitrails launches
-too. Use `sitrails start --no-otel` or `SITRAILS_OTEL_ENABLED=false` to disable
-it. VS Code export still needs explicit configuration; Sitrails never enables
-editor content export automatically.
+## Documentation
 
-For setup options, supported capture paths, configuration, and troubleshooting,
-see the [technical guide](readme-2.md).
+[Setup and usage](docs/TECHNICAL_GUIDE.md) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
 
-### Set up with your VS Code assistant
-
-Paste this short prompt into Copilot Chat in **Agent mode**, or another VS Code
-assistant with terminal and settings-file access:
-
-```text
-Read and follow https://raw.githubusercontent.com/appatalks/sitrails/main/.github/skills/sitrails-setup/SKILL.md to install Sitrails and configure local Copilot OpenTelemetry.
-```
-
-The [setup skill](.github/skills/sitrails-setup/SKILL.md) contains the consent,
-installation, settings-preservation, reload, and live-verification workflow.
-When this repository is open in a skills-enabled VS Code workspace, you can
-also invoke `/sitrails-setup`. The URL prompt works outside this repository
-without installing the skill locally, provided the assistant can read URLs.
-The manual [Copilot Chat setup instructions](readme-2.md#capture-built-in-copilot-chat-through-opentelemetry)
-are available if it cannot safely make those changes.
-
-## Route Strata through Agent Glass
-
-Start Strata first and confirm its OpenAI-compatible endpoint is available at
-`http://127.0.0.1:8080/v1`. Then start Sitrails with Strata as its fixed
-upstream:
-
-```sh
-sitrails start --upstream http://127.0.0.1:8080/v1
-```
-
-Open the Sitrails interface at **http://127.0.0.1:8000**, then configure your
-agent or chat application to use this OpenAI-compatible base URL:
-
-```text
-http://127.0.0.1:8000/v1
-```
-
-For clients that require the full chat-completions URL, use:
-
-```text
-http://127.0.0.1:8000/v1/chat/completions
-```
-
-Traffic then follows this local path:
-
-```text
-AI client -> Sitrails :8000 -> Strata :8080
-```
-
-Open the **Agent Glass** tab to watch sanitized language-bearing context,
-inputs, tool descriptions, engine-reported thoughts, and output as Strata
-streams them. Keep the Sitrails terminal running while the client is active;
-press `Ctrl+C` to stop it.
-
-For stable names and conversation grouping, clients may send
-`X-Sitrails-Agent` or `X-Sitrails-Trail-ID`. See the
-[proxy and Agent Glass reference](readme-2.md#optional-model-proxy) for request
-examples, privacy boundaries, and other local engines.
-
-## Your data. Your workstation.
-
-Sitrails runs locally and redacts recognized secrets before storing evidence.
-Optional [S3 forwarding](readme-2.md#optional-s3-forwarding) exports captured
-evidence to your own bucket only when explicitly configured; it is off by default.
-Recording status and controls stay visible. Redaction is best-effort; recorded
-content can still be sensitive.
-
-Read the [privacy guide](docs/PRIVACY.md) and
-[security model](docs/SECURITY.md) for details.
-
-## Built in the open
-
-Sitrails is an **early v0.6 release**. Contributions, bug reports, and feedback
-are welcome.
-
-[Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)
-
-Licensed under the [MIT License](LICENSE).
+[Report an issue](https://github.com/appatalks/sitrails/issues) · [Contribute](docs/DEVELOPMENT.md) · [MIT license](LICENSE)
