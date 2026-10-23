@@ -116,7 +116,14 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         item.dataset.alertId = alert.alert_id;
         const heading = node("header");
         heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
-        item.append(heading, node("p", alert.explanation));
+        const summaries = {
+          "secret-in-context": "Secret pattern detected in model context. Review the captured secret in Alert details.",
+          "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
+          "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
+          "download-and-execute": "Recorded command pipes downloaded content to a shell.",
+        };
+        const summary = summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
+        item.append(heading, node("p", summary.length > 160 ? `${summary.slice(0, 157)}...` : summary, "alert-summary"));
         item.append(node("p", `${formatTimestamp(alert.timestamp)} / ${alert.source} / ${alert.confidence} confidence / ${alert.status}`, "alert-meta"));
         const identity = node("details", undefined, "alert-details");
         identity.open = previous?.item.querySelector("details").open || false;
@@ -138,7 +145,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         collapse.addEventListener("click", () => {
           identity.open = false; identity.querySelector("summary").focus();
         });
-        identity.append(fields, recorded, collapse);
+        identity.append(node("p", alert.explanation, "alert-explanation"), fields, recorded, collapse);
         item.append(identity);
         const controls = node("div", undefined, "alert-actions");
         const evidence = node("button", "Open evidence", "button secondary");

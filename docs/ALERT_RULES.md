@@ -71,7 +71,9 @@ recorded tool arguments.
    All selected filters must match. These are display filters, not saved rules.
 4. Select **Open evidence** on a finding to inspect its supporting Trail and event.
 
-Expand **Alert details** to view the supporting event, Trail name, and sanitized
+Findings show a concise one-line summary; long custom-rule summaries are capped
+at 160 characters and visually truncated to fit. Expand **Alert details** for the
+complete explanation, supporting event, Trail name, and sanitized
 payload directly in Alerts. Rule and evidence IDs have labelled, selectable
 fields with copy buttons. Details stay expanded across automatic refreshes;
 use the heading or **Collapse details** to close them deliberately.

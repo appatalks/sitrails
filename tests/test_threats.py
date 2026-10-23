@@ -354,6 +354,17 @@ def test_secret_context_alert_browser(settings, request, width):
                 expect(page.locator(".alert-item")).to_contain_text(
                     "Secret pattern in model context"
                 )
+                summary = page.locator(".alert-summary")
+                expect(summary).to_have_text(
+                    "Secret pattern detected in model context. "
+                    "Review the captured secret in Alert details."
+                )
+                expect(summary).not_to_contain_text("SHA-256")
+                assert summary.evaluate(
+                    "element => element.scrollHeight <= "
+                    "Math.ceil(parseFloat(getComputedStyle(element).lineHeight)) + 1"
+                )
+                expect(page.locator(".alert-explanation")).not_to_be_visible()
                 expect(page.locator(".alert-item")).to_contain_text("API/access key format")
                 expect(page.locator(".alert-item")).to_contain_text("sk-s...[REDACTED]...6789")
                 expect(page.locator(".alert-item")).to_contain_text("SHA-256:")
@@ -361,6 +372,8 @@ def test_secret_context_alert_browser(settings, request, width):
                 page.locator("#alerts-severity").select_option("high")
                 expect(page.locator(".alert-item")).to_have_count(1)
                 page.locator(".alert-details summary").click()
+                expect(page.locator(".alert-explanation")).to_be_visible()
+                expect(page.locator(".alert-explanation")).to_contain_text("SHA-256:")
                 captured = page.locator(".alert-captured-secret")
                 expect(captured).to_contain_text("Captured secret")
                 expect(captured).to_contain_text("sk-s...[REDACTED]...6789")
@@ -397,6 +410,22 @@ def test_secret_context_alert_browser(settings, request, width):
                 expect(page.locator(".alert-recorded-evidence")).to_contain_text(
                     "No payload available"
                 )
+                verbose_explanation = "Synthetic reviewer note. " * 30
+
+                def verbose_alert(route):
+                    response = route.fetch()
+                    report = response.json()
+                    report["items"][0]["rule_id"] = "custom-verbose"
+                    report["items"][0]["explanation"] = verbose_explanation
+                    route.fulfill(json=report)
+
+                page.route("**/api/alerts?*", verbose_alert)
+                page.reload()
+                expect(page.locator(".alert-summary")).to_have_text(
+                    verbose_explanation.strip()[:157] + "..."
+                )
+                page.locator(".alert-details summary").click()
+                expect(page.locator(".alert-explanation")).to_have_text(verbose_explanation)
             finally:
                 browser.close()
 

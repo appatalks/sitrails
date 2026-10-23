@@ -159,7 +159,7 @@ Read the [privacy guide](docs/PRIVACY.md) and
 
 ## Built in the open
 
-Sitrails is an **early v0.4 release**. Contributions, bug reports, and feedback
+Sitrails is an **early v0.6 release**. Contributions, bug reports, and feedback
 are welcome.
 
 [Developer guide](docs/DEVELOPMENT.md) · [Design decisions](docs/adr/) · [Issues](https://github.com/appatalks/sitrails/issues)
