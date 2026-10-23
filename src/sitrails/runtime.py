@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
+
 import uvicorn
+from pydantic import JsonValue
 
 from sitrails.app import create_app
 from sitrails.config import Settings
 from sitrails.startup import StartupManager, StartupSettings, load_startup
+from sitrails.storage import Store
 
 
 def run_recorder(base: Settings, locked: dict[str, bool]) -> None:
     path = base.home / "startup.json"
     configured = load_startup(path, base)
+    purge_result: dict[str, JsonValue] | None = None
     while True:
         values = StartupSettings.from_settings(configured).model_dump()
         values.update(locked)
         configured = StartupSettings.model_validate(values).apply(base)
         startup = StartupManager(configured, path, locked)
+        startup.purge_result = purge_result
         app = create_app(configured, startup=startup)
         server = uvicorn.Server(uvicorn.Config(
             app, host="127.0.0.1", port=configured.port, access_log=False,
@@ -45,4 +52,10 @@ def run_recorder(base: Settings, locked: dict[str, bool]) -> None:
         server.run()
         if not requested:
             return
+        if startup.purge_requested:
+            try:
+                purge_result = {"status": "completed", **Store(configured.home).purge_evidence()}
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logging.getLogger("sitrails").error("Local evidence purge failed: %s", exc)
+                purge_result = {"status": "failed", "message": str(exc)}
         configured = startup.pending()

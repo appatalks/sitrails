@@ -39,7 +39,8 @@ inspect, and connect over time.
 - **Stay in control.** See what is being observed, adjust recording settings,
   and keep your data on your workstation. Open Settings from the sidebar or
   top bar, including a manual check for newer releases.
-- **Review potential threats.** The Alerts view flags sensitive-file references,
+- **Review potential threats.** The Alerts view flags recognized secret patterns
+  redacted from recorded input/context, sensitive-file references,
   potential credential-file uploads, and download-to-shell commands in recorded
   tool arguments. Findings link to their supporting evidence and can be reviewed
   or suppressed for one rule in one Trail. Local rules do not block actions or

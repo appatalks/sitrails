@@ -54,10 +54,12 @@ def test_s3_startup_roundtrip_and_legacy_configuration(settings):
     assert load_startup(path, settings) == configured
 
 
-async def test_startup_api_pending_validation_and_restart(settings):
+async def test_startup_api_pending_validation_and_restart(settings, monkeypatch):
     import httpx
 
     from sitrails.app import create_app
+
+    monkeypatch.setattr("sitrails.s3_forwarding.S3Forwarder.require_dependencies", lambda: None)
 
     settings = replace(settings, capture_content=False)
     startup = StartupManager(settings, locked={"capture_content": False})
@@ -114,6 +116,8 @@ async def test_embedded_launch_does_not_claim_restart_support(client):
 
 def test_managed_restart_reloads_configuration(settings, monkeypatch):
     from sitrails.runtime import run_recorder
+
+    monkeypatch.setattr("sitrails.s3_forwarding.S3Forwarder.require_dependencies", lambda: None)
 
     launched = []
     managers = []
@@ -213,6 +217,7 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
     )
     backend.delete_password.side_effect = lambda service, username: vault.pop(username)
     monkeypatch.setattr("sitrails.s3_credentials.native_backend", lambda: backend)
+    monkeypatch.setattr("sitrails.s3_forwarding.S3Forwarder.require_dependencies", lambda: None)
 
     def factory(port):
         configured = replace(settings, port=port, capture_content=False)
@@ -230,7 +235,7 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.goto(base)
                 page.locator("#settings-open").click()
                 expect(page.locator("#startup-capture_content")).to_be_disabled()
-                expect(page.locator("#startup-restart")).to_be_disabled()
+                expect(page.locator("#startup-restart")).to_be_enabled()
                 expect(page.locator("#s3-keyring-status")).to_have_text(
                     "No credentials stored in the system keyring."
                 )
@@ -289,7 +294,7 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.locator("#startup-save").scroll_into_view_if_needed()
                 expect(page.locator("#startup-restart")).to_be_visible()
-                assert page.locator("#settings-dialog").evaluate(
+                assert page.locator("#settings-section").evaluate(
                     "element => element.scrollWidth <= element.clientWidth + 1"
                 )
                 page.screenshot(path=str(tmp_path / "startup-mobile.png"), full_page=True)
@@ -359,7 +364,7 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
                         page.locator("#settings-open").click()
                         page.locator("#startup-restart").click()
                         page.locator("#restart-confirm").click()
-                        page.wait_for_url(new_url + "/", timeout=15000)
+                        page.wait_for_url(new_url + "/#settings", timeout=15000)
                         page.locator("#settings-open").click()
                         expect(page.locator("#startup-status")).to_contain_text("No pending")
                         expect(page.locator("#startup-port")).to_have_value(str(new_port))

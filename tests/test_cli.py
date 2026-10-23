@@ -149,8 +149,10 @@ def test_latest_release_requires_stable_semver_tag():
             raise AssertionError("invalid release tag was accepted")
 
 
-def test_install_release_uses_uv_tool(monkeypatch):
+@pytest.mark.parametrize("s3_enabled", [False, True])
+def test_install_release_uses_uv_tool(monkeypatch, s3_enabled):
     commands = []
+    monkeypatch.setattr("sitrails.updater.find_spec", lambda name: object() if s3_enabled else None)
     monkeypatch.setattr("sitrails.updater.shutil.which", lambda name: "/usr/bin/uv")
     monkeypatch.setattr(
         "sitrails.updater.subprocess.run",
@@ -168,6 +170,7 @@ def test_install_release_uses_uv_tool(monkeypatch):
                 "tool",
                 "install",
                 "--force",
+                *(["--extra", "s3"] if s3_enabled else []),
                 "https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz",
             ],
             False,

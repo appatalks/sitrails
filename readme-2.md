@@ -50,16 +50,19 @@ The bucket must already exist. Use the AWS SDK's standard credential chain
 (for example an AWS profile selected with `AWS_PROFILE`, or a workload role).
 Sitrails does not store AWS credentials in its settings or captured evidence.
 Alternatively, open **Settings > Audit-log forwarding** to configure the bucket,
-object prefix, AWS region, and an optional local AWS profile name. Save startup
-changes and restart the recorder to apply them. Leave the bucket blank, save,
+object prefix, AWS region, and an optional local AWS profile name. Click **Save
+and restart**, then confirm the restart to apply them. Leave the bucket blank, save,
 and restart to disable uploads. Saved startup settings take precedence over the
 environment defaults. The optional S3 SDK must be installed before enabling forwarding.
 
-For in-app credentials, select **Use system-keyring credentials** and enter the
+For in-app credentials, enter the
 access key ID, secret access key, and optional temporary session token in the
-masked fields. **Save / replace credentials** stores them in the native OS
-keyring, separately from startup settings and captured evidence. Save the startup
-configuration and restart the recorder to apply the selection. Credential-only
+masked fields, then click **Save and restart** and confirm. Saving new keys
+automatically selects system-keyring credentials and clears the AWS profile.
+Keys are stored in the native OS keyring, separately from startup settings and
+captured evidence. To use keys already stored there, select **Use system-keyring
+credentials** without re-entering them. **Save startup changes** saves without
+restarting; **Save / replace credentials** saves only the keys. Credential-only
 replacements and removals also require a restart because a running S3 client can
 retain credentials in memory. **Remove credentials** does not revoke them at AWS.
 
@@ -340,8 +343,11 @@ send a stable `X-Sitrails-Agent` or `X-Sitrails-Trail-ID` header.
 
 Terminals stay in first-seen order rather than moving when another event
 arrives or a request completes. New streams append at the end, and updates
-do not change the current page. **Clear completed** explicitly removes
-completed panes and closes those gaps.
+do not change the current page. **Clear completed** removes completed streams
+from the recorder's in-memory Agent Glass buffer, so they stay cleared after
+refreshing the page. Active streams and recorded Trails/payloads are preserved.
+New activity can create a fresh pane for a cleared stream. This is not a local
+evidence purge, and cleared buffered streams are no longer available to Save JSONL.
 
 Titles prefer an explicit client label such as `X-Sitrails-Agent`; otherwise,
 they use the first nonblank line of the first captured user request, after
@@ -471,7 +477,9 @@ documented last-activity semantics.
 ### Settings
 
 Open Settings from the sidebar or the top-bar button. Both open the same
-preferences dialog; the top-bar button remains available on mobile.
+full-page view at `/#settings`; it is also available in the mobile section menu.
+Browser back/forward navigation and refreshing the page preserve the selected
+section. Saving display preferences keeps Settings open.
 
 **Check for updates** contacts GitHub only when clicked and compares the running
 version with the latest stable release. It shows the release link, an update
@@ -492,10 +500,19 @@ before replacing collectors. Existing evidence is retained.
 data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture
 source permissions. **Save startup changes** persists a pending configuration;
 it does not change the running recorder. **Discard pending changes** restores the
-active configuration. **Restart recorder** shows a confirmation with the changes,
+active configuration. **Save and restart** saves current edits and shows a confirmation,
 gracefully stops collectors and the listener, and reconnects the browser. Active
 proxy requests block restart; retry when they finish. Embedded launches without
 managed restart display manual restart guidance instead.
+
+**Local storage > Purge local logs...** opens a confirmation before permanently
+removing all local Trails, events, relationships, and captured payloads. Cancel
+leaves evidence unchanged. Confirming briefly stops the recorder, runs the purge,
+restarts capture with a fresh boundary, and returns to Settings with removal
+counts or an error. Settings, credentials, original source logs, and uploaded S3
+objects are preserved. No backup is created. Apply pending startup changes and
+wait for active proxy requests to finish before purging. Embedded launches must
+use the stopped-recorder CLI procedure below instead.
 
 Explicit privacy restrictions still take precedence: `--metadata-only`,
 `--passive-only`, `--no-otel`, `--no-discovery`, `--no-eva`, `--no-lmstudio`, and
@@ -734,7 +751,8 @@ See [the supported session formats, recovery behavior, and limits](docs/ADAPTERS
 
 There is no automatic retention deletion. Storage grows with usage.
 To permanently clear recorded evidence and captured payloads without deleting
-settings or source archives, stop the app and run:
+settings or source archives, use **Settings > Local storage > Purge local logs...**
+and confirm. Alternatively, stop the app and run:
 
 ```sh
 sitrails purge --confirm

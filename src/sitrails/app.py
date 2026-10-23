@@ -42,7 +42,7 @@ from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json
 from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
-from sitrails.s3_forwarding import S3Forwarder
+from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.updater import UpdateError, check_for_updates
@@ -392,6 +392,8 @@ def create_app(
         try:
             desired = StartupSettings.model_validate(parse_json(bytes(body)))
             await anyio.to_thread.run_sync(partial(startup.save, desired))
+        except S3DependencyUnavailable as exc:
+            raise HTTPException(422, str(exc)) from None
         except (ValueError, RecursionError):
             raise HTTPException(
                 422, "Invalid startup settings or launch restriction; check paths, ports, "
@@ -435,6 +437,37 @@ def create_app(
             raise HTTPException(503, "System keyring is unavailable or locked") from None
         startup.credentials_changed = True
         return {"available": True, "stored": False}
+
+    @app.post("/api/purge")
+    async def purge_local_evidence(request: Request) -> Response:
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            raise HTTPException(415, "Purge confirmation requires application/json")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 1024:
+                raise HTTPException(413, "Purge confirmation exceeds 1 KiB")
+        try:
+            confirmed = parse_json(bytes(body)) == {"confirm": "purge-local-events"}
+        except (ValueError, RecursionError):
+            confirmed = False
+        if not confirmed:
+            raise HTTPException(422, "Explicit confirmation is required to purge local evidence")
+        async with collector_lock:
+            if recorder.active:
+                raise HTTPException(409, "Wait for active proxy requests to finish before purging")
+            if startup.report()["restart_required"]:
+                raise HTTPException(409, "Apply pending startup changes before purging local logs")
+            try:
+                next_url = startup.prepare_restart()
+            except (ValueError, OSError) as exc:
+                raise HTTPException(409, str(exc)) from None
+            startup.purge_requested = True
+            recorder.configuration_transition = True
+            return JSONResponse(
+                {"purging": True, "url": next_url},
+                background=BackgroundTask(startup.restart) if startup.restart else None,
+            )
 
     @app.post("/api/restart")
     async def restart_recorder() -> Response:
@@ -685,6 +718,11 @@ def create_app(
         since: int = Query(default=0, ge=0),
     ) -> dict[str, JsonValue]:
         return agent_glass.snapshot(since)
+
+    @app.post("/api/agent-glass/clear-completed")
+    async def clear_completed_glass_sessions() -> dict[str, list[str]]:
+        async with collector_lock:
+            return {"cleared": agent_glass.clear_completed()}
 
     @app.get("/api/agent-glass/{session_id}/log")
     async def agent_glass_log(session_id: UUID) -> Response:

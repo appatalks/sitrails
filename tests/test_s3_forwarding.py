@@ -285,7 +285,43 @@ def test_sdk_permission_failure_and_retry(settings, monkeypatch):
     forwarder.close()
 
 
-def test_sdk_uses_configured_profile(settings, monkeypatch):
+async def test_missing_sdk_cannot_persist_or_restart_into_enabled_forwarding(settings, monkeypatch):
+    from sitrails.startup import StartupManager, StartupSettings, save_startup
+
+    def missing(name):
+        raise ImportError("Synthetic unavailable optional SDK")
+
+    monkeypatch.setattr("sitrails.s3_forwarding.import_module", missing)
+    startup = StartupManager(settings)
+    restarted = []
+    startup.restart = lambda: restarted.append(True)
+    app = create_app(settings, startup=startup)
+    desired = StartupSettings.from_settings(replace(settings, s3_bucket="test-bucket"))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as api:
+            response = await api.put("/api/startup-settings", json=desired.model_dump(mode="json"))
+            assert response.status_code == 422
+            assert "install sitrails[s3]" in response.json()["detail"]
+            assert startup.pending().s3_bucket == ""
+            save_startup(startup.path, desired, settings)
+            response = await api.post("/api/restart")
+            assert response.status_code == 409
+            assert "install sitrails[s3]" in response.json()["detail"]
+            assert not startup.restarting
+            assert not restarted
+            assert not app.state.recorder.configuration_transition
+            cleared = StartupSettings.from_settings(settings)
+            response = await api.put("/api/startup-settings", json=cleared.model_dump(mode="json"))
+            assert response.status_code == 200
+            assert startup.pending().s3_bucket == ""
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+@pytest.mark.parametrize("profile", ["audit", ""])
+def test_sdk_uses_configured_profile(settings, monkeypatch, profile):
     from unittest.mock import Mock
 
     boto3 = pytest.importorskip("boto3")
@@ -293,11 +329,11 @@ def test_sdk_uses_configured_profile(settings, monkeypatch):
     factory = Mock(return_value=session)
     monkeypatch.setattr(boto3, "Session", factory)
     configured = replace(
-        settings, s3_bucket="test-bucket", s3_profile="audit", s3_region="us-east-1",
+        settings, s3_bucket="test-bucket", s3_profile=profile, s3_region="us-east-1",
     )
     forwarder = S3Forwarder(Store(settings.home), configured)
     assert forwarder.connect() is session.client.return_value
-    factory.assert_called_once_with(profile_name="audit")
+    factory.assert_called_once_with(profile_name=profile or None)
     assert session.client.call_args.kwargs["region_name"] == "us-east-1"
     assert session.client.call_args.kwargs["config"].ignore_configured_endpoint_urls
 
@@ -344,17 +380,6 @@ async def test_worker_failure_is_reported_and_stop_is_prompt(settings, caplog):
 
 async def test_app_worker_uploads_proxy_events_and_reports_status(settings, monkeypatch):
     client = FakeS3()
-    delivered = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    original = S3Forwarder.forward_once
-
-    def forward(self, stop=None):
-        uploaded = original(self, stop)
-        if uploaded:
-            loop.call_soon_threadsafe(delivered.set)
-        return uploaded
-
-    monkeypatch.setattr(S3Forwarder, "forward_once", forward)
     monkeypatch.setattr(
         S3Forwarder, "create",
         classmethod(lambda cls, store, settings: cls(store, settings, client)),
@@ -376,8 +401,12 @@ async def test_app_worker_uploads_proxy_events_and_reports_status(settings, monk
                 "model": "fixture", "messages": [{"role": "user", "content": "hello"}],
             })
             assert response.status_code == 200
-            await asyncio.wait_for(delivered.wait(), timeout=5)
-            status = (await api.get("/api/status")).json()
+            async with asyncio.timeout(5):
+                while True:
+                    status = (await api.get("/api/status")).json()
+                    if status["s3_forwarding"]["pending_events"] == 0:
+                        break
+                    await asyncio.sleep(0.02)
             assert status["recording"] is True
             assert status["s3_forwarding"]["enabled"] is True
             assert status["s3_forwarding"]["pending_events"] == 0

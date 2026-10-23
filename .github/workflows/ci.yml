@@ -50,4 +50,4 @@ jobs:
           python-version: "3.11"
       - run: uv sync --locked
       - run: uv run playwright install --with-deps chromium
-      - run: uv run pytest tests/test_browser.py --browser-tests
+      - run: uv run pytest --browser-tests

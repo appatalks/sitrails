@@ -33,6 +33,11 @@ class Finding:
 
 
 BUILTIN_RULES: list[dict[str, JsonValue]] = [
+    {"id": "secret-in-context", "name": "Secret pattern in model context",
+     "description": "Recognized credential formats redacted from recorded input/context "
+     "evidence. Credential validity and delivery to a model are not verified.",
+     "category": "sensitive_access", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
     {"id": "sensitive-file-access", "name": "Sensitive-file references",
      "description": "Credential-bearing paths in recorded tool arguments; sample .env files "
      "are excluded. Access and disclosure are not proven.",
@@ -48,6 +53,41 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "category": "execution", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
 ]
+
+
+def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Finding]:
+    if event.kind not in {"model.request", "user.message", "eva.turn.user"}:
+        return []
+    labels = {
+        "credential_format": "API/access key format", "private_key": "private key",
+        "jwt": "JWT format", "authorization": "authorization header format",
+    }
+    matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
+    if not matched:
+        return []
+    identity = []
+    identifiers = event.attributes.get("context_identifiers", [])
+    if isinstance(identifiers, list):
+        for item in identifiers[:16]:
+            if not isinstance(item, dict):
+                continue
+            provider = item.get("provider")
+            mask = item.get("mask")
+            fingerprint = item.get("fingerprint")
+            if isinstance(provider, str) and isinstance(mask, str):
+                detail = f"Likely type: {provider}; masked identifier: {mask}"
+                if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+                    detail += f"; SHA-256: {fingerprint}"
+                identity.append(detail + ".")
+    return [Finding(
+        "secret-in-context", "sensitive_access", "high", "Secret pattern in model context",
+        "Recognized secret patterns were redacted from recorded input/context evidence: "
+        + ", ".join(matched) + ". Full secret values are not included in this alert. "
+        + " ".join(identity) + (" " if identity else "")
+        + "Use the linked source and Trail to locate the owning account/project; "
+        "provider labels and fingerprints do not verify ownership. "
+        "Credential validity, malicious intent, and delivery to a model are not verified.",
+    )]
 
 
 def rule_version(rule: AlertRule) -> int:

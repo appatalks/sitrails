@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from uuid import UUID, uuid4
 
@@ -7,7 +8,7 @@ import pytest
 
 from sitrails.models import Actor, AlertQuery, AlertRuleBundle, Event, Source
 from sitrails.storage import Store
-from sitrails.threats import detect, detect_custom, rule_version
+from sitrails.threats import detect, detect_context_secrets, detect_custom, rule_version
 
 
 def custom_rule(**changes):
@@ -56,7 +57,7 @@ async def test_rule_import_is_atomic_and_rejects_secrets(client):
     await http.post("/api/alert-rules", json={"rules": [custom_rule()]})
     conflicting = {"rules": [custom_rule(id="custom-new"), custom_rule()]}
     assert (await http.post("/api/alert-rules", json=conflicting)).status_code == 409
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 4
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 5
     secret = custom_rule(id="custom-secret", description="password=synthetic-secret-canary")
     assert (await http.post("/api/alert-rules", json={"rules": [secret]})).status_code == 409
     assert "synthetic-secret-canary" not in str(app.state.store.preferences("alert-rules"))
@@ -66,11 +67,11 @@ async def test_rule_library_api_and_historical_rescan(client):
     http, app = client
     app.state.store.append(tool_event(), {"arguments": {"command": "wget example.invalid"}})
     assert (await http.get("/api/alerts")).json()["total"] == 0
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 3
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 4
     bundle = {"schema_version": 1, "rules": [custom_rule()]}
     created = await http.post("/api/alert-rules", json=bundle)
     assert created.status_code == 200
-    assert len(created.json()["rules"]) == 4
+    assert len(created.json()["rules"]) == 5
     assert (await http.get("/api/alerts")).json()["total"] == 1
     assert (await http.post("/api/alert-rules", json=bundle)).status_code == 409
     invalid = await http.post("/api/alert-rules", json={"rules": [custom_rule(id="builtin")]})
@@ -85,9 +86,9 @@ async def test_rule_library_api_and_historical_rescan(client):
     updated = await http.put("/api/alert-rules/custom-network-tool", json=disabled)
     assert updated.status_code == 200
     assert (await http.get("/api/alerts")).json()["total"] == 2
-    assert len(Store(app.state.store.home).alert_rules()["rules"]) == 4
+    assert len(Store(app.state.store.home).alert_rules()["rules"]) == 5
     assert (await http.delete("/api/alert-rules/custom-network-tool")).status_code == 200
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 3
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 4
     assert (await http.delete("/api/alert-rules/download-and-execute")).status_code == 404
     assert (await http.get("/api/alerts")).json()["total"] == 2
 
@@ -98,6 +99,323 @@ def tool_event(kind="tool.started", **kwargs):
         actor=Actor(type="tool", name="run_in_terminal"), kind=kind,
         subject="Recorded tool", **kwargs,
     )
+
+
+@pytest.mark.parametrize("kind", ["model.request", "user.message", "eva.turn.user"])
+@pytest.mark.parametrize("category", ["credential_format", "private_key", "jwt", "authorization"])
+def test_context_secret_patterns_use_safe_redaction_counts(kind, category):
+    findings = detect_context_secrets(tool_event(kind), {category: 1})
+    assert len(findings) == 1
+    assert findings[0].rule_id == "secret-in-context"
+    assert findings[0].severity == "high"
+
+
+def test_context_secret_rule_excludes_outputs_and_non_secret_redactions():
+    for kind in ("model.response", "assistant.message", "tool.completed"):
+        assert not detect_context_secrets(tool_event(kind), {"credential_format": 1})
+    for counts in ({}, {"reasoning_omitted": 1}, {"sensitive_field": 1}):
+        assert not detect_context_secrets(tool_event("model.request"), counts)
+
+
+def test_context_secret_identifiers_preserve_masked_identity_not_payload(tmp_path):
+    import hashlib
+
+    store = Store(tmp_path / "data")
+    secret = "ghp_syntheticDistinctKeyForRevocation123456"
+    recorded = store.append(tool_event("model.request"), {"messages": [
+        {"role": "user", "content": "Synthetic context " + secret},
+    ]})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    assert "GitHub personal access token" in alert["explanation"]
+    assert "ghp_...[REDACTED]...3456" in alert["explanation"]
+    assert hashlib.sha256(secret.encode()).hexdigest() in alert["explanation"]
+    assert secret not in json.dumps(alert)
+    assert secret not in recorded.model_dump_json()
+    payload = store.objects.get(recorded.payload_ref)
+    assert "ghp_" not in json.dumps(payload)
+    assert "3456" not in json.dumps(payload)
+    assert "[REDACTED]" in json.dumps(payload)
+
+
+def test_context_secret_identifier_enrichment_links_original_input(tmp_path):
+    store = Store(tmp_path / "data")
+    original = store.append(tool_event("user.message"))
+    store.scan_threats()
+    enrichment = original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload",
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    })
+    secret = "ghp_syntheticLateKeyForRevocation987654"
+    store.append(enrichment, {"content": secret})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    assert alert["event_id"] == str(original.event_id)
+    assert "ghp_...[REDACTED]...7654" in alert["explanation"]
+    assert secret not in json.dumps(alert)
+    descriptor = store.event_payload(original.event_id)
+    assert descriptor["context_identifiers"][0]["mask"] == "ghp_...[REDACTED]...7654"
+    assert descriptor["recovered"] is True
+
+
+def test_context_secret_late_identity_keeps_review_status(tmp_path):
+    store = Store(tmp_path / "data")
+    secret = "ghp_syntheticLateKeyForRevocation987654"
+    original = store.append(tool_event("user.message"), {"content": secret})
+    historical = original.model_copy(update={"attributes": {}})
+    with store.connection() as db:
+        db.execute("UPDATE events SET envelope=? WHERE event_id=?", (
+            historical.model_dump_json(), str(original.event_id),
+        ))
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    assert "masked identifier" not in alert["explanation"]
+    store.review_alert(UUID(alert["alert_id"]), "resolved")
+    enrichment = original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    })
+    store.append(enrichment, {"content": secret})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery(status="resolved"))
+    assert report["total"] == 1
+    assert report["items"][0]["alert_id"] == alert["alert_id"]
+    assert "ghp_...[REDACTED]...7654" in report["items"][0]["explanation"]
+
+
+def test_context_identifiers_do_not_retain_private_material_or_basic_auth():
+    from sitrails.redaction import sanitize
+
+    values = [
+        "-----BEGIN PRIVATE KEY-----\nsynthetic-private-material\n-----END PRIVATE KEY-----",
+        "eyJzeW50aGV0aWMiOiJ0ZXN0In0.eyJub3RfcmVhbCI6dHJ1ZX0.c3ludGhldGlj",
+        "Basic c3ludGhldGljOnBhc3N3b3Jk", "Bearer short",
+    ]
+    for value in values:
+        sanitized = sanitize({"content": value}, identify=True)
+        assert sanitized.identifiers[0]["mask"] == "[REDACTED]"
+        assert value not in json.dumps(sanitized.identifiers)
+        if value.startswith(("Basic", "Bearer short")):
+            assert "fingerprint" not in sanitized.identifiers[0]
+    assert not sanitize({"content": "ghp_syntheticDefault123456789"}).identifiers
+    many = " ".join(f"ghp_syntheticDistinctKey{index:04d}" for index in range(30))
+    assert len(sanitize({"content": many}, identify=True).identifiers) == 16
+    duplicate = "ghp_syntheticRepeated123456789"
+    assert len(sanitize({"content": f"{duplicate} {duplicate}"}, identify=True).identifiers) == 1
+
+
+@pytest.mark.parametrize("secret,label", [
+    ("github_pat_syntheticDistinct123456789", "GitHub fine-grained"),
+    ("AKIA0000000000000000", "AWS access key ID"),
+    ("xoxb-syntheticDistinct123456789", "Slack token"),
+    ("AIza" + "SYNTHETIC" * 4, "Google API key"),
+    ("sk-ant-syntheticDistinct123456789", "Anthropic-style"),
+    ("sk-syntheticDistinct123456789", "OpenAI-compatible"),
+])
+def test_context_secret_identifier_provider_hints(secret, label):
+    from sitrails.redaction import sanitize
+
+    sanitized = sanitize({"content": secret}, identify=True)
+    assert label in sanitized.identifiers[0]["provider"]
+    assert secret not in json.dumps(sanitized.identifiers)
+
+
+def test_context_secret_scan_redacts_values_and_deduplicates_enrichment(tmp_path):
+    store = Store(tmp_path / "data")
+    secret = "sk-syntheticContextSecret123456789"
+    original = store.append(tool_event("model.request"), {"messages": [
+        {"role": "system", "content": "Context contains " + secret},
+    ]})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(original.event_id)
+    assert report["items"][0]["rule_id"] == "secret-in-context"
+    assert secret not in json.dumps(report)
+    assert secret not in json.dumps(store.objects.get(original.payload_ref))
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    late_original = store.append(tool_event("user.message"))
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    enrichment = late_original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload",
+        "attributes": {"enriches_event_id": str(late_original.event_id)},
+    })
+    store.append(enrichment, {"content": "Captured input " + secret})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 2
+    assert {item["event_id"] for item in store.threat_alerts(AlertQuery())["items"]} == {
+        str(original.event_id), str(late_original.event_id),
+    }
+
+
+def test_context_secret_rule_rescans_existing_redacted_events_once(tmp_path):
+    store = Store(tmp_path / "data")
+    event = store.append(tool_event("user.message"), {"content": "ghp_syntheticContext12345"})
+    with store.connection() as db:
+        db.execute("UPDATE threat_scan SET last_seq=(SELECT max(seq) FROM events),checked=1")
+    store.scan_threats(limit=1)
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(event.event_id)
+    assert report["coverage"]["checked"] == 1
+    assert report["coverage"]["pending"] == 0
+    Store(store.home).scan_threats(limit=1)
+    assert store.threat_alerts(AlertQuery())["coverage"]["checked"] == 1
+
+
+@pytest.mark.parametrize("secret", [
+    "sk-syntheticContextSecret123456789", "ghp_syntheticContextSecret1234",
+    "github_pat_syntheticContextSecret1234", "AKIA0000000000000000",
+    "xoxb-synthetic-context-1234", "AIza" + "SYNTHETIC" * 4,
+    "eyJzeW50aGV0aWMiOiJ0ZXN0In0.eyJub3RfcmVhbCI6dHJ1ZX0.c3ludGhldGlj",
+    "Bearer synthetic-context-not-a-real-credential",
+    "-----BEGIN PRIVATE KEY-----\nsynthetic-not-a-real-key\n-----END PRIVATE KEY-----",
+])
+def test_real_context_patterns_are_alerted_only_after_redaction(tmp_path, secret):
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event("model.request"), {"messages": [
+        {"role": "system", "content": "Synthetic context: " + secret},
+    ]})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert secret not in json.dumps(report)
+    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+async def test_secret_context_proxy_alert_is_redacted_and_reviewable(client):
+    http, app = client
+    secret = "sk-syntheticProxyContext123456789"
+    response = await http.post("/v1/chat/completions", json={
+        "model": "fixture-model", "messages": [
+            {"role": "system", "content": "Synthetic context: " + secret},
+            {"role": "user", "content": "Summarize the provided context."},
+        ],
+    })
+    assert response.status_code == 200
+    alerts = await http.get("/api/alerts?severity=high&category=sensitive_access")
+    assert alerts.json()["total"] == 1
+    alert = alerts.json()["items"][0]
+    assert alert["rule_id"] == "secret-in-context"
+    assert secret not in alerts.text
+    recorded = await http.get(f"/api/events/{alert['event_id']}")
+    assert recorded.json()["kind"] == "model.request"
+    assert recorded.json()["redactions"]["credential_format"] > 0
+    payload = await http.get(f"/api/objects/{recorded.json()['payload_ref']}")
+    assert secret not in payload.text
+    assert "[REDACTED]" in payload.text
+    reviewed = await http.put(f"/api/alerts/{alert['alert_id']}", json={"action": "resolved"})
+    assert reviewed.status_code == 200
+    assert (await http.get("/api/alerts?status=resolved")).json()["total"] == 1
+    assert app.state.store.trails()["total"] == 1
+
+
+async def test_secret_context_without_capture_does_not_claim_detection(client):
+    http, _ = client
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    assert (await http.put("/api/settings", json={
+        **preferences, "capture_content": False,
+    })).status_code == 200
+    response = await http.post("/v1/chat/completions", json={
+        "model": "fixture-model", "messages": [
+            {"role": "user", "content": "sk-syntheticUncapturedContext123456789"},
+        ],
+    })
+    assert response.status_code == 200
+    assert (await http.get("/api/alerts")).json()["total"] == 0
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_secret_context_alert_browser(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from dataclasses import replace
+
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    store = Store(settings.home)
+    secret = "sk-syntheticBrowserContext123456789"
+    store.append(tool_event("model.request"), {"messages": [
+        {"role": "system", "content": "Large recorded context " + "x" * 70000},
+        {"role": "system", "content": "Synthetic context: " + secret},
+    ]})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#alerts")
+                expect(page.locator(".alert-item")).to_have_count(1)
+                expect(page.locator(".alert-item")).to_contain_text(
+                    "Secret pattern in model context"
+                )
+                expect(page.locator(".alert-item")).to_contain_text("API/access key format")
+                expect(page.locator(".alert-item")).to_contain_text("sk-s...[REDACTED]...6789")
+                expect(page.locator(".alert-item")).to_contain_text("SHA-256:")
+                expect(page.locator("body")).not_to_contain_text(secret)
+                page.locator("#alerts-severity").select_option("high")
+                expect(page.locator(".alert-item")).to_have_count(1)
+                page.locator(".alert-details summary").click()
+                captured = page.locator(".alert-captured-secret")
+                expect(captured).to_contain_text("Captured secret")
+                expect(captured).to_contain_text("sk-s...[REDACTED]...6789")
+                expect(captured.get_by_label("SHA-256", exact=True)).to_have_value(
+                    hashlib.sha256(secret.encode()).hexdigest()
+                )
+                assert captured.evaluate(
+                    "element => element.previousElementSibling.textContent.startsWith('Evidence')"
+                )
+                assert captured.evaluate(
+                    "element => element.nextElementSibling.textContent === "
+                    "'Sanitized recorded payload'"
+                )
+                expect(page.locator(".alert-payload")).to_contain_text("Large recorded context")
+                expect(page.locator("body")).not_to_contain_text(secret)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+
+                def historical_event(route):
+                    response = route.fetch()
+                    recorded = response.json()
+                    recorded["attributes"].pop("context_identifiers", None)
+                    route.fulfill(json=recorded)
+
+                page.route("**/api/events/*", historical_event)
+                page.route("**/api/events/*/payload", lambda route: route.fulfill(
+                    json={"payload_ref": None, "context_identifiers": []},
+                ))
+                page.reload()
+                expect(page.locator(".alert-item")).to_have_count(1)
+                page.locator(".alert-details summary").click()
+                expect(page.locator(".alert-captured-secret")).to_contain_text(
+                    "No masked identifier was retained"
+                )
+                expect(page.locator(".alert-recorded-evidence")).to_contain_text(
+                    "No payload available"
+                )
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("field,secret", [
+    ("api_key", "sk-syntheticStructuredContext123456789"),
+    ("authorization", "Bearer synthetic-context-not-a-real-credential"),
+])
+def test_context_secret_formats_inside_masked_fields(tmp_path, field, secret):
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event("model.request"), {"messages": [
+        {"role": "user", "content": json.dumps({field: secret})},
+    ]})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert recorded.redactions["sensitive_field"] == 1
+    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(report)
 
 
 @pytest.mark.parametrize("arguments,expected", [
@@ -354,7 +672,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.on("pageerror", lambda failure: failures.append(str(failure)))
                 page.goto(base)
                 page.locator("#nav-alerts").click()
-                expect(page.locator(".rule-item")).to_have_count(3)
+                expect(page.locator(".rule-item")).to_have_count(4)
                 expect(page.locator("#rules-export")).to_be_disabled()
                 page.get_by_role("button", name="New rule", exact=True).click()
                 page.locator("#rule-id").fill("custom-download")
@@ -366,7 +684,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.get_by_role("button", name="Remove condition").last.click()
                 page.locator("#rule-save").click()
                 expect(page.locator("#rule-editor-dialog")).not_to_be_visible()
-                expect(page.locator(".rule-item")).to_have_count(4)
+                expect(page.locator(".rule-item")).to_have_count(5)
                 expect(page.locator(".alert-item")).to_contain_text("Review downloads")
                 custom = page.locator('[data-rule-id="custom-download"]')
                 custom.get_by_role("button", name="Edit Review downloads", exact=True).click()
@@ -398,13 +716,13 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                     "buffer": json.dumps(imported).encode(),
                 })
                 expect(page.locator("#rule-import-preview")).to_contain_text("custom-imported")
-                expect(page.locator(".rule-item")).to_have_count(4)
-                page.locator("#rule-import-confirm").click()
                 expect(page.locator(".rule-item")).to_have_count(5)
+                page.locator("#rule-import-confirm").click()
+                expect(page.locator(".rule-item")).to_have_count(6)
                 expect(page.locator("#rules-list img")).to_have_count(0)
                 custom.get_by_role("button", name="Delete Review network downloads").click()
                 page.locator("#rule-delete-confirm").click()
-                expect(page.locator(".rule-item")).to_have_count(4)
+                expect(page.locator(".rule-item")).to_have_count(5)
                 expect(page.locator(".alert-item").first).to_be_visible()
                 page.screenshot(path=str(tmp_path / "rules-desktop.png"), full_page=True)
                 page.set_viewport_size({"width": 390, "height": 844})

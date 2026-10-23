@@ -25,6 +25,10 @@ class S3Client(Protocol):
     def close(self) -> None: ...
 
 
+class S3DependencyUnavailable(ValueError):
+    pass
+
+
 class S3Forwarder:
     def __init__(self, store: Store, settings: Settings, client: S3Client | None = None):
         if not settings.s3_bucket:
@@ -44,14 +48,19 @@ class S3Forwarder:
 
     @classmethod
     def create(cls, store: Store, settings: Settings) -> S3Forwarder:
+        cls.require_dependencies()
+        return cls(store, settings)
+
+    @staticmethod
+    def require_dependencies() -> None:
         try:
             import_module("boto3")
             import_module("botocore.config")
         except ImportError:
-            raise ValueError(
-                "S3 forwarding requires the optional dependency: sitrails[s3]"
+            raise S3DependencyUnavailable(
+                "S3 forwarding requires the optional dependency: install sitrails[s3] "
+                "before saving or restarting with a destination."
             ) from None
-        return cls(store, settings)
 
     def connect(self) -> S3Client:
         import boto3
@@ -67,7 +76,7 @@ class S3Forwarder:
                 aws_session_token=credentials.session_token.get_secret_value() or None,
             )
         else:
-            session = boto3.Session(profile_name=self.profile) if self.profile else boto3
+            session = boto3.Session(profile_name=self.profile or None)
         client: S3Client = session.client(
             "s3", region_name=self.region or None,
             config=Config(

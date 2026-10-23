@@ -11,6 +11,191 @@ from test_eva import eva_db as eva_db
 from sitrails.app import create_app
 
 
+@pytest.mark.parametrize("width", [1540, 390])
+def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, width, monkeypatch):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.startup import StartupManager
+
+    monkeypatch.setattr("sitrails.s3_forwarding.S3Forwarder.require_dependencies", lambda: None)
+
+    def factory(port):
+        configured = replace(settings, port=port, s3_profile="obsolete-profile")
+        startup = StartupManager(configured)
+        startup.restart = lambda: None
+        return create_app(configured, startup=startup)
+
+    with serve(factory) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 1000})
+            credential_writes = []
+            fail_credentials = False
+
+            def credentials_route(route):
+                if route.request.method == "PUT":
+                    if fail_credentials:
+                        route.fulfill(status=503, json={"detail": "Keyring unavailable"})
+                        return
+                    credential_writes.append(route.request.post_data_json)
+                route.fulfill(json={"available": True, "stored": bool(credential_writes)})
+
+            page.route("**/api/s3-credentials", credentials_route)
+            page.goto(base)
+            page.get_by_role("button", name="Settings", exact=True).first.click()
+            expect(page.locator("#startup-restart")).to_be_enabled()
+            page.locator("#s3-access-key-id").fill("synthetic-access-id")
+            page.locator("#startup-restart").click()
+            expect(page.locator("#s3-credentials-error")).to_contain_text("required")
+            expect(page.locator("#restart-confirm-dialog")).not_to_be_visible()
+            assert not credential_writes
+            page.locator("#s3-secret-access-key").fill("synthetic-secret")
+            page.locator("#startup-s3_bucket").fill("audit-test-bucket")
+            page.locator("#s3-secret-access-key").press("Enter")
+            expect(page.locator("#s3-keyring-status")).to_contain_text("Credentials stored")
+            with httpx.Client(trust_env=False) as client:
+                pending = client.get(base + "/api/settings").json()["startup"]["pending"]
+            assert pending["s3_bucket"] == ""
+            assert pending["s3_profile"] == "obsolete-profile"
+            page.locator("#startup-restart").click()
+            expect(page.locator("#restart-confirm-dialog")).to_be_visible()
+            assert credential_writes == [{
+                "access_key_id": "synthetic-access-id",
+                "secret_access_key": "synthetic-secret", "session_token": "",
+            }]
+            expect(page.locator("#startup-s3_use_keyring")).to_be_checked()
+            expect(page.locator("#startup-s3_profile")).to_have_value("")
+            expect(page.locator("#s3-secret-access-key")).to_have_value("")
+            with httpx.Client(trust_env=False) as client:
+                pending = client.get(base + "/api/settings").json()["startup"]["pending"]
+            assert pending["s3_use_keyring"] is True
+            assert pending["s3_profile"] == ""
+            assert pending["s3_bucket"] == "audit-test-bucket"
+            page.locator("#restart-cancel").click()
+            page.locator("#startup-s3_use_keyring").uncheck()
+            page.locator("#startup-s3_profile").fill("explicit-profile")
+            page.locator("#startup-save").click()
+            expect(page.locator("#startup-save")).to_be_enabled()
+            expect(page.locator("#startup-status")).to_contain_text("pending a restart")
+            with httpx.Client(trust_env=False) as client:
+                pending = client.get(base + "/api/settings").json()["startup"]["pending"]
+            assert pending["s3_use_keyring"] is False
+            assert pending["s3_profile"] == "explicit-profile"
+            assert len(credential_writes) == 1
+            fail_credentials = True
+            page.locator("#s3-access-key-id").fill("replacement-access-id")
+            page.locator("#s3-secret-access-key").fill("replacement-synthetic-secret")
+            page.locator("#startup-restart").click()
+            expect(page.locator("#s3-credentials-error")).to_contain_text("failed")
+            expect(page.locator("#restart-confirm-dialog")).not_to_be_visible()
+            expect(page.locator("#startup-restart")).to_be_enabled()
+            expect(page.locator("#s3-secret-access-key")).to_have_value("")
+            assert len(credential_writes) == 1
+            page.route("**/api/startup-settings", lambda route: route.fulfill(
+                status=422, json={"detail": "Invalid startup settings"},
+            ))
+            page.locator("#startup-restart").click()
+            expect(page.locator("#startup-error")).to_contain_text("Invalid startup settings")
+            expect(page.locator("#restart-confirm-dialog")).not_to_be_visible()
+            expect(page.locator("#startup-restart")).to_be_enabled()
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_settings_page_navigation_and_save(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#settings")
+                expect(page.locator("#settings-section")).to_be_visible()
+                expect(page.locator("#settings-title")).to_be_focused()
+                expect(page.locator("#section-select")).to_have_value("settings")
+                assert page.locator("dialog[open]").count() == 0
+                page.locator("#setting-theme").select_option("dark")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                expect(page.locator("#settings-section")).to_be_visible()
+                page.locator("#settings-close").click()
+                expect(page.locator("#settings-section")).not_to_be_visible()
+                page.go_back()
+                expect(page.locator("#settings-section")).to_be_visible()
+                page.reload()
+                expect(page.locator("#settings-section")).to_be_visible()
+                expect(page.locator("#setting-theme")).to_have_value("dark")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_s3_forwarding_health_messages_and_refresh(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 1000})
+                report = {"enabled": False}
+                unavailable = False
+
+                def status_route(route):
+                    if unavailable:
+                        route.abort()
+                        return
+                    response = route.fetch()
+                    route.fulfill(json={**response.json(), "s3_forwarding": report})
+
+                page.route("**/api/status", status_route)
+                page.goto(base)
+                cases = [
+                    ({"enabled": False}, "Forwarding is disabled"),
+                    ({"enabled": True, "pending_events": 42, "last_error": None},
+                     "42 events pending. No upload error reported"),
+                    ({"enabled": True, "pending_events": 0, "last_error": None},
+                     "Forwarding up to date"),
+                    ({"enabled": True, "pending_events": 42,
+                      "last_error": "KeyringUnavailable"},
+                     "Forwarding blocked: System-keyring credentials are missing"),
+                    ({"enabled": True, "pending_events": 42, "last_error": "ProfileNotFound"},
+                     "Forwarding blocked: The configured AWS profile was not found"),
+                    ({"enabled": True, "pending_events": 42, "last_error": "ClientError"},
+                     "Forwarding blocked: Upload error: ClientError"),
+                ]
+                for case_report, message in cases:
+                    report = case_report
+                    page.get_by_role("button", name="Settings", exact=True).first.click()
+                    expect(page.locator("#forwarding-health")).to_contain_text(message)
+                    page.locator("#settings-close").click()
+                page.get_by_role("button", name="Settings", exact=True).first.click()
+                expect(page.locator("#forwarding-health")).to_contain_text("ClientError")
+                page.locator("#startup-s3_bucket").fill("unsaved-test-bucket")
+                report = {"enabled": True, "pending_events": 0, "last_error": None}
+                expect(page.locator("#forwarding-health")).to_contain_text(
+                    "Forwarding up to date", timeout=10000,
+                )
+                expect(page.locator("#startup-s3_bucket")).to_have_value("unsaved-test-bucket")
+                unavailable = True
+                expect(page.locator("#forwarding-health")).to_contain_text(
+                    "Forwarding status unavailable", timeout=10000,
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            finally:
+                browser.close()
+
+
 def test_gui_critical_path_and_xss(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

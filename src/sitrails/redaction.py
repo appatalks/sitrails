@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -62,16 +63,58 @@ def parse_json(raw: bytes | str) -> JsonValue:
 class Sanitized:
     value: JsonValue
     counts: dict[str, int]
+    identifiers: list[dict[str, str]] = field(default_factory=list)
 
 
-def sanitize(value: JsonValue, *, omit_reasoning: bool = True) -> Sanitized:
+def sanitize(
+    value: JsonValue, *, omit_reasoning: bool = True, identify: bool = False,
+) -> Sanitized:
     counts: Counter[str] = Counter()
+    identifiers: list[dict[str, str]] = []
+
+    def identify_match(category: str, matched: str) -> None:
+        if not identify or category == "reasoning_omitted" or len(identifiers) >= 16:
+            return
+        provider = {
+            "private_key": "Private key", "jwt": "JWT (issuer not verified)",
+            "authorization": "HTTP authorization (provider unknown)",
+        }.get(category, "API key (provider unknown)")
+        if category == "credential_format":
+            for prefix, label in (
+                ("github_pat_", "GitHub fine-grained personal access token"),
+                ("ghp_", "GitHub personal access token"), ("gho_", "GitHub OAuth token"),
+                ("ghu_", "GitHub user access token"), ("ghs_", "GitHub installation token"),
+                ("ghr_", "GitHub refresh token"), ("AKIA", "AWS access key ID"),
+                ("xox", "Slack token"), ("AIza", "Google API key"),
+                ("sk-ant-", "Anthropic-style API key"),
+                ("sk-", "OpenAI-compatible API key (provider not verified)"),
+            ):
+                if matched.startswith(prefix):
+                    provider = label
+                    break
+        value = matched
+        if category == "authorization":
+            scheme, value = matched.split(None, 1)
+            if scheme.casefold() == "basic":
+                provider = "HTTP Basic authorization"
+                value = ""
+        identifier = {"provider": provider, "mask": MARKER}
+        if len(value) >= 16:
+            identifier["fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
+            if category == "credential_format":
+                identifier["mask"] = value[:4] + "..." + MARKER + "..." + value[-4:]
+        if identifier not in identifiers:
+            identifiers.append(identifier)
 
     def text(raw: str) -> str:
         for category, pattern in PATTERNS:
             if category == "reasoning_omitted" and not omit_reasoning:
                 continue
-            raw, count = pattern.subn(MARKER, raw)
+            def replace_match(match: re.Match[str], match_category: str = category) -> str:
+                identify_match(match_category, match.group())
+                return MARKER
+
+            raw, count = pattern.subn(replace_match, raw)
             counts[category] += count
         raw, count = ASSIGNMENT.subn(lambda m: m.group("prefix") + MARKER, raw)
         counts["secret_assignment"] += count
@@ -90,6 +133,7 @@ def sanitize(value: JsonValue, *, omit_reasoning: bool = True) -> Sanitized:
                 clean_key = text(key)
                 metric = normalized in SAFE_METRICS and isinstance(child, (int, float))
                 if SENSITIVE.search(normalized) and not metric:
+                    walk(child, depth + 1)
                     result[clean_key] = MARKER
                     counts["sensitive_field"] += 1
                 else:
@@ -108,4 +152,4 @@ def sanitize(value: JsonValue, *, omit_reasoning: bool = True) -> Sanitized:
         return item
 
     clean = walk(value)
-    return Sanitized(clean, {key: count for key, count in counts.items() if count})
+    return Sanitized(clean, {key: count for key, count in counts.items() if count}, identifiers)

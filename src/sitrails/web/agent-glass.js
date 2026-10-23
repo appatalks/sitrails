@@ -6,6 +6,7 @@ export function createAgentGlass({api, node}) {
   let page = 0;
   let timer = null;
   let running = false;
+  let generation = 0;
 
   function text(value) {
     if (typeof value === "string") return value;
@@ -235,8 +236,10 @@ export function createAgentGlass({api, node}) {
 
   async function poll() {
     if (!running) return;
+    const currentGeneration = generation;
     try {
       const result = await api(`/api/agent-glass?since=${cursor}`);
+      if (currentGeneration !== generation) return;
       cursor = result.cursor;
       for (const update of result.sessions) {
         const current = sessions.get(update.session_id);
@@ -256,10 +259,11 @@ export function createAgentGlass({api, node}) {
       if (result.sessions.length) render();
       document.getElementById("glass-error").hidden = true;
     } catch (error) {
+      if (currentGeneration !== generation) return;
       document.getElementById("glass-error").textContent = error.message;
       document.getElementById("glass-error").hidden = false;
     }
-    if (running) timer = setTimeout(poll, 300);
+    if (running && currentGeneration === generation) timer = setTimeout(poll, 300);
   }
 
   function start() {
@@ -270,18 +274,30 @@ export function createAgentGlass({api, node}) {
 
   function stop() {
     running = false;
+    generation += 1;
     if (timer) clearTimeout(timer);
     timer = null;
   }
 
-  document.getElementById("glass-clear").addEventListener("click", () => {
-    for (const [id, session] of sessions) {
-      if (session.status !== "active") {
+  document.getElementById("glass-clear").addEventListener("click", async () => {
+    const button = document.getElementById("glass-clear");
+    button.disabled = true;
+    stop();
+    try {
+      const result = await api("/api/agent-glass/clear-completed", {method: "POST"});
+      for (const id of result.cleared) {
         sessions.delete(id);
         scrollStates.delete(id);
       }
+      render();
+      document.getElementById("glass-error").hidden = true;
+    } catch (error) {
+      document.getElementById("glass-error").textContent = `Could not clear completed streams: ${error.message}`;
+      document.getElementById("glass-error").hidden = false;
+    } finally {
+      button.disabled = false;
+      if (document.body.dataset.section === "agent-glass") start();
     }
-    render();
   });
   document.getElementById("glass-previous").addEventListener("click", () => {
     page = Math.max(0, page - 1);

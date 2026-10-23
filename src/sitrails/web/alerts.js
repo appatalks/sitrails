@@ -46,6 +46,25 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       detailField(container, "Activity", event.kind);
       detailField(container, "Actor", event.actor.name);
       detailField(container, "Evidence", event.evidence.type);
+      if (alert.rule_id === "secret-in-context") {
+        const captured = node("section", undefined, "alert-captured-secret");
+        captured.append(node("h4", "Captured secret"));
+        const identifiers = descriptor.context_identifiers ?? event.attributes?.context_identifiers;
+        const retained = Array.isArray(identifiers) ? identifiers.filter((item) =>
+          item && typeof item.provider === "string" && typeof item.mask === "string"
+        ).slice(0, 16) : [];
+        if (!retained.length) {
+          captured.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
+        }
+        for (const identifier of retained) {
+          detailField(captured, "Likely provider", identifier.provider);
+          detailField(captured, "Masked value", identifier.mask);
+          if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
+            detailField(captured, "SHA-256", identifier.fingerprint, true);
+          }
+        }
+        container.append(captured);
+      }
       container.append(node("h4", "Sanitized recorded payload"));
       if (!descriptor.payload_ref) {
         container.append(node("p", "No payload available in the recorded evidence.")); return;

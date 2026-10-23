@@ -41,6 +41,7 @@ from sitrails.threats import (
     BUILTIN_RULES,
     RULE_VERSION,
     detect,
+    detect_context_secrets,
     detect_custom,
     rule_version,
     tool_arguments,
@@ -450,6 +451,18 @@ class Store:
     def scan_threats(self, limit: int = 200) -> None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            context_version = db.execute(
+                "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
+            ).fetchone()
+            if context_version is None or context_version["value"] != "1":
+                db.execute(
+                    "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                    "evaluated=0,unavailable=0"
+                )
+                db.execute(
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','1') "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                )
             custom_rules = self._alert_rules(db)
             cursor = db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone()
             rows = db.execute(
@@ -467,22 +480,30 @@ class Store:
                     ).fetchone()
                     if original is not None:
                         target = Event.model_validate_json(original["envelope"])
-                if target.kind not in {
+                context_target = target
+                if event.kind == "capture.payload" and "context_identifiers" in event.attributes:
+                    context_target = target.model_copy(update={"attributes": {
+                        **target.attributes,
+                        "context_identifiers": event.attributes["context_identifiers"],
+                    }})
+                findings = detect_context_secrets(context_target, event.redactions)
+                if target.kind in {
                     "tool.declared", "tool.started", "tool.reported", "tool.completed"
                 }:
-                    continue
-                tool_count += 1
-                try:
-                    payload = self.objects.get(event.payload_ref) if event.payload_ref else None
-                except (OSError, ValueError):
-                    unavailable += 1
-                    continue
-                arguments = tool_arguments(target, payload)
-                if arguments is None:
-                    unavailable += 1
-                    continue
-                evaluated += 1
-                findings = detect(target, payload) + detect_custom(target, payload, custom_rules)
+                    tool_count += 1
+                    try:
+                        payload = self.objects.get(event.payload_ref) if event.payload_ref else None
+                    except (OSError, ValueError):
+                        unavailable += 1
+                    else:
+                        arguments = tool_arguments(target, payload)
+                        if arguments is None:
+                            unavailable += 1
+                        else:
+                            evaluated += 1
+                            findings += detect(target, payload) + detect_custom(
+                                target, payload, custom_rules,
+                            )
                 for finding in findings:
                     version = finding.rule_version
                     alert_id = str(uuid5(target.event_id, f"{finding.rule_id}:{version}"))
@@ -496,6 +517,13 @@ class Store:
                          finding.title, finding.explanation, target.timestamp.isoformat(),
                          target.source.type),
                     )
+                    if finding.rule_id == "secret-in-context" and context_target.attributes.get(
+                        "context_identifiers"
+                    ):
+                        db.execute(
+                            "UPDATE threat_alerts SET explanation=? WHERE alert_id=?",
+                            (finding.explanation, alert_id),
+                        )
             if rows:
                 db.execute(
                     "UPDATE threat_scan SET last_seq=?,checked=checked+?,"
@@ -545,8 +573,11 @@ class Store:
             "items": items, "total": total, "coverage": coverage, "sources": sources,
             "rule_version": RULE_VERSION,
             "notice": "Recorded evidence only; no blocking or independent filesystem/network "
-            "observation. No alerts does not establish safety. Redacted, missing, unsupported "
-            "or oversized arguments can hide activity. Counts include enrichment observations.",
+            "observation. Context-secret findings use recognized-format redaction counts, "
+            "not secret values. Tool observation counts do not measure context-secret coverage. "
+            "No alerts does not establish safety. Missing context/redaction counts or redacted, "
+            "missing, unsupported or oversized arguments can hide activity. "
+            "Counts include enrichment observations.",
         }
 
     def review_alert(self, alert_id: UUID, action: str) -> None:
@@ -619,9 +650,18 @@ class Store:
         counts.update(envelope.counts)
         ref = None
         if payload is not None:
-            body = sanitize(payload, omit_reasoning=not preserve_reasoning)
+            body = sanitize(
+                payload, omit_reasoning=not preserve_reasoning,
+                identify=clean.kind in {
+                    "model.request", "user.message", "eva.turn.user", "capture.payload",
+                },
+            )
             counts.update(body.counts)
             ref = self.objects.put(body.value)
+            if body.identifiers:
+                attributes = dict(clean.attributes)
+                attributes["context_identifiers"] = [dict(item) for item in body.identifiers]
+                clean = clean.model_copy(update={"attributes": attributes})
         return clean.model_copy(update={"payload_ref": ref, "redactions": dict(counts)})
 
     def _insert(self, db: sqlite3.Connection, event: Event) -> None:
@@ -1159,6 +1199,7 @@ class Store:
             "evidence_event_id": str(selected.event_id),
             "payload_ref": selected.payload_ref,
             "redactions": {key: count for key, count in selected.redactions.items()},
+            "context_identifiers": selected.attributes.get("context_identifiers", []),
             "recovered": selected.event_id != original.event_id,
         }
 

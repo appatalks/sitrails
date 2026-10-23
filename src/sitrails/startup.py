@@ -104,6 +104,8 @@ class StartupManager:
         self.restart: Callable[[], None] | None = None
         self.restarting = False
         self.credentials_changed = False
+        self.purge_requested = False
+        self.purge_result: dict[str, JsonValue] | None = None
 
     def pending(self) -> Settings:
         saved = load_startup(self.path, self.active)
@@ -121,6 +123,7 @@ class StartupManager:
             "active": active, "pending": desired,
             "restart_required": active != desired or self.credentials_changed,
             "credentials_changed": self.credentials_changed,
+            "purge_result": self.purge_result,
             "restart_supported": self.restart is not None, "restarting": self.restarting,
             "locked": list(self.locked), "config_path": str(self.path),
             "next_url": f"http://127.0.0.1:{pending.port}",
@@ -132,6 +135,10 @@ class StartupManager:
         for key, value in self.locked.items():
             if getattr(desired, key) != value:
                 raise ValueError(f"{key} is restricted by launch options; relaunch without them")
+        if desired.s3_bucket:
+            from sitrails.s3_forwarding import S3Forwarder
+
+            S3Forwarder.require_dependencies()
         save_startup(self.path, desired, self.active)
 
     def prepare_restart(self) -> str:
@@ -142,6 +149,10 @@ class StartupManager:
         if self.restarting:
             raise ValueError("A restart is already in progress")
         pending = self.pending()
+        if pending.s3_bucket:
+            from sitrails.s3_forwarding import S3Forwarder
+
+            S3Forwarder.require_dependencies()
         if pending.home != self.active.home and pending.home.exists():
             if pending.home.is_symlink() or not pending.home.is_dir():
                 raise ValueError("The new data directory is not a regular directory")

@@ -49,6 +49,106 @@ def test_purge_frees_evidence_preserves_preferences_and_sets_fresh_epoch(setting
     assert reopened.import_session(batch) == 1
 
 
+async def test_purge_api_requires_confirmation_and_safe_restart(settings):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager, StartupSettings
+
+    startup = StartupManager(settings)
+    called = []
+    startup.restart = lambda: called.append(True)
+    app = create_app(settings, startup=startup)
+    app.state.store.append(evidence(), {"content": "Synthetic retained evidence"})
+    confirmation = {"confirm": "purge-local-events"}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            for invalid in ({}, {"confirm": False}, {"confirm": "not-confirmed"}):
+                assert (await client.post("/api/purge", json=invalid)).status_code == 422
+            assert (await client.post("/api/purge", content=b"invalid")).status_code == 415
+            assert (await client.post("/api/purge", content=b"x" * 1025, headers={
+                "content-type": "application/json",
+            })).status_code == 413
+            assert (await client.post("/api/purge", json=confirmation, headers={
+                "origin": "https://example.invalid",
+            })).status_code == 403
+            app.state.recorder.active = 1
+            assert (await client.post("/api/purge", json=confirmation)).status_code == 409
+            app.state.recorder.active = 0
+            startup.save(StartupSettings.from_settings(replace(settings, max_body_bytes=4096)))
+            assert (await client.post("/api/purge", json=confirmation)).status_code == 409
+            startup.save(StartupSettings.from_settings(settings))
+            assert not called
+            assert not startup.purge_requested
+            response = await client.post("/api/purge", json=confirmation)
+            assert response.status_code == 200
+            assert response.json()["purging"] is True
+            assert startup.purge_requested
+            assert app.state.recorder.configuration_transition
+            assert called == [True]
+            assert app.state.store.trails()["total"] == 1
+            assert (await client.post("/api/purge", json=confirmation)).status_code == 409
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_purge_api_requires_managed_launch(client):
+    http, app = client
+    response = await http.post("/api/purge", json={"confirm": "purge-local-events"})
+    assert response.status_code == 409
+    assert not app.state.recorder.configuration_transition
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_managed_purge_runs_after_shutdown_and_reports_result(settings, monkeypatch, fail):
+    from sitrails.runtime import run_recorder
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "Synthetic local payload"})
+    store.save_preferences({"capture_content": False})
+    managers = []
+    original = Store.purge_evidence
+
+    def purge(self):
+        if fail:
+            raise OSError("Synthetic purge failure")
+        return original(self)
+
+    def factory(configured, startup):
+        managers.append(startup)
+        return object()
+
+    class Server:
+        def __init__(self, config):
+            self.should_exit = False
+
+        def run(self):
+            store.acquire()
+            try:
+                if len(managers) == 1:
+                    managers[-1].prepare_restart()
+                    managers[-1].purge_requested = True
+                    managers[-1].restart()
+            finally:
+                store.release()
+
+    monkeypatch.setattr("sitrails.runtime.create_app", factory)
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
+    monkeypatch.setattr(Store, "purge_evidence", purge)
+    run_recorder(settings, {})
+    assert len(managers) == 2
+    result = managers[-1].report()["purge_result"]
+    assert result["status"] == ("failed" if fail else "completed")
+    reopened = Store(settings.home)
+    assert reopened.preferences() == {"capture_content": False}
+    assert reopened.trails()["total"] == (1 if fail else 0)
+    if not fail:
+        assert result["events"] == result["trails"] == result["objects"] == 1
+        assert reopened.capture_after is not None
+
+
 def test_purge_refuses_running_recorder_and_unexpected_files(settings):
     store = Store(settings.home)
     store.append(evidence(), {"content": "Keep until approved purge"})
@@ -64,6 +164,93 @@ def test_purge_refuses_running_recorder_and_unexpected_files(settings):
         store.purge_evidence()
     assert store.trails()["total"] == 1
     assert unrelated.read_text() == "not a captured object"
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_settings_purge_confirmation_and_restart(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    import socket
+    import subprocess
+    import sys
+
+    import httpx
+    from network import eventually
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "Synthetic purge browser evidence"})
+    store.save_preferences({"theme": "dark"})
+    source = tmp_path / "original-session.log"
+    source.write_text("Original source evidence must stay")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    process = subprocess.Popen([
+        sys.executable, "-c",
+        "from pathlib import Path; import sys; "
+        "from sitrails.config import Settings; from sitrails.runtime import run_recorder; "
+        "run_recorder(Settings(home=Path(sys.argv[1]), port=int(sys.argv[2]), "
+        "proxy_enabled=False, otel_enabled=True, copilot_auto_discover=False, "
+        "eva_enabled=False, lmstudio_enabled=False), {})",
+        str(settings.home), str(port),
+    ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with httpx.Client(trust_env=False, timeout=1) as client:
+            def ready():
+                if process.poll() is not None:
+                    raise AssertionError(process.communicate()[0])
+                try:
+                    return client.get(base + "/api/status").status_code == 200
+                except httpx.HTTPError:
+                    return False
+
+            eventually(ready, timeout=10)
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                try:
+                    page = browser.new_page(viewport={"width": width, "height": 900})
+                    page.goto(base + "/#settings")
+                    page.locator("#purge-open").click()
+                    expect(page.locator("#purge-confirm-dialog")).to_be_visible()
+                    expect(page.locator("#purge-cancel")).to_be_focused()
+                    page.locator("#purge-cancel").click()
+                    assert Store(settings.home).trails()["total"] == 1
+                    page.route("**/api/purge", lambda route: route.fulfill(
+                        status=409, json={"detail": "Wait for active proxy requests"},
+                    ))
+                    page.locator("#purge-open").click()
+                    page.locator("#purge-confirm").click()
+                    expect(page.locator("#purge-error")).to_contain_text("active proxy requests")
+                    assert Store(settings.home).trails()["total"] == 1
+                    page.unroute("**/api/purge")
+                    page.locator("#purge-confirm").click()
+                    expect(page.locator("#purge-result")).to_contain_text(
+                        "Local logs purged: 1 events, 1 Trails, and 1 payloads removed",
+                        timeout=15000,
+                    )
+                    expect(page.locator("#settings-section")).to_be_visible()
+                    assert page.url.endswith("#settings")
+                    assert process.poll() is None
+                    assert Store(settings.home).trails()["total"] == 0
+                    assert Store(settings.home).preferences()["theme"] == "dark"
+                    assert not list((settings.home / "objects").iterdir())
+                    assert source.read_text() == "Original source evidence must stay"
+                    page.locator("#purge-result").scroll_into_view_if_needed()
+                    assert page.evaluate(
+                        "document.documentElement.scrollWidth <= window.innerWidth"
+                    )
+                    page.screenshot(path=str(tmp_path / f"settings-purge-{width}.png"))
+                finally:
+                    browser.close()
+    finally:
+        process.terminate()
+        try:
+            process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=5)
 
 
 def test_purge_epoch_does_not_reimport_old_sdk_archive(settings, tmp_path):

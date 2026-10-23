@@ -121,16 +121,27 @@ const alerts = createAlerts({api, node, windowParams, formatTimestamp: stamp, as
 }});
 function windowError(failure) { error(failure.message); }
 async function switchSection(section) {
+  if (state.section === "settings" && section !== "settings") {
+    startupSettings.close();
+    applyTheme(prefs().theme);
+  }
   state.section = section; document.body.dataset.section = section;
+  if (location.hash !== `#${section}`) location.hash = section;
   $("section-select").value = section;
-  for (const name of ["trails", "monitoring", "agent-glass", "alerts"]) $(`nav-${name}`).classList.toggle("active", section === name);
+  for (const name of ["trails", "monitoring", "agent-glass", "alerts", "settings"]) $(`nav-${name}`).classList.toggle("active", section === name);
   $("monitoring-section").hidden = section !== "monitoring";
   $("agent-glass-section").hidden = section !== "agent-glass";
   $("alerts-section").hidden = section !== "alerts";
+  $("settings-section").hidden = true;
   if (section === "agent-glass") agentGlass.start(); else agentGlass.stop();
   if (section === "monitoring") await monitoring.refresh(); else if (section === "trails") await refreshTrails();
   else if (section === "alerts") await alerts.refresh();
+  else if (section === "settings") await showSettings();
 }
+window.addEventListener("hashchange", () => {
+  const section = location.hash.slice(1) || "trails";
+  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) switchSection(section).catch(windowError);
+});
 async function refreshStatus() {
   const status = await api("/api/status");
   $("app-version").textContent = status.version;
@@ -420,7 +431,7 @@ async function inspect(event) {
 function scheduleRefresh() {
   if (state.timer) clearInterval(state.timer);
   state.timer = prefs().refresh_seconds ? setInterval(() => {
-    if (!document.hidden && !$("settings-dialog").open) return refresh(true).catch((e) => error(e.message));
+    if (!document.hidden && state.section !== "settings") return refresh(true).catch((e) => error(e.message));
   }, prefs().refresh_seconds * 1000) : null;
 }
 function refresh(automatic = false) {
@@ -438,6 +449,9 @@ function refresh(automatic = false) {
   return state.refreshPending;
 }
 async function refreshNow(automatic) {
+  if (state.section === "settings") {
+    await refreshStatus(); return;
+  }
   if (state.section === "alerts") {
     await Promise.all([refreshStatus(), alerts.refresh()]); return;
   }
@@ -464,6 +478,7 @@ async function applyWindow() {
   error("");
 }
 async function showSettings() {
+  $("forwarding-health").textContent = "Checking forwarding status...";
   state.settings = await api("/api/settings");
   const preferences = prefs();
   for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
@@ -477,7 +492,10 @@ async function showSettings() {
   $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"} · OTLP receiver ${state.settings.fixed.otel_enabled ? "enabled" : "disabled at startup"}`;
   startupSettings.load(state.settings.startup);
   $("settings-version").textContent = `Running Sitrails ${$("app-version").textContent}`;
-  $("settings-error").hidden = true; $("settings-dialog").showModal();
+  $("settings-error").hidden = true; $("settings-saved").hidden = true;
+  if (state.section !== "settings") return;
+  $("settings-section").hidden = false;
+  $("settings-title").focus({preventScroll: true});
 }
 function bind(id, action) { $(id).addEventListener("click", () => Promise.resolve().then(action).catch((e) => error(e.message))); }
 function resetTrailFilters() {
@@ -519,8 +537,8 @@ $("event-time-form").addEventListener("submit", (event) => {event.preventDefault
 for (const view of ["timeline", "graph"]) bind(`${view}-tab`, () => {state.view = view; state.signature = ""; state.eventOffset = 0; return loadFocus();});
 bind("back-trail", async () => {const previous = state.history.pop(); if (previous) {await selectTrail(previous.id, false); state.turn = previous.turn; state.eventOffset = previous.offset; await loadFocus();}});
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
-bind("settings-open", showSettings); bind("nav-settings", showSettings);
-bind("settings-close", () => {applyTheme(prefs().theme); $("settings-dialog").close();});
+bind("settings-open", () => switchSection("settings")); bind("nav-settings", () => switchSection("settings"));
+bind("settings-close", () => switchSection("trails"));
 bind("settings-check-updates", async () => {
   const button = $("settings-check-updates"), result = $("settings-update-result");
   button.disabled = true;
@@ -578,7 +596,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     state.settings = await api("/api/settings", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify(preferences)});
     state.eventOffset = 0; state.view = prefs().default_view; state.signature = "";
     applyTheme(prefs().theme);
-    $("show-details").checked = prefs().show_details; scheduleRefresh(); $("settings-dialog").close();
+    $("show-details").checked = prefs().show_details; scheduleRefresh(); $("settings-saved").hidden = false;
     if (previousZone !== prefs().timezone) preservedTimes.forEach(([id, value]) => {$(id).value = displayTimeInput(value);});
     if (previousWindow !== prefs().default_window) {
       $("relative-window").value = prefs().default_window; $("window-start").value = ""; $("window-end").value = "";
@@ -597,4 +615,6 @@ try {
   $("nav-settings").disabled = false;
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
   $("nav-alerts").disabled = false;
+  const section = location.hash.slice(1);
+  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section)) await switchSection(section);
 } catch (e) {error(e.message);}
