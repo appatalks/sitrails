@@ -50,6 +50,29 @@ Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
 the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
+### Desktop tray
+
+Install the optional tray support with `uv tool install --upgrade 'sitrails[tray]'`
+(or `uv sync --extra tray` for a source checkout). Keep `sitrails start` running,
+then run `sitrails tray` in your graphical desktop session. For a custom recorder
+port, use `sitrails --port 8765 tray`.
+
+The icon polls every five seconds: **green** means no open alerts, **yellow** means
+medium-severity alerts, and **red** means high-severity alerts. **Gray** means the
+recorder is unreachable or its alert response could not be read. Green is not a
+guarantee of safety or complete capture coverage.
+
+Choose **Open alerts** from the tray menu to review and acknowledge findings.
+The icon returns to green once no open alerts remain; other open findings keep
+their severity color. Resolved and suppressed alerts do not affect the color.
+**Quit tray** closes only the icon, not the recorder. The tray does not autostart.
+
+Linux requires desktop tray support and a menu-capable pystray backend
+(GTK/AppIndicator with PyGObject available to the Python environment). GNOME may
+also require an AppIndicator extension. The Xorg-only backend has no tray menu
+and is not supported. Missing desktop support is reported without stopping the
+recorder. See [pystray's Linux setup](https://pystray.readthedocs.io/en/latest/usage.html#selecting-a-backend).
+
 ## Your data, your control
 
 Evidence stays on your workstation unless you explicitly enable optional S3
