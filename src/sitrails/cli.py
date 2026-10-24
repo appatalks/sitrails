@@ -133,6 +133,10 @@ def main() -> None:
     commands.add_parser("open", help="Open the local GUI")
     tray = commands.add_parser("tray", help="Show desktop tray status for unacknowledged alerts")
     tray.add_argument("--home", type=Path, help="Private recorder configuration directory")
+    launcher = commands.add_parser(
+        "install-launcher", help="Install the macOS Sitrails application"
+    )
+    launcher.add_argument("--home", type=Path, help="Private recorder configuration directory")
     commands.add_parser("doctor", help="Check storage and upstream reachability")
     commands.add_parser("version", help="Show the installed version")
     purge = commands.add_parser(
@@ -195,6 +199,13 @@ def main() -> None:
         )
         if args.port is not None:
             settings = replace(settings, port=args.port)
+        if args.command == "install-launcher":
+            from sitrails.launcher import install_launcher
+
+            if args.home is not None:
+                settings = replace(settings, home=args.home.expanduser())
+            print(f"Installed application launcher at {install_launcher(settings)}")
+            return
         if args.command == "purge":
             if not args.confirm:
                 parser.error("purge requires --confirm; stop the recorder first")

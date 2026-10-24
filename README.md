@@ -46,6 +46,9 @@ Install and start Sitrails on macOS or Linux with one command:
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
+On macOS, the installer adds **Sitrails** to your user Applications folder.
+Find it with Spotlight to open the dashboard and start the recorder if needed.
+
 Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
 the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).

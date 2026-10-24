@@ -135,6 +135,20 @@ The installer installs Astral's `uv` if needed, installs Sitrails from the
 current `main` branch, and starts the local OpenTelemetry receiver. It does not
 change VS Code settings or enable editor content export automatically.
 
+On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
+icon and registers it for application discovery. Search **Sitrails** in Spotlight
+or open it from your user Applications folder. Opening the app starts the recorder
+in the background if needed and opens the dashboard; opening it again reuses the
+running recorder. Login startup stays opt-in, and the optional tray is separate.
+
+For an existing package installation, run `sitrails install-launcher`. From a
+source checkout, use `.venv/bin/sitrails install-launcher`. Use `--home` after
+`install-launcher` for a custom configuration directory. The launcher uses the
+Python installation that created it; reinstall it if that installation moves.
+Startup failures appear in a native alert, with diagnostic output in
+`launcher.log` inside the configured data directory. Remove the app bundle to
+uninstall the launcher; this does not delete evidence or stop a running recorder.
+
 On Linux, the installer also adds Sitrails to the application menu. The launcher
 starts the recorder in a terminal; closing it stops recording. Use its
 **Open Dashboard** action to open the running app. The launcher is stored in

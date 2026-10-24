@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import os
+import plistlib
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from dataclasses import replace
+from importlib.resources import files
+from pathlib import Path
+
+import httpx
+
+from sitrails import __version__
+from sitrails.config import Settings
+from sitrails.startup import StartupSettings, load_startup, save_startup
+from sitrails.storage import private_dir, secure_file
+
+
+def install_launcher(
+    settings: Settings, applications: Path | None = None, *, register: bool = True,
+) -> Path:
+    if sys.platform != "darwin":
+        raise ValueError("The application bundle launcher is available on macOS")
+    configuration = settings.home / "startup.json"
+    bundle = (applications or Path.home() / "Applications") / "Sitrails.app"
+    contents = bundle / "Contents"
+    executable = contents / "MacOS" / "sitrails"
+    metadata = contents / "Info.plist"
+    icon = contents / "Resources" / "sitrails.icns"
+    targets = [bundle.parent, bundle, contents, executable.parent, icon.parent,
+               executable, metadata, icon]
+    if any(target.is_symlink() for target in targets):
+        raise ValueError("Symlinked application bundles are not permitted")
+    if configuration.is_symlink():
+        raise ValueError("Symlinked startup configuration is not permitted")
+    if bundle.exists():
+        try:
+            existing = plistlib.loads(metadata.read_bytes()) if metadata.is_file() else {}
+        except (plistlib.InvalidFileException, ValueError):
+            existing = {}
+        if (
+            not isinstance(existing, dict)
+            or existing.get("CFBundleIdentifier") != "org.sitrails.app"
+        ):
+            raise ValueError(
+                "An unrelated Sitrails.app already exists; choose a different location"
+            )
+    if any(ord(character) < 32 for character in str(settings.home) + sys.executable):
+        raise ValueError("Launcher paths cannot contain control characters")
+    icon_data = files("sitrails").joinpath("assets/sitrails.icns").read_bytes()
+    if not configuration.exists():
+        save_startup(configuration, StartupSettings.from_settings(settings), settings)
+    code = f"from sitrails.launcher import launch; launch({str(settings.home.absolute())!r})"
+    script = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(code)}\n"
+    payloads = {
+        executable: script.encode(),
+        icon: icon_data,
+        metadata: plistlib.dumps({
+            "CFBundleIdentifier": "org.sitrails.app", "CFBundleName": "Sitrails",
+            "CFBundleDisplayName": "Sitrails", "CFBundlePackageType": "APPL",
+            "CFBundleExecutable": "sitrails", "CFBundleIconFile": "sitrails.icns",
+            "CFBundleVersion": __version__, "CFBundleShortVersionString": __version__,
+            "LSUIElement": True, "NSHighResolutionCapable": True,
+        }),
+    }
+    for target, payload in payloads.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".sitrails-")
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+            os.chmod(temporary, 0o755 if target == executable else 0o644)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    if register:
+        registration = Path(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+            "LaunchServices.framework/Support/lsregister"
+        )
+        if registration.is_file():
+            subprocess.run([str(registration), "-f", str(bundle)], check=False)
+        subprocess.run(["/usr/bin/mdimport", str(bundle)], check=False)
+    return bundle
+
+
+def launch(configuration_home: str) -> None:
+    try:
+        home = Path(configuration_home)
+        settings = load_startup(home / "startup.json", replace(Settings.from_env(), home=home))
+        base = f"http://127.0.0.1:{settings.port}"
+        with httpx.Client(
+            base_url=base, timeout=1, trust_env=False, follow_redirects=False,
+        ) as client:
+            def ready() -> bool:
+                try:
+                    response = client.get("/api/status")
+                    response.raise_for_status()
+                    status = response.json()
+                    return (
+                        isinstance(status, dict) and "version" in status and "recording" in status
+                    )
+                except (httpx.HTTPError, ValueError):
+                    return False
+
+            if not ready():
+                private_dir(settings.home)
+                descriptor = secure_file(settings.home / "launcher.log")
+                with os.fdopen(descriptor, "ab") as log:
+                    process = subprocess.Popen(
+                        [sys.executable, "-c", "from sitrails.cli import main; main()",
+                         "start", "--home", str(home)],
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True, cwd=Path.home(),
+                    )
+                deadline = time.monotonic() + 15
+                while not ready():
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            "Recorder startup failed; check launcher.log in the data directory"
+                        )
+                    threading.Event().wait(0.1)
+        if not webbrowser.open(base):
+            raise RuntimeError(f"Open {base} in your browser")
+    except (OSError, ValueError, RuntimeError) as exc:
+        subprocess.run(
+            ["/usr/bin/osascript", "-e",
+             'on run argv\ndisplay alert "Sitrails could not open" '
+             'message (item 1 of argv)\nend run',
+             str(exc)], check=False,
+        )
