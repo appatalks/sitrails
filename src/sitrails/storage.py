@@ -464,13 +464,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "1":
+            if context_version is None or context_version["value"] != "2":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','1') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','2') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -583,8 +583,8 @@ class Store:
             "items": items, "total": total, "coverage": coverage, "sources": sources,
             "rule_version": RULE_VERSION,
             "notice": "Recorded evidence only; no blocking or independent filesystem/network "
-            "observation. Context-secret findings use recognized-format redaction counts, "
-            "not secret values. Tool observation counts do not measure context-secret coverage. "
+            "observation. Secret findings use recognized-format redaction counts, "
+            "not secret values. Tool observation counts do not measure secret coverage. "
             "No alerts does not establish safety. Missing context/redaction counts or redacted, "
             "missing, unsupported or oversized arguments can hide activity. "
             "Counts include enrichment observations.",
@@ -723,7 +723,8 @@ class Store:
                     return True
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "tool.declared",
-            "tool.started", "tool.reported", "tool.completed",
+            "tool.started", "tool.reported", "tool.completed", "model.response",
+            "assistant.message", "eva.turn.assistant",
         }:
             self._recent_inputs[clean.event_id] = clean.model_copy(update={
                 "redactions": {}, "attributes": {

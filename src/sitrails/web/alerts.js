@@ -118,6 +118,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
         const summaries = {
           "secret-in-context": "Secret pattern detected in model context. Review the captured secret in Alert details.",
+          "secret-in-output": "Secret pattern detected in recorded model or tool output. Review the linked evidence.",
           "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
           "download-and-execute": "Recorded command pipes downloaded content to a shell.",

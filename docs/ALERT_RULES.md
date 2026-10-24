@@ -67,6 +67,41 @@ findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.
 
+## Secret patterns in recorded output
+
+The built-in **Secret pattern in recorded output** rule creates a **High** severity
+finding when recognized credential formats were redacted from a model response,
+assistant message, EVA assistant turn, or reported tool completion. A tool
+completion can include echoed input as well as results; the finding identifies
+the recorded event, not a verified origin or destination of the secret.
+
+This rule uses redaction counts, not full secret values, and does not add masked
+identifiers to output events. It does not validate credentials, establish malicious
+intent, or prove disclosure beyond the recording source. Ordinary sensitive field
+names, omitted reasoning, and arbitrary unrecognized passwords do not trigger it.
+Late supported payload enrichments link to the original event. Threat-only mode
+retains reduced evidence for these findings too.
+
+Existing evidence is queued once for a bounded rescan on upgrade. Existing review
+decisions are retained for unchanged finding identities. Upload and download-to-shell
+rules now use revision 2; findings from previous revisions remain historical evidence
+and can coexist with revised findings. Metadata-only capture or missing redaction
+receipts can leave secrets undetected. An empty alert list does not establish safety.
+
+## Upload and execution patterns
+
+Potential sensitive-file uploads include recognized curl upload forms and wget
+`--post-file` / `--body-file` options, with either a separate filename or `=filename`,
+when the same command references a sensitive path and an HTTP destination.
+Sample environment files are excluded. Alternate clients, shell wrappers,
+encoded commands, and multi-step transfers remain outside this rule's coverage.
+
+Download-to-shell findings require a recognized curl/wget command directly piped
+to a recognized shell. Unrelated commands separated by `;`, `&&`, or a newline
+are not treated as that pipeline. These are bounded shell-pattern checks, not a
+complete shell interpreter; legitimate installers can match and indirect execution
+can evade them. Commands are never executed or blocked by these checks.
+
 ## Find the alerts you need
 
 1. Open **Alerts** from the sidebar or application-section selector.

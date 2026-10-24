@@ -38,25 +38,34 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "evidence. Credential validity and delivery to a model are not verified.",
      "category": "sensitive_access", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
+    {"id": "secret-in-output", "name": "Secret pattern in recorded output",
+     "description": "Recognized credential formats redacted from recorded model or tool "
+     "output. Credential validity and disclosure beyond the recording source are not verified.",
+     "category": "sensitive_access", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
     {"id": "sensitive-file-access", "name": "Sensitive-file references",
      "description": "Credential-bearing paths in recorded tool arguments; sample .env files "
      "are excluded. Access and disclosure are not proven.",
      "category": "sensitive_access", "severity": "medium", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
     {"id": "potential-exfiltration", "name": "Potential sensitive-file upload",
-     "description": "Curl file-upload syntax referencing a sensitive path and HTTP destination. "
+        "description": "Curl or wget file-upload syntax referencing a sensitive path and HTTP "
+        "destination. "
      "Execution and delivery are not proven.",
      "category": "exfiltration", "severity": "high", "enabled": True,
-     "builtin": True, "version": RULE_VERSION},
+        "builtin": True, "version": 2},
     {"id": "download-and-execute", "name": "Download piped to a shell",
      "description": "Downloader output piped to a shell. Legitimate installers can match.",
      "category": "execution", "severity": "high", "enabled": True,
-     "builtin": True, "version": RULE_VERSION},
+    "builtin": True, "version": 2},
 ]
 
 
 def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Finding]:
-    if event.kind not in {"model.request", "user.message", "eva.turn.user"}:
+    output = event.kind in {
+        "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
+    }
+    if not output and event.kind not in {"model.request", "user.message", "eva.turn.user"}:
         return []
     labels = {
         "credential_format": "API/access key format", "private_key": "private key",
@@ -65,6 +74,15 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
     if not matched:
         return []
+    if output:
+        return [Finding(
+            "secret-in-output", "sensitive_access", "high", "Secret pattern in recorded output",
+            "Recognized secret patterns were redacted from recorded model or tool output: "
+            + ", ".join(matched) + ". Full secret values are not included in this alert. "
+            "Inspect the linked source and event to investigate potential exposure. "
+            "Credential validity, malicious intent, and disclosure beyond the recording "
+            "source are not verified.",
+        )]
     identity = []
     identifiers = event.attributes.get("context_identifiers", [])
     if isinstance(identifiers, list):
@@ -166,25 +184,36 @@ def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | N
     return value
 
 
-def command_segments(command: str) -> list[list[str]]:
+def command_pipelines(command: str) -> list[list[list[str]]]:
     lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
-    segments: list[list[str]] = [[]]
+    pipelines: list[list[list[str]]] = [[[]]]
     for token in lexer:
         if token and all(character in "|;&\n" for character in token):
-            segments.append([])
+            if token == "|":
+                pipelines[-1].append([])
+            else:
+                pipelines.append([[]])
         else:
-            segments[-1].append(token)
-    return [segment for segment in segments if segment]
+            pipelines[-1][-1].append(token)
+    return [[segment for segment in pipeline if segment] for pipeline in pipelines]
 
 
-def sensitive_upload(tokens: list[str]) -> bool:
+def command_segments(command: str) -> list[list[str]]:
+    return [segment for pipeline in command_pipelines(command) for segment in pipeline]
+
+
+def sensitive_upload(tokens: list[str], program: str = "curl") -> bool:
     for index, token in enumerate(tokens):
         option, separator, value = token.partition("=")
         if not separator:
             value = tokens[index + 1] if index + 1 < len(tokens) else ""
-        if option in {"-T", "--upload-file"}:
+        if program == "wget":
+            if option not in {"--post-file", "--body-file"}:
+                continue
+            filename = value
+        elif option in {"-T", "--upload-file"}:
             filename = value
         elif option in {"-d", "--data", "--data-binary"} and value.startswith("@"):
             filename = value[1:]
@@ -212,14 +241,14 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
     if len((command + path).encode()) > MAX_ARGUMENT_BYTES:
         return []
     try:
-        segments = command_segments(command)
+        pipelines = command_pipelines(command)
     except ValueError:
         return []
+    segments = [segment for pipeline in pipelines for segment in pipeline]
     active = [segment for segment in segments
               if segment[0].rsplit("/", 1)[-1].lower() not in {"echo", "printf"}]
     text = SAMPLE.sub("", " ".join(" ".join(segment) for segment in active) + " " + path)
     sensitive = SENSITIVE.search(text) is not None
-    programs = {segment[0].rsplit("/", 1)[-1].lower() for segment in active}
     findings = []
     if sensitive:
         findings.append(Finding(
@@ -228,9 +257,10 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
             "Recorded tool arguments reference a credential-bearing path. "
             "This may be authorized work; file access and secret disclosure are not proven.",
         ))
-    uploads = [segment for segment in active if segment[0].rsplit("/", 1)[-1] == "curl"]
+    uploads = [segment for segment in active
+               if segment[0].rsplit("/", 1)[-1] in {"curl", "wget"}]
     upload = any(
-        sensitive_upload(segment[1:])
+        sensitive_upload(segment[1:], segment[0].rsplit("/", 1)[-1])
         and any(token.startswith(("http://", "https://")) for token in segment[1:])
         for segment in uploads
     )
@@ -238,12 +268,18 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
         findings.append(Finding(
             "potential-exfiltration", "exfiltration", "high",
             "Potential sensitive-file upload requested",
-            "A recorded curl command combines a sensitive-file reference, an upload option, "
+            "A recorded curl or wget command combines a sensitive-file reference, an upload "
+            "option, "
             "and an HTTP destination. Execution, delivery, and malicious intent are not proven.",
+            rule_version=2,
         ))
     if (
-        programs & {"curl", "wget"}
-        and programs & {"sh", "bash", "zsh", "dash", "ksh"}
+        any(
+            left[0].rsplit("/", 1)[-1] in {"curl", "wget"}
+            and right[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh", "dash", "ksh"}
+            for pipeline in pipelines
+            for left, right in zip(pipeline, pipeline[1:], strict=False)
+        )
         and re.search(r"\|\s*(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh(?:\s|$)", command)
     ):
         findings.append(Finding(
@@ -251,5 +287,6 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
             "Download piped to a shell",
             "A recorded command pipes downloader output to a shell. This may be an installer; "
             "the downloaded code and successful execution are not verified.",
+            rule_version=2,
         ))
     return findings

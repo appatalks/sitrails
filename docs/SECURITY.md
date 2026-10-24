@@ -67,7 +67,8 @@ destinations, inspects additional project files, or submits evidence to an LLM.
 
 Initial rules flag credential-bearing path references (including `.env`, SSH
 keys, AWS credentials, and gcloud application credentials), curl commands with
-sensitive-file upload syntax and an HTTP destination, and downloader-to-shell
+sensitive-file upload syntax, wget `--post-file` / `--body-file` uploads with an
+HTTP destination, and direct downloader-to-shell
 pipelines. `.env.example`, `.env.sample`, `.env.template`, and `.env.dist` are
 excluded. Legitimate administration and installation can trigger these rules.
 Severity describes potential impact; confidence describes a heuristic finding,
@@ -80,6 +81,13 @@ aliases, nested scripts, encoded commands, alternate networking tools, indirect
 file reads, and multi-step exfiltration can evade them. Prompts, assistant prose,
 and tool output are not scanned as executable commands. Redaction can remove
 signals, and metadata-only capture usually cannot provide arguments.
+
+Recognized secret-format redaction receipts also produce findings for supported
+model input/context and model/tool output events. Tool completions can include
+echoed inputs; findings do not establish the origin of a secret or disclosure
+beyond the recording source. Secret values are not stored in findings. Ordinary
+sensitive field names alone and arbitrary unrecognized passwords do not trigger
+these rules. Missing receipts and metadata-only capture can prevent detection.
 
 The Alerts view exposes global scan progress, unavailable argument observations,
 source evidence, and review state. Counts do not imply every tool invocation was
