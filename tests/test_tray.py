@@ -97,7 +97,7 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
     "tray", "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
 ])
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
-def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform):
+def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform, tmp_path):
     import sys
     import threading
     from queue import Empty, Queue
@@ -229,7 +229,7 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform)
         return TrayStatus("red", "Test high alert")
 
     monkeypatch.setattr("sitrails.tray.alert_status", status)
-    run_tray("http://127.0.0.1:8765")
+    run_tray("http://127.0.0.1:8765", state_directory=tmp_path / "tray-state")
     drain_ui()
     if platform == "darwin":
         assert any(identity != main_thread for identity in dispatched_from)
@@ -241,15 +241,15 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform)
     assert not any(thread.name == "sitrails-tray" for thread in threading.enumerate())
 
 
-def test_tray_missing_dependencies_are_actionable(monkeypatch):
+def test_tray_missing_dependencies_are_actionable(monkeypatch, tmp_path):
     import sys
 
     monkeypatch.setitem(sys.modules, "pystray", None)
     with pytest.raises(ValueError, match=r"sitrails\[tray\]"):
-        run_tray("http://127.0.0.1:8000")
+        run_tray("http://127.0.0.1:8000", state_directory=tmp_path / "tray-state")
 
 
-def test_tray_rejects_backend_without_menus(monkeypatch):
+def test_tray_rejects_backend_without_menus(monkeypatch, tmp_path):
     import sys
 
     pytest.importorskip("PIL.Image")
@@ -257,4 +257,34 @@ def test_tray_rejects_backend_without_menus(monkeypatch):
         sys.modules, "pystray", SimpleNamespace(Icon=SimpleNamespace(HAS_MENU=False))
     )
     with pytest.raises(ValueError, match="GTK/AppIndicator"):
-        run_tray("http://127.0.0.1:8000")
+        run_tray("http://127.0.0.1:8000", state_directory=tmp_path / "tray-state")
+
+
+def test_tray_single_instance_reuses_endpoint_and_releases_lock(monkeypatch, tmp_path):
+    monkeypatch.setattr("sitrails.tray.sys.platform", "darwin")
+    calls = []
+    base = "http://127.0.0.1:8765"
+
+    def first(address):
+        calls.append(address)
+        run_tray(address, state_directory=tmp_path)
+
+    monkeypatch.setattr("sitrails.tray._run_tray", first)
+    run_tray(base, state_directory=tmp_path)
+    assert calls == [base]
+    run_tray(base, state_directory=tmp_path)
+    assert calls == [base, base]
+
+
+def test_tray_single_instance_keeps_separate_recorders_independent(monkeypatch, tmp_path):
+    monkeypatch.setattr("sitrails.tray.sys.platform", "darwin")
+    calls = []
+
+    def first(address):
+        calls.append(address)
+        if address.endswith(":8765"):
+            run_tray("http://127.0.0.1:8766", state_directory=tmp_path)
+
+    monkeypatch.setattr("sitrails.tray._run_tray", first)
+    run_tray("http://127.0.0.1:8765", state_directory=tmp_path)
+    assert calls == ["http://127.0.0.1:8765", "http://127.0.0.1:8766"]

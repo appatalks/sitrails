@@ -19,7 +19,7 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     commands = {
         "uname": f"#!/bin/sh\nprintf '%s\\n' '{platform}'\n",
         "curl": "#!/bin/sh\nexit 99\n",
-        "uv": "#!/bin/sh\nexit 0\n",
+        "uv": '#!/bin/sh\nprintf "uv-args=%s\\n" "$*"\nexit 0\n',
         "sitrails": (
             '#!/bin/sh\nif [ "$1" = install-launcher ]; then\n'
             '  printf "launcher-otel=%s\\n" "$SITRAILS_OTEL_ENABLED"\n'
@@ -50,12 +50,14 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     launcher = data_home / "applications" / "sitrails.desktop"
     if platform == "Darwin":
         assert not launcher.exists()
+        assert "--extra tray" in result.stdout
         assert "launcher-otel=true\n" in result.stdout
         if launcher_fails:
             assert "optional macOS app launcher; continuing" in result.stderr
         else:
             assert "install-launcher\n" in result.stdout
         return
+    assert "--extra tray" not in result.stdout
     content = launcher.read_text()
     assert "Name=Sitrails\n" in content
     assert "Terminal=true\n" in content
@@ -147,6 +149,7 @@ def test_application_launch_reuses_recorder_and_reports_failure(settings, monkey
     start = Mock(return_value=process)
     notify = Mock()
     monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
     monkeypatch.setattr("sitrails.launcher.subprocess.run", notify)
@@ -194,6 +197,7 @@ def test_application_launcher_starts_real_recorder_once(settings, tmp_path, monk
         return process
 
     monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: configured)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: opened.append(url) or True)
     try:
@@ -215,3 +219,39 @@ def test_application_launcher_starts_real_recorder_once(settings, tmp_path, monk
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("tray_available", [False, True])
+def test_application_launch_starts_optional_tray_with_saved_configuration(
+    settings, tmp_path, monkeypatch, tray_available,
+):
+    from unittest.mock import Mock
+
+    from sitrails.launcher import launch
+    from sitrails.startup import StartupSettings, save_startup
+
+    configuration = tmp_path / "configuration with spaces"
+    actual = replace(settings, home=tmp_path / "separate evidence", port=8765)
+    save_startup(
+        configuration / "startup.json", StartupSettings.from_settings(actual), settings,
+    )
+    opened = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"version": "fixture", "recording": True},
+    )), base_url="http://127.0.0.1:8765")
+    start = Mock()
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr(
+        "sitrails.launcher.find_spec", lambda name: object() if tray_available else None,
+    )
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: opened.append(url) or True)
+    launch(str(configuration))
+    assert opened == ["http://127.0.0.1:8765"]
+    if tray_available:
+        assert start.call_args.args[0][-3:] == ["tray", "--home", str(configuration)]
+        assert start.call_args.kwargs["start_new_session"] is True
+        assert (actual.home / "launcher.log").is_file()
+    else:
+        start.assert_not_called()

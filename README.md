@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh 
 ```
 
 On macOS, the installer adds **Sitrails** to your user Applications folder.
-Find it with Spotlight to open the dashboard and start the recorder if needed.
+Find it with Spotlight to open the dashboard, recorder, and menu-bar tray together.
 
 Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
@@ -55,7 +55,8 @@ the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
 ### Desktop tray
 
-Install the optional tray support with `uv tool install --upgrade 'sitrails[tray]'`
+The macOS app includes tray support. For other installations, install optional
+tray support with `uv tool install --upgrade 'sitrails[tray]'`
 (or `uv sync --extra tray` for a source checkout). Keep `sitrails start` running,
 then run `sitrails tray` in your graphical desktop session. For a custom recorder
 port, use `sitrails --port 8765 tray`.

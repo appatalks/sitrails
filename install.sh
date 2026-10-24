@@ -34,7 +34,11 @@ if [[ ! -x "$uv_bin" ]]; then
 fi
 
 printf 'Installing Sitrails from the latest main branch\n'
-UV_TOOL_BIN_DIR="$bin_dir" "$uv_bin" tool install --force \
+tool_options=(--force)
+if [[ "$(uname -s)" == Darwin ]]; then
+  tool_options+=(--extra tray)
+fi
+UV_TOOL_BIN_DIR="$bin_dir" "$uv_bin" tool install "${tool_options[@]}" \
   https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
 
 if [[ "$(uname -s)" == Linux ]]; then

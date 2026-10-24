@@ -138,8 +138,12 @@ change VS Code settings or enable editor content export automatically.
 On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
 icon and registers it for application discovery. Search **Sitrails** in Spotlight
 or open it from your user Applications folder. Opening the app starts the recorder
-in the background if needed and opens the dashboard; opening it again reuses the
-running recorder. Login startup stays opt-in, and the optional tray is separate.
+in the background if needed, opens the dashboard, and starts the tray when its
+dependencies are available. The macOS installer includes those dependencies.
+Opening it again reuses the recorder and existing tray rather than adding icons.
+App, terminal, and login-started trays share one instance per recorder address on
+macOS/Linux. Without tray dependencies, the app still opens the dashboard; install
+`sitrails[tray]` to add the icon. Login startup stays opt-in and unchanged.
 
 In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
 tray; **Quit tray** leaves recording running. Active proxy calls block full

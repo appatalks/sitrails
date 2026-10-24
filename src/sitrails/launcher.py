@@ -11,6 +11,7 @@ import time
 import webbrowser
 from dataclasses import replace
 from importlib.resources import files
+from importlib.util import find_spec
 from pathlib import Path
 
 import httpx
@@ -94,6 +95,18 @@ def launch(configuration_home: str) -> None:
         home = Path(configuration_home)
         settings = load_startup(home / "startup.json", replace(Settings.from_env(), home=home))
         base = f"http://127.0.0.1:{settings.port}"
+
+        def start_background(command: str) -> subprocess.Popen[bytes]:
+            private_dir(settings.home)
+            descriptor = secure_file(settings.home / "launcher.log")
+            with os.fdopen(descriptor, "ab") as log:
+                return subprocess.Popen(
+                    [sys.executable, "-c", "from sitrails.cli import main; main()",
+                     command, "--home", str(home)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True, cwd=Path.home(),
+                )
+
         with httpx.Client(
             base_url=base, timeout=1, trust_env=False, follow_redirects=False,
         ) as client:
@@ -109,15 +122,7 @@ def launch(configuration_home: str) -> None:
                     return False
 
             if not ready():
-                private_dir(settings.home)
-                descriptor = secure_file(settings.home / "launcher.log")
-                with os.fdopen(descriptor, "ab") as log:
-                    process = subprocess.Popen(
-                        [sys.executable, "-c", "from sitrails.cli import main; main()",
-                         "start", "--home", str(home)],
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                        start_new_session=True, cwd=Path.home(),
-                    )
+                process = start_background("start")
                 deadline = time.monotonic() + 15
                 while not ready():
                     if process.poll() is not None or time.monotonic() >= deadline:
@@ -127,6 +132,8 @@ def launch(configuration_home: str) -> None:
                     threading.Event().wait(0.1)
         if not webbrowser.open(base):
             raise RuntimeError(f"Open {base} in your browser")
+        if all(find_spec(name) is not None for name in ("pystray", "PIL")):
+            start_background("tray")
     except (OSError, ValueError, RuntimeError) as exc:
         subprocess.run(
             ["/usr/bin/osascript", "-e",
