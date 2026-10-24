@@ -93,7 +93,10 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
     assert calls == ["http://127.0.0.1:8765"]
 
 
-def test_native_tray_menu_polling_and_shutdown(monkeypatch):
+@pytest.mark.parametrize("quit_mode", [
+    "tray", "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
+])
+def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
     import sys
     import threading
 
@@ -101,6 +104,24 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch):
     updated = threading.Event()
     opened = []
     icons = []
+    shutdown_requests = []
+    original_client = httpx.Client
+
+    def shutdown(request):
+        assert request.method == "POST" and request.url.path == "/api/shutdown"
+        shutdown_requests.append(request)
+        if quit_mode == "already-stopped":
+            raise httpx.ConnectError("Synthetic recorder already stopped", request=request)
+        if len(shutdown_requests) == 1:
+            if quit_mode == "busy-then-retry":
+                return httpx.Response(409, json={"detail": "Recorder is busy"})
+            if quit_mode == "timeout-then-retry":
+                raise httpx.ReadTimeout("Synthetic timeout", request=request)
+        return httpx.Response(200, json={"shutting_down": True})
+
+    monkeypatch.setattr("sitrails.tray.httpx.Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(shutdown), **kwargs,
+    ))
 
     class Menu:
         SEPARATOR = object()
@@ -135,7 +156,14 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch):
             assert self.icon.getpixel((32, 10)) == (220, 38, 38, 255)
             self.menu.items[0].action()
             self.menu.items[1].action()
-            self.menu.items[3].action()
+            if quit_mode == "tray":
+                self.menu.items[3].action()
+            else:
+                self.menu.items[4].action()
+                if quit_mode in {"busy-then-retry", "timeout-then-retry"}:
+                    assert not self.stopped
+                    assert "quit failed" in self.title
+                    self.menu.items[4].action()
 
         def stop(self):
             self.stopped = True
@@ -155,6 +183,9 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch):
     run_tray("http://127.0.0.1:8765")
     assert opened == ["http://127.0.0.1:8765/#alerts", "http://127.0.0.1:8765"]
     assert icons[0].stopped
+    assert len(shutdown_requests) == (
+        0 if quit_mode == "tray" else 2 if quit_mode.endswith("retry") else 1
+    )
     assert not any(thread.name == "sitrails-tray" for thread in threading.enumerate())
 
 

@@ -35,6 +35,11 @@ def run_recorder(base: Settings, locked: dict[str, bool]) -> None:
             target.should_exit = True
 
         startup.restart = request_restart
+
+        def request_shutdown(target: uvicorn.Server = server) -> None:
+            target.should_exit = True
+
+        startup.shutdown = request_shutdown
         print(f"Sitrails: http://127.0.0.1:{configured.port} (Ctrl-C to stop)", flush=True)
         print(
             f"Local OTLP/HTTP receiver enabled at http://127.0.0.1:{configured.port} "

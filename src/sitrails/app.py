@@ -487,6 +487,23 @@ def create_app(
                 background=BackgroundTask(startup.restart) if startup.restart else None,
             )
 
+    @app.post("/api/shutdown")
+    async def shutdown_recorder() -> Response:
+        async with collector_lock:
+            if recorder.active:
+                raise HTTPException(409, "Wait for active proxy requests to finish before quitting")
+            if startup.shutdown is None:
+                raise HTTPException(
+                    409, "This launch cannot quit itself; stop its service manually"
+                )
+            if startup.restarting or startup.shutting_down:
+                raise HTTPException(409, "Recorder restart or shutdown is already in progress")
+            startup.shutting_down = True
+            recorder.configuration_transition = True
+            return JSONResponse(
+                {"shutting_down": True}, background=BackgroundTask(startup.shutdown),
+            )
+
     @app.post("/api/restart")
     async def restart_recorder() -> Response:
         async with collector_lock:

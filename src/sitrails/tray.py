@@ -67,6 +67,7 @@ def run_tray(base: str) -> None:
         images[color] = image
 
     stopped = threading.Event()
+    quit_failed = threading.Event()
 
     def open_alerts() -> None:
         webbrowser.open(base + "/#alerts")
@@ -78,6 +79,22 @@ def run_tray(base: str) -> None:
         stopped.set()
         icon.stop()
 
+    def quit_sitrails() -> None:
+        try:
+            with httpx.Client(
+                base_url=base, timeout=3, trust_env=False, follow_redirects=False,
+            ) as client:
+                client.post("/api/shutdown").raise_for_status()
+        except httpx.ConnectError:
+            quit_tray()
+            return
+        except httpx.HTTPError:
+            quit_failed.set()
+            icon.icon = images["gray"]
+            icon.title = "Sitrails: quit failed; recorder is busy or unavailable. Try again."
+            return
+        quit_tray()
+
     icon = pystray.Icon(
         "sitrails", images["gray"], UNAVAILABLE.title,
         menu=pystray.Menu(
@@ -85,6 +102,7 @@ def run_tray(base: str) -> None:
             pystray.MenuItem("Open Sitrails", open_app),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit tray", quit_tray),
+            pystray.MenuItem("Quit Sitrails", quit_sitrails),
         ),
     )
 
@@ -97,7 +115,7 @@ def run_tray(base: str) -> None:
                 status = alert_status(client)
                 if stopped.is_set():
                     break
-                if status != previous:
+                if status != previous and not quit_failed.is_set():
                     icon.icon = images[status.color]
                     icon.title = status.title
                     previous = status

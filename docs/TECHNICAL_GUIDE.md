@@ -141,6 +141,12 @@ or open it from your user Applications folder. Opening the app starts the record
 in the background if needed and opens the dashboard; opening it again reuses the
 running recorder. Login startup stays opt-in, and the optional tray is separate.
 
+In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
+tray; **Quit tray** leaves recording running. Active proxy calls block full
+shutdown until you retry after they finish. A failed shutdown leaves the tray
+available with a failure status. Neither action deletes evidence or disables
+login startup.
+
 For an existing package installation, run `sitrails install-launcher`. From a
 source checkout, use `.venv/bin/sitrails install-launcher`. Use `--home` after
 `install-launcher` for a custom configuration directory. The launcher uses the

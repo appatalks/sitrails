@@ -102,7 +102,9 @@ class StartupManager:
         self.path = path or active.home / "startup.json"
         self.locked = locked or {}
         self.restart: Callable[[], None] | None = None
+        self.shutdown: Callable[[], None] | None = None
         self.restarting = False
+        self.shutting_down = False
         self.credentials_changed = False
         self.purge_requested = False
         self.purge_result: dict[str, JsonValue] | None = None
@@ -130,6 +132,8 @@ class StartupManager:
         }
 
     def save(self, desired: StartupSettings) -> None:
+        if self.shutting_down:
+            raise ValueError("Recorder shutdown is already in progress")
         if self.restarting:
             raise ValueError("A restart is already in progress")
         for key, value in self.locked.items():
@@ -142,6 +146,8 @@ class StartupManager:
         save_startup(self.path, desired, self.active)
 
     def prepare_restart(self) -> str:
+        if self.shutting_down:
+            raise ValueError("Recorder shutdown is already in progress")
         if self.restart is None:
             raise ValueError(
                 "This launch cannot restart itself; stop and start the service manually"

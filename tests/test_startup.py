@@ -328,6 +328,47 @@ async def test_embedded_launch_does_not_claim_restart_support(client):
     http, _ = client
     assert not (await http.get("/api/settings")).json()["startup"]["restart_supported"]
     assert (await http.post("/api/restart")).status_code == 409
+    assert (await http.post("/api/shutdown")).status_code == 409
+
+
+async def test_shutdown_api_is_local_idle_only_and_preserves_evidence(settings):
+    import httpx
+    from test_core import event
+
+    from sitrails.app import create_app
+
+    startup = StartupManager(settings)
+    stopped = []
+    startup.shutdown = lambda: stopped.append(True)
+    app = create_app(settings, startup=startup)
+    app.state.store.append(event(), {"content": "Synthetic evidence preserved on quit"})
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as http:
+            assert (await http.get("/api/shutdown")).status_code == 405
+            assert (await http.post("/api/shutdown", headers={
+                "origin": "https://example.invalid",
+            })).status_code == 403
+            app.state.recorder.active = 1
+            assert (await http.post("/api/shutdown")).status_code == 409
+            assert not stopped
+            app.state.recorder.active = 0
+            startup.restarting = True
+            assert (await http.post("/api/shutdown")).status_code == 409
+            startup.restarting = False
+            assert (await http.post("/api/shutdown")).json() == {"shutting_down": True}
+            assert stopped == [True]
+            assert startup.shutting_down
+            assert app.state.recorder.configuration_transition
+            assert app.state.store.trails()["total"] == 1
+            assert (await http.post("/api/shutdown")).status_code == 409
+            with pytest.raises(ValueError, match="shutdown"):
+                startup.save(StartupSettings.from_settings(settings))
+            with pytest.raises(ValueError, match="shutdown"):
+                startup.prepare_restart()
+    finally:
+        await app.state.recorder.client.aclose()
 
 
 def test_managed_restart_reloads_configuration(settings, monkeypatch):
@@ -540,12 +581,17 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
 
     import httpx
     from network import eventually
+    from test_core import event
+
+    from sitrails.storage import Store
 
     with socket.socket() as first, socket.socket() as second:
         first.bind(("127.0.0.1", 0))
         second.bind(("127.0.0.1", 0))
         old_port, new_port = first.getsockname()[1], second.getsockname()[1]
     home = tmp_path / "data"
+    store = Store(home)
+    store.append(event(), {"content": "Synthetic evidence preserved after restart and quit"})
     environment = {
         **os.environ, "SITRAILS_HOME": str(home), "SITRAILS_PORT": str(old_port),
         "SITRAILS_UPSTREAM": "http://127.0.0.1:1234/v1", "SITRAILS_PROXY_ENABLED": "false",
@@ -602,6 +648,15 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
             assert not report["startup"]["restart_required"]
             assert process.poll() is None
             assert not ready(old_url)
+            assert client.post(new_url + "/api/shutdown").status_code == 200
+            output, _ = process.communicate(timeout=10)
+            assert process.returncode == 0, output
+            assert "KeyboardInterrupt" not in output
+            assert "CancelledError" not in output
+            assert not ready(new_url)
+            assert store.trails()["total"] == 1
+            store.acquire()
+            store.release()
     finally:
         process.terminate()
         try:
