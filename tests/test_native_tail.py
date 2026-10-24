@@ -11,6 +11,7 @@ from test_copilot import CANARY, native_document, native_request, write_log
 from sitrails.agent_glass import AgentGlass
 from sitrails.collector import CopilotCollector
 from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
+from sitrails.models import AlertQuery
 from sitrails.native_tail import MAX_BATCH_BYTES
 from sitrails.sdk_tail import checkpoint_key
 from sitrails.storage import Store
@@ -36,6 +37,62 @@ def drain(capture):
         if not capture.state.backlog_files:
             return
     pytest.fail("Native bounded ingestion did not finish")
+
+
+def test_native_threat_only_keeps_routine_working_state_off_disk(settings, native):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    path = native / f"{uuid4()}.json"
+    benign = native_request()
+    benign["message"]["text"] = "Routine native context stays in memory"
+    path.write_text(json.dumps(native_document([benign])))
+    capture = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(capture)
+    assert not capture.state.errors
+    assert store.trails()["total"] == 0
+    assert not list(store.objects.path.iterdir())
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
+    flagged = native_request()
+    flagged["requestId"] = "flagged-context"
+    flagged["message"]["text"] = "ghp_syntheticNativeThreatOnly123456789"
+    path.write_text(json.dumps(native_document([benign, flagged])))
+    drain(capture)
+    assert not capture.state.errors
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
+    for entry in store.objects.path.iterdir():
+        assert "Routine native context" not in entry.read_text()
+
+
+async def test_settings_switch_routes_new_native_collector_state_to_memory(settings, native):
+    from dataclasses import replace
+
+    import httpx
+
+    from sitrails.app import create_app
+
+    app = create_app(replace(settings, copilot_sessions=native))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            preferences = (await client.get("/api/settings")).json()["preferences"]
+            preferences["audit_trails_enabled"] = False
+            assert (await client.put("/api/settings", json=preferences)).status_code == 200
+            request = native_request()
+            request["message"]["text"] = "Routine context after disabling audit trails"
+            (native / f"{uuid4()}.json").write_text(json.dumps(native_document([request])))
+            drain(app.state.collector)
+            assert not app.state.collector.state.errors
+            assert app.state.store.trails()["total"] == 0
+            assert not list(app.state.store.objects.path.iterdir())
+            with app.state.store.connection() as db:
+                assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
+    finally:
+        await app.state.recorder.client.aclose()
 
 
 @pytest.mark.parametrize("suffix", [".json", ".jsonl"])

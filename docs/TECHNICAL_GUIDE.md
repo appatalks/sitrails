@@ -135,6 +135,26 @@ The installer installs Astral's `uv` if needed, installs Sitrails from the
 current `main` branch, and starts the local OpenTelemetry receiver. It does not
 change VS Code settings or enable editor content export automatically.
 
+On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
+icon and registers it for application discovery. Search **Sitrails** in Spotlight
+or open it from your user Applications folder. Opening the app starts the recorder
+in the background if needed and opens the dashboard; opening it again reuses the
+running recorder. Login startup stays opt-in, and the optional tray is separate.
+
+In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
+tray; **Quit tray** leaves recording running. Active proxy calls block full
+shutdown until you retry after they finish. A failed shutdown leaves the tray
+available with a failure status. Neither action deletes evidence or disables
+login startup.
+
+For an existing package installation, run `sitrails install-launcher`. From a
+source checkout, use `.venv/bin/sitrails install-launcher`. Use `--home` after
+`install-launcher` for a custom configuration directory. The launcher uses the
+Python installation that created it; reinstall it if that installation moves.
+Startup failures appear in a native alert, with diagnostic output in
+`launcher.log` inside the configured data directory. Remove the app bundle to
+uninstall the launcher; this does not delete evidence or stop a running recorder.
+
 On Linux, the installer also adds Sitrails to the application menu. The launcher
 starts the recorder in a terminal; closing it stops recording. Use its
 **Open Dashboard** action to open the running app. The launcher is stored in
@@ -522,6 +542,23 @@ can also be enabled/disabled. Existing evidence is never deleted by these switch
 
 Capture-policy changes wait for idle proxy activity and close/drain subscriptions
 before replacing collectors. Existing evidence is retained.
+
+Turn off **Recording > Retain audit trails** to retain threat findings without
+routine audit history. Selected sources continue to be inspected using the existing
+capture permissions. Benign events/payloads are discarded before storage; findings
+retain a linked evidence event and a small supporting Trail. Secret-context findings
+keep redaction counts and masked identifiers rather than the full prompt. Supported
+tool arguments remain available for tool-related findings. The top bar shows
+**THREATS ONLY** while this mode is active.
+
+Existing history is not removed; use the separate confirmed local purge when needed.
+Forwarding still includes any existing retained backlog and new finding evidence.
+Usage, Trail counts, and scan counts describe retained evidence, not all inspected
+activity. Re-enabling retention does not backfill suppressed benign source history.
+New custom rules cannot rescan benign events that were discarded. Source/cursor
+metadata and the in-memory live view can remain available; native request working
+state is memory-only and bounded. Turning off payload capture separately reduces
+threat-detection coverage rather than bypassing privacy restrictions.
 
 **Service configuration** edits the upstream URL, recorder and LM Studio ports,
 data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture

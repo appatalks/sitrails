@@ -5,7 +5,10 @@ import os
 import sqlite3
 import stat
 import time
+import weakref
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -269,7 +272,8 @@ def project_request(
     clean["response"] = projected
     if bodies and "result" in value:
         clean["result"] = sanitize(value["result"]).value
-    clean["message"] = sanitize(clean["message"]).value
+    context = sanitize(clean["message"], identify=bodies)
+    clean["message"] = context.value
     clean["_native_body_omitted"] = oversized or not bodies
     clean["_native_oversized"] = oversized
     previous_limits = value.get("_native_limit_diagnostics")
@@ -277,7 +281,13 @@ def project_request(
         **(previous_limits if isinstance(previous_limits, dict) else {}),
         **(limit_diagnostics or {}),
     }
-    return object_value(sanitize(clean, omit_reasoning=False).value)
+    projected_request = object_value(sanitize(clean, omit_reasoning=False).value)
+    if bodies and context.counts:
+        projected_request["_native_context_redactions"] = dict(context.counts)
+        projected_request["_native_context_identifiers"] = [
+            dict(item) for item in context.identifiers
+        ]
+    return projected_request
 
 
 @dataclass
@@ -303,9 +313,54 @@ class Runtime:
     anchor_hash: str = ""
 
 
+class _EphemeralNativeState:
+    def __init__(self, store: Store):
+        self.evidence = store
+        self.capture_after = store.capture_after
+        self.database = sqlite3.connect(":memory:", check_same_thread=False)
+        self.database.row_factory = sqlite3.Row
+        self.database.execute("PRAGMA page_size=4096")
+        self.database.execute("PRAGMA max_page_count=16384")
+        self.database.executescript(
+            "CREATE TABLE source_cursors(source TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);"
+            "CREATE TABLE native_requests(source TEXT NOT NULL,ordinal INTEGER NOT NULL,"
+            "generation TEXT NOT NULL,request TEXT NOT NULL,summary TEXT NOT NULL DEFAULT '{}',"
+            "PRIMARY KEY(source,generation,ordinal));"
+        )
+        weakref.finalize(self, self.database.close)
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        with self.database:
+            yield self.database
+
+    def source_checkpoint(self, source: str) -> dict[str, JsonValue] | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT checkpoint FROM source_cursors WHERE source=?", (source,)
+            ).fetchone()
+        return object_value(parse_json(row[0])) if row else None
+
+    def _checkpoint(
+        self, db: sqlite3.Connection, checkpoint: tuple[str, dict[str, JsonValue]],
+    ) -> None:
+        Store._checkpoint(db, checkpoint)
+
+    def event(self, event_id: UUID) -> JsonValue:
+        return self.evidence.event(event_id)
+
+    def import_session(
+        self, batch: TrailImport, *, session_counts: tuple[int, int] | None = None,
+    ) -> int:
+        return self.evidence.import_session(batch, session_counts=session_counts)
+
+
 class NativeTailer:
     def __init__(self, store: Store, adapter: CopilotAdapter):
-        self.store = store
+        self.store = (
+            _EphemeralNativeState(store)
+            if not store.audit_trails_enabled or store.audit_resume_after is not None else store
+        )
         self.adapter = adapter
         self.streams: dict[Path, Runtime] = {}
         self.backlog = False
@@ -550,6 +605,17 @@ class NativeTailer:
                     self.adapter.capture_reasoning,
                 )
             batch = adapter.native({**document, "requests": [request]})
+            observations = request.get("_native_context_redactions")
+            if adapter.capture_content and isinstance(observations, dict):
+                counts = {key: count for key, count in observations.items() if type(count) is int}
+                identifiers = request.get("_native_context_identifiers", [])
+                batch.events = [
+                    (event.model_copy(update={
+                        "redactions": counts,
+                        "attributes": {**event.attributes, "context_identifiers": identifiers},
+                    }) if event.kind == "user.message" else event, payload)
+                    for event, payload in batch.events
+                ]
             if not eligible:
                 batch.events = []
                 batch.relationships = []
@@ -601,8 +667,13 @@ class NativeTailer:
                 ).fetchone()
             user = next((event for event, _ in batch.events if event.kind == "user.message"), None)
             if previous is not None and isinstance(previous[0], str) and user is not None:
-                prior = Event.model_validate(self.store.event(UUID(previous[0])))
-                batch.relationships.append(relation(user, prior, "followed_by"))
+                try:
+                    prior = Event.model_validate(self.store.event(UUID(previous[0])))
+                except LookupError:
+                    if not isinstance(self.store, _EphemeralNativeState):
+                        raise
+                else:
+                    batch.relationships.append(relation(user, prior, "followed_by"))
             if summaries:
                 statuses = {row.get("status") for row in summaries}
                 overall: Status = (
@@ -649,6 +720,13 @@ class NativeTailer:
         return result
 
     def scan(self, path: Path) -> tuple[TrailImport | None, bool]:
+        if isinstance(self.store, Store) and (
+            not self.store.audit_trails_enabled or self.store.audit_resume_after is not None
+        ):
+            self.store = _EphemeralNativeState(self.store)
+            self.streams.clear()
+            self._hydrated.clear()
+            self._active.clear()
         deadline = time.monotonic() + MAX_BATCH_SECONDS
         total = 0
         result = None

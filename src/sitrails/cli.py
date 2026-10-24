@@ -131,6 +131,12 @@ def main() -> None:
     )
     commands.add_parser("status", help="Show recording state")
     commands.add_parser("open", help="Open the local GUI")
+    tray = commands.add_parser("tray", help="Show desktop tray status for unacknowledged alerts")
+    tray.add_argument("--home", type=Path, help="Private recorder configuration directory")
+    launcher = commands.add_parser(
+        "install-launcher", help="Install the macOS Sitrails application"
+    )
+    launcher.add_argument("--home", type=Path, help="Private recorder configuration directory")
     commands.add_parser("doctor", help="Check storage and upstream reachability")
     commands.add_parser("version", help="Show the installed version")
     purge = commands.add_parser(
@@ -193,6 +199,13 @@ def main() -> None:
         )
         if args.port is not None:
             settings = replace(settings, port=args.port)
+        if args.command == "install-launcher":
+            from sitrails.launcher import install_launcher
+
+            if args.home is not None:
+                settings = replace(settings, home=args.home.expanduser())
+            print(f"Installed application launcher at {install_launcher(settings)}")
+            return
         if args.command == "purge":
             if not args.confirm:
                 parser.error("purge requires --confirm; stop the recorder first")
@@ -205,6 +218,14 @@ def main() -> None:
             print("Settings preserved. Recording will not re-import pre-purge evidence.")
             return
         if args.command == "start":
+            configuration_home = args.home.expanduser() if args.home else settings.home
+            saved = load_startup(
+                configuration_home / "startup.json", replace(settings, home=configuration_home),
+            )
+            settings = replace(
+                settings, upstream=saved.upstream, proxy_enabled=saved.proxy_enabled,
+                copilot_sessions=saved.copilot_sessions,
+            )
             settings = replace(
                 settings,
                 upstream=args.upstream or settings.upstream,
@@ -248,10 +269,17 @@ def main() -> None:
             }
             run_recorder(settings, {key: False for key, disabled in restricted.items() if disabled})
             return
+        if args.home is not None:
+            settings = replace(settings, home=args.home.expanduser())
         settings = load_startup(settings.home / "startup.json", settings)
         if args.port is not None:
             settings = replace(settings, port=args.port)
         base = f"http://127.0.0.1:{settings.port}"
+        if args.command == "tray":
+            from sitrails.tray import run_tray
+
+            run_tray(base)
+            return
         if args.command == "open":
             if not webbrowser.open(base):
                 print(f"Open {base} in your browser")

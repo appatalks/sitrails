@@ -7,6 +7,232 @@ import pytest
 from sitrails.startup import StartupManager, StartupSettings, load_startup, save_startup
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_login_startup_roundtrip(settings, tmp_path, monkeypatch, platform):
+    import plistlib
+
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", platform)
+    monkeypatch.setattr("sitrails.autostart.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    manager = LoginStartup(settings, {"capture_content": False})
+    assert not manager.report()["enabled"]
+    assert not manager.directory.exists()
+    report = manager.save(LoginSettings(enabled=True, tray=True))
+    assert report["enabled"] and report["tray"]
+    recorder = manager.paths["recorder"]
+    assert recorder.stat().st_mode & 0o777 == 0o600
+    assert "--metadata-only" in manager.command("recorder")
+    assert str(settings.home) in manager.command("tray")
+    if platform == "darwin":
+        data = plistlib.loads(recorder.read_bytes())
+        assert data["ProgramArguments"] == manager.command("recorder")
+        assert data["RunAtLoad"] and not data["KeepAlive"]
+    else:
+        assert "Type=Application" in recorder.read_text()
+        assert "Terminal=false" in recorder.read_text()
+    manager.save(LoginSettings(enabled=True, tray=False))
+    assert not manager.paths["tray"].exists()
+    manager.save(LoginSettings(enabled=False))
+    assert not manager.report()["enabled"]
+    assert not recorder.exists()
+
+
+def test_login_startup_rejects_symlinks_and_unavailable_tray(settings, tmp_path, monkeypatch):
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: None)
+    manager = LoginStartup(settings)
+    with pytest.raises(ValueError, match="bindings"):
+        manager.save(LoginSettings(enabled=True, tray=True))
+    manager.directory.mkdir()
+    target = tmp_path / "unrelated"
+    target.write_text("unchanged")
+    manager.paths["recorder"].symlink_to(target)
+    with pytest.raises(ValueError, match="Symlinked"):
+        manager.save(LoginSettings(enabled=False))
+    assert target.read_text() == "unchanged"
+
+
+def test_login_startup_registration_failure_rolls_back(settings, tmp_path, monkeypatch):
+    import os
+
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    manager = LoginStartup(settings)
+    original = os.replace
+
+    def replace_entry(source, target):
+        if target == manager.paths["tray"]:
+            raise OSError("Synthetic tray entry failure")
+        return original(source, target)
+
+    monkeypatch.setattr("sitrails.autostart.os.replace", replace_entry)
+    with pytest.raises(OSError, match="Synthetic"):
+        manager.save(LoginSettings(enabled=True, tray=True))
+    assert not manager.report()["enabled"]
+    assert not manager.report()["tray"]
+    assert not list(manager.directory.glob(".sitrails-*"))
+
+
+def test_login_startup_serializes_saves_and_status_across_instances(
+    settings, tmp_path, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "login-config"))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    enabling = LoginStartup(settings)
+    disabling = LoginStartup(settings)
+    entered = Event()
+    release = Event()
+    disable_started = Event()
+    original = enabling.write
+
+    def paused_write(path, payload):
+        original(path, payload)
+        if path == enabling.paths["recorder"]:
+            entered.set()
+            assert release.wait(3)
+
+    def disable():
+        disable_started.set()
+        return disabling.save(LoginSettings(enabled=False))
+
+    monkeypatch.setattr(enabling, "write", paused_write)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        enabled = pool.submit(enabling.save, LoginSettings(enabled=True, tray=True))
+        try:
+            assert entered.wait(2)
+            disabled = pool.submit(disable)
+            assert disable_started.wait(2)
+            status = pool.submit(disabling.report)
+            with pytest.raises(TimeoutError):
+                status.result(timeout=0.1)
+            assert not disabled.done()
+        finally:
+            release.set()
+        assert enabled.result(timeout=2)["tray"] is True
+        assert disabled.result(timeout=2)["enabled"] is False
+        status.result(timeout=2)
+    assert not enabling.report()["enabled"]
+    assert not enabling.report()["tray"]
+
+
+@pytest.mark.parametrize("source", ["proxy", "custom-session"])
+def test_login_command_loads_saved_sole_source_before_privacy_flags(
+    settings, tmp_path, monkeypatch, source,
+):
+    import socket
+    import subprocess
+    import sys
+
+    import httpx
+    from network import eventually
+
+    from sitrails.autostart import LoginStartup
+    from sitrails.cli import main
+
+    configuration_home = tmp_path / "configuration with spaces"
+    session_home = tmp_path / "custom sessions" / "chatSessions"
+    session_home.mkdir(parents=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    configured = replace(
+        settings, home=tmp_path / "separate evidence", port=port,
+        proxy_enabled=source == "proxy",
+        copilot_sessions=session_home if source == "custom-session" else None,
+        otel_enabled=False, copilot_auto_discover=False, eva_enabled=False, lmstudio_enabled=False,
+    )
+    configuration = configuration_home / "startup.json"
+    save_startup(configuration, StartupSettings.from_settings(configured), settings)
+    locked = {
+        "capture_content": False, "otel_enabled": False, "copilot_auto_discover": False,
+        "eva_enabled": False, "lmstudio_enabled": False,
+    }
+    if source == "custom-session":
+        locked["proxy_enabled"] = False
+    command = LoginStartup(configured, locked, configuration).command("recorder")
+    called = []
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda **kwargs: settings)
+    monkeypatch.setattr(
+        "sitrails.runtime.run_recorder", lambda base, locks: called.append((base, locks)),
+    )
+    monkeypatch.setattr(sys, "argv", ["sitrails", *command[3:]])
+    main()
+    base, restrictions = called[0]
+    assert base.home == configuration_home
+    actual = load_startup(configuration, base)
+    assert actual.home == configured.home
+    assert actual.proxy_enabled == configured.proxy_enabled
+    assert actual.copilot_sessions == configured.copilot_sessions
+    assert restrictions == locked
+    process = subprocess.Popen(
+        command, cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        with httpx.Client(timeout=1, trust_env=False) as client:
+            url = f"http://127.0.0.1:{port}"
+
+            def ready():
+                if process.poll() is not None:
+                    raise AssertionError(process.communicate()[0])
+                try:
+                    return client.get(url + "/api/settings").status_code == 200
+                except httpx.HTTPError:
+                    return False
+
+            eventually(ready, timeout=10)
+            active = client.get(url + "/api/settings").json()["startup"]["active"]
+            assert active["home"] == str(configured.home)
+            assert active["proxy_enabled"] == configured.proxy_enabled
+            assert active["capture_content"] is False
+            assert active["otel_enabled"] is False
+            assert client.post(url + "/api/shutdown").status_code == 200
+            output, _ = process.communicate(timeout=10)
+            assert process.returncode == 0, output
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=5)
+
+
+def test_login_startup_escaping_and_unsupported_platform(settings, tmp_path, monkeypatch):
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    configured = replace(settings, home=tmp_path / 'space "quote" $cash %field')
+    contents = LoginStartup(configured).contents("recorder").decode()
+    assert "%%field" in contents
+    assert '\\\\"quote\\\\"' in contents
+    assert "\\\\$cash" in contents
+    with pytest.raises(ValueError, match="control characters"):
+        LoginStartup(replace(settings, home=tmp_path / "bad\npath")).contents("recorder")
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "win32")
+    manager = LoginStartup(settings)
+    assert not manager.report()["supported"]
+    with pytest.raises(ValueError, match="Linux and macOS"):
+        manager.save(LoginSettings(enabled=True))
+
+
 def test_startup_configuration_roundtrip_and_validation(settings):
     path = settings.home / "startup.json"
     assert load_startup(path, settings) == settings
@@ -23,6 +249,128 @@ def test_startup_configuration_roundtrip_and_validation(settings):
         with pytest.raises(ValueError):
             save_startup(path, invalid, settings)
         assert load_startup(path, settings) == saved
+
+
+async def test_login_startup_api(settings, tmp_path, monkeypatch):
+    import httpx
+
+    from sitrails.app import create_app
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "login-config"))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    app = create_app(settings)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+    ) as http:
+        report = await http.get("/api/login-startup")
+        assert report.status_code == 200
+        assert not report.json()["enabled"]
+        assert (await http.put("/api/login-startup", json={
+            "enabled": "true", "tray": False,
+        })).status_code == 422
+        assert (await http.put("/api/login-startup", json={
+            "enabled": False, "tray": True,
+        })).status_code == 422
+        assert (await http.put("/api/login-startup", json={
+            "enabled": True,
+        }, headers={"origin": "https://example.invalid"})).status_code == 403
+        saved = await http.put("/api/login-startup", json={"enabled": True, "tray": True})
+        assert saved.status_code == 200
+        assert saved.json()["enabled"] and saved.json()["tray"]
+        assert (tmp_path / "login-config/autostart/sitrails.desktop").exists()
+        assert load_startup(settings.home / "startup.json", settings) == settings
+        assert not (await http.get("/api/settings")).json()["startup"]["restart_required"]
+        removed = await http.put("/api/login-startup", json={"enabled": False})
+        assert removed.status_code == 200
+        assert not removed.json()["enabled"] and not removed.json()["tray"]
+
+
+def test_cli_tray_uses_saved_login_configuration(settings, tmp_path, monkeypatch):
+    import sys
+
+    from sitrails.cli import main
+
+    home = tmp_path / "custom home"
+    configured = replace(settings, home=home, port=8765)
+    save_startup(home / "startup.json", StartupSettings.from_settings(configured), configured)
+    calls = []
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.tray.run_tray", calls.append)
+    monkeypatch.setattr(sys, "argv", ["sitrails", "tray", "--home", str(home)])
+    main()
+    assert calls == ["http://127.0.0.1:8765"]
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    config = tmp_path / "login-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 1000})
+                failures = []
+                page.on("pageerror", lambda failure: failures.append(str(failure)))
+                page.goto(base + "/#settings")
+                enabled = page.get_by_label("Start Sitrails at login", exact=True)
+                tray = page.get_by_label("Start tray icon at login", exact=True)
+                save = page.get_by_role("button", name="Save login settings", exact=True)
+                expect(enabled).to_be_enabled()
+                expect(enabled).not_to_be_checked()
+                expect(tray).to_be_disabled()
+                assert not (config / "autostart").exists()
+                enabled.check()
+                tray.check()
+                page.route("**/api/login-startup", lambda route: route.fulfill(
+                    status=503, json={"detail": "Login settings temporarily unavailable"}
+                ) if route.request.method == "PUT" else route.continue_())
+                save.click()
+                expect(page.locator("#login-error")).to_contain_text("temporarily unavailable")
+                expect(save).to_be_enabled()
+                assert not (config / "autostart").exists()
+                page.unroute("**/api/login-startup")
+                save.click()
+                expect(page.locator("#login-status")).to_have_text("Saved. Applies at next login.")
+                assert (config / "autostart/sitrails.desktop").exists()
+                assert (config / "autostart/sitrails-tray.desktop").exists()
+                page.reload()
+                expect(enabled).to_be_checked()
+                expect(tray).to_be_checked()
+                page.locator("#login-startup-form").scroll_into_view_if_needed()
+                page.locator("#login-startup-form").screenshot(
+                    path=str(tmp_path / f"login-startup-{width}.png")
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                enabled.uncheck()
+                expect(tray).not_to_be_checked()
+                expect(tray).to_be_disabled()
+                save.click()
+                expect(page.locator("#login-status")).to_have_text("Saved. Applies at next login.")
+                assert not (config / "autostart/sitrails.desktop").exists()
+                assert not (config / "autostart/sitrails-tray.desktop").exists()
+                page.route("**/api/login-startup", lambda route: route.fulfill(json={
+                    "supported": True, "enabled": False, "tray": False, "tray_available": False,
+                }))
+                page.reload()
+                expect(enabled).to_be_enabled()
+                enabled.check()
+                expect(tray).to_be_disabled()
+                expect(save).to_be_enabled()
+                expect(page.locator("#login-status")).to_contain_text("dependencies")
+                assert not failures
+            finally:
+                browser.close()
 
 
 def test_startup_rejects_symlink(settings, tmp_path):
@@ -112,6 +460,47 @@ async def test_embedded_launch_does_not_claim_restart_support(client):
     http, _ = client
     assert not (await http.get("/api/settings")).json()["startup"]["restart_supported"]
     assert (await http.post("/api/restart")).status_code == 409
+    assert (await http.post("/api/shutdown")).status_code == 409
+
+
+async def test_shutdown_api_is_local_idle_only_and_preserves_evidence(settings):
+    import httpx
+    from test_core import event
+
+    from sitrails.app import create_app
+
+    startup = StartupManager(settings)
+    stopped = []
+    startup.shutdown = lambda: stopped.append(True)
+    app = create_app(settings, startup=startup)
+    app.state.store.append(event(), {"content": "Synthetic evidence preserved on quit"})
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as http:
+            assert (await http.get("/api/shutdown")).status_code == 405
+            assert (await http.post("/api/shutdown", headers={
+                "origin": "https://example.invalid",
+            })).status_code == 403
+            app.state.recorder.active = 1
+            assert (await http.post("/api/shutdown")).status_code == 409
+            assert not stopped
+            app.state.recorder.active = 0
+            startup.restarting = True
+            assert (await http.post("/api/shutdown")).status_code == 409
+            startup.restarting = False
+            assert (await http.post("/api/shutdown")).json() == {"shutting_down": True}
+            assert stopped == [True]
+            assert startup.shutting_down
+            assert app.state.recorder.configuration_transition
+            assert app.state.store.trails()["total"] == 1
+            assert (await http.post("/api/shutdown")).status_code == 409
+            with pytest.raises(ValueError, match="shutdown"):
+                startup.save(StartupSettings.from_settings(settings))
+            with pytest.raises(ValueError, match="shutdown"):
+                startup.prepare_restart()
+    finally:
+        await app.state.recorder.client.aclose()
 
 
 def test_managed_restart_reloads_configuration(settings, monkeypatch):
@@ -246,7 +635,11 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.locator("#s3-access-key-id").fill("synthetic-browser-id")
                 page.locator("#s3-secret-access-key").fill("synthetic-browser-secret")
                 page.locator("#s3-session-token").fill("synthetic-browser-token")
-                page.locator("#s3-credentials-save").click()
+                with page.expect_response(lambda response: (
+                    response.request.method == "PUT" and "/api/s3-credentials" in response.url
+                )) as saved_credentials:
+                    page.locator("#s3-credentials-save").click()
+                assert saved_credentials.value.status == 200
                 expect(page.locator("#s3-keyring-status")).to_have_text(
                     "Credentials stored in the system keyring."
                 )
@@ -320,12 +713,17 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
 
     import httpx
     from network import eventually
+    from test_core import event
+
+    from sitrails.storage import Store
 
     with socket.socket() as first, socket.socket() as second:
         first.bind(("127.0.0.1", 0))
         second.bind(("127.0.0.1", 0))
         old_port, new_port = first.getsockname()[1], second.getsockname()[1]
     home = tmp_path / "data"
+    store = Store(home)
+    store.append(event(), {"content": "Synthetic evidence preserved after restart and quit"})
     environment = {
         **os.environ, "SITRAILS_HOME": str(home), "SITRAILS_PORT": str(old_port),
         "SITRAILS_UPSTREAM": "http://127.0.0.1:1234/v1", "SITRAILS_PROXY_ENABLED": "false",
@@ -382,6 +780,15 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
             assert not report["startup"]["restart_required"]
             assert process.poll() is None
             assert not ready(old_url)
+            assert client.post(new_url + "/api/shutdown").status_code == 200
+            output, _ = process.communicate(timeout=10)
+            assert process.returncode == 0, output
+            assert "KeyboardInterrupt" not in output
+            assert "CancelledError" not in output
+            assert not ready(new_url)
+            assert store.trails()["total"] == 1
+            store.acquire()
+            store.release()
     finally:
         process.terminate()
         try:

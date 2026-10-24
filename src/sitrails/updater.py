@@ -66,6 +66,8 @@ def install_release(release: Release) -> None:
     command = [uv, "tool", "install", "--force"]
     if find_spec("boto3") is not None or find_spec("keyring") is not None:
         command.extend(["--extra", "s3"])
+    if find_spec("pystray") is not None or find_spec("PIL") is not None:
+        command.extend(["--extra", "tray"])
     command.append(SOURCE_URL.format(tag=release.tag))
     result = subprocess.run(command, check=False)
     if result.returncode != 0:

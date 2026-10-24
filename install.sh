@@ -68,6 +68,12 @@ if [[ "$(uname -s)" == Linux ]]; then
   printf 'Installed application launcher at %s/sitrails.desktop\n' "$applications_dir"
 fi
 
+if [[ "$(uname -s)" == Darwin ]]; then
+  if ! SITRAILS_OTEL_ENABLED=true "${bin_dir}/sitrails" install-launcher; then
+    printf 'Warning: could not install the optional macOS app launcher; continuing.\n' >&2
+  fi
+fi
+
 export PATH="${bin_dir}:${PATH}"
 printf 'Starting Sitrails with the local OpenTelemetry receiver enabled\n'
 exec "${bin_dir}/sitrails" start --otel

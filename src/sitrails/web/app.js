@@ -154,7 +154,7 @@ async function refreshStatus() {
   if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
   $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
-  $("content-mode").textContent = status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
+  $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
   $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
   $("capture-source").textContent = active.join(" + ") || "Waiting / paused";
@@ -481,7 +481,7 @@ async function showSettings() {
   $("forwarding-health").textContent = "Checking forwarding status...";
   state.settings = await api("/api/settings");
   const preferences = prefs();
-  for (const [id, key] of [["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+  for (const [id, key] of [["setting-audit-trails", "audit_trails_enabled"], ["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
     $(id).checked = preferences[key];
     $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
@@ -580,6 +580,7 @@ $("setting-payloads").addEventListener("change", () => {
 $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
+    audit_trails_enabled: $("setting-audit-trails").checked,
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
     vscode_usage_enabled: $("setting-vscode-usage").checked,
     capture_copilot_reasoning: $("setting-copilot-reasoning").checked,

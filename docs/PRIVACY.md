@@ -27,6 +27,24 @@ tools may appear in those reports, but are not independently observed.
 The wire copy is unchanged. The persisted evidence copy is sanitized **before** JSON
 serialization, SHA-256 hashing, object writing, or SQLite insertion.
 
+**Settings > Recording > Retain audit trails** controls routine event retention.
+When off, selected capture sources continue inspecting available activity for
+built-in and enabled custom threat rules. Benign events and their payload objects
+are not written to the event log. Findings keep minimal linked event/Trail evidence:
+supported tool arguments, or secret-redaction counts and masked identifiers rather
+than full conversation context. Existing historical evidence is not purged, and
+configured S3 forwarding can still send previously retained history and new findings.
+
+Source cursor/correlation metadata may remain for ingestion. Native Copilot working
+requests and resume state use bounded memory-only storage in this mode (64 MiB per
+native tailer); oversized or unsupported sources can still leave coverage gaps.
+The live Agent Glass view can continue displaying sanitized activity in memory.
+Re-enabling audit retention starts a new retention boundary instead of backfilling
+benign source history suppressed during the off period. Payload-capture and source
+privacy restrictions are unchanged; metadata-only capture does not recover or
+inspect omitted content. Detection is best-effort, not proof that all threats were
+observed. This setting applies immediately after saving and requires idle proxy calls.
+
 The filter removes sensitive structured fields (passwords, keys, credentials,
 tokens, authorization, cookies), PEM private keys, known API/token formats,
 JWTs, authorization text, and common secret assignments including `.env`

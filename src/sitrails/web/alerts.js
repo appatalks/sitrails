@@ -148,6 +148,18 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         identity.append(node("p", alert.explanation, "alert-explanation"), fields, recorded, collapse);
         item.append(identity);
         const controls = node("div", undefined, "alert-actions");
+        if (alert.status === "open") {
+          const reviewed = node("button", "Mark reviewed", "button");
+          reviewed.type = "button";
+          reviewed.addEventListener("click", async () => {
+            reviewed.disabled = true;
+            reviewed.textContent = "Reviewing...";
+            try {await review(alert, "acknowledged");}
+            catch (failure) {showError(failure);}
+            finally {reviewed.disabled = false; reviewed.textContent = "Mark reviewed";}
+          });
+          controls.append(reviewed);
+        }
         const evidence = node("button", "Open evidence", "button secondary");
         evidence.type = "button";
         evidence.addEventListener("click", () => openEvidence(alert).catch(showError));
