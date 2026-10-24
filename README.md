@@ -65,7 +65,22 @@ guarantee of safety or complete capture coverage.
 Choose **Open alerts** from the tray menu to review and acknowledge findings.
 The icon returns to green once no open alerts remain; other open findings keep
 their severity color. Resolved and suppressed alerts do not affect the color.
-**Quit tray** closes only the icon, not the recorder. The tray does not autostart.
+**Quit tray** closes only the icon, not the recorder.
+
+### Start at login
+
+In **Settings → Login startup**, enable **Start Sitrails at login** and save login
+settings. Optionally enable **Start tray icon at login** when that installation
+has working tray dependencies. Both options are off by default. Disable and save
+to remove the login entries; this does not stop the current recorder or tray.
+
+Login startup uses per-user XDG autostart entries on Linux and LaunchAgents on
+macOS. Changes apply at the next desktop login, not immediately, and need no
+administrator privileges. It launches the Python installation that saved the
+setting, using the saved recorder configuration and explicit privacy restrictions.
+Keep that installation and configuration directory available. Source-checkout
+virtual environments must remain at their original paths. No system-wide service
+is installed, and a browser window is not opened automatically.
 
 Linux requires desktop tray support and a menu-capable pystray backend
 (GTK/AppIndicator with PyGObject available to the Python environment). GNOME may

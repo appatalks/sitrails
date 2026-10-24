@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sitrails import __version__
 from sitrails.agent_glass import AgentGlass
+from sitrails.autostart import LoginSettings, LoginStartup
 from sitrails.collector import AutomaticCopilotCollector, CopilotCollector
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
@@ -381,6 +382,23 @@ def create_app(
     @app.get("/api/settings")
     async def get_settings() -> dict[str, JsonValue]:
         return settings_response()
+
+    login_startup = LoginStartup(settings, startup.locked, startup.path)
+
+    @app.get("/api/login-startup")
+    async def login_startup_status() -> dict[str, JsonValue]:
+        return await anyio.to_thread.run_sync(login_startup.report)
+
+    @app.put("/api/login-startup")
+    async def update_login_startup(desired: LoginSettings) -> dict[str, JsonValue]:
+        if startup.restarting:
+            raise HTTPException(409, "Wait for the recorder restart before changing login startup")
+        try:
+            return await anyio.to_thread.run_sync(partial(login_startup.save, desired))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except OSError:
+            raise HTTPException(422, "Unable to update this user's login startup entries") from None
 
     @app.put("/api/startup-settings")
     async def update_startup_settings(request: Request) -> dict[str, JsonValue]:

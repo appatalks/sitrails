@@ -7,6 +7,47 @@ export function createStartupSettings({api, node}) {
   let reconnectTimer = null;
   let forwardingTimer = null;
   let credentialsChanged = false;
+  let loginReport = null;
+  function loginControls() {
+    const enabled = $("login-enabled").checked;
+    if (!enabled) $("login-tray").checked = false;
+    $("login-enabled").disabled = !loginReport?.supported;
+    $("login-tray").disabled = !loginReport?.supported || !enabled || (!loginReport.tray_available && !$("login-tray").checked);
+    $("login-save").disabled = !loginReport?.supported;
+  }
+  function showLogin(report) {
+    loginReport = report;
+    $("login-enabled").checked = report.enabled;
+    $("login-tray").checked = report.tray;
+    loginControls();
+    $("login-status").textContent = !report.supported ? "Login startup is unavailable on this platform." : !report.tray_available ? "Tray dependencies are unavailable in this installation." : report.enabled ? "Enabled for future logins." : "Disabled.";
+  }
+  async function loadLogin() {
+    $("login-error").hidden = true;
+    try {showLogin(await api("/api/login-startup"));}
+    catch {
+      loginReport = null;
+      loginControls();
+      $("login-status").textContent = "Login startup status unavailable.";
+    }
+  }
+  $("login-enabled").addEventListener("change", loginControls);
+  $("login-tray").addEventListener("change", loginControls);
+  $("login-startup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    $("login-save").disabled = true;
+    $("login-error").hidden = true;
+    try {
+      showLogin(await api("/api/login-startup", {
+        method: "PUT", headers: {"content-type": "application/json"},
+        body: JSON.stringify({enabled: $("login-enabled").checked, tray: $("login-tray").checked}),
+      }));
+      $("login-status").textContent = "Saved. Applies at next login.";
+    } catch (failure) {
+      $("login-error").textContent = failure.message;
+      $("login-error").hidden = false;
+    } finally {loginControls();}
+  });
   async function refreshForwarding() {
     clearTimeout(forwardingTimer);
     try {
@@ -103,6 +144,7 @@ export function createStartupSettings({api, node}) {
   }
   function load(report) {
     state = report;
+    void loadLogin();
     credentialsChanged = credentialsChanged || Boolean(report.credentials_changed);
     for (const key of fields) {
       const input = $(`startup-${key}`);
