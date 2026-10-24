@@ -250,6 +250,8 @@
         <label><input id="setting-details" type="checkbox"> Show recording details by default</label>
       </fieldset>
       <fieldset><legend>Recording</legend>
+        <label><input id="setting-audit-trails" type="checkbox"> Retain audit trails</label>
+        <p>When off, selected sources are still inspected for threats. Only findings and their supporting evidence are retained; routine context and activity are not saved. Existing history is unchanged. Payload-capture restrictions still limit detection coverage.</p>
         <label><input id="setting-payloads" type="checkbox"> Persist redacted payloads</label>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
         <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>

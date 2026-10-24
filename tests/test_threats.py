@@ -101,6 +101,256 @@ def tool_event(kind="tool.started", **kwargs):
     )
 
 
+def test_threat_only_retention_drops_benign_events_before_writing_payloads(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    benign = store.append(tool_event(), {"arguments": {"command": "git status"}})
+    assert benign.payload_ref is None
+    assert store.trails()["total"] == 0
+    assert not list(store.objects.path.iterdir())
+    flagged = store.append(tool_event(), {"arguments": {"filePath": "/fixture/.env"}})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert store.trails()["total"] == 1
+    assert flagged.payload_ref is not None
+    assert len(list(store.objects.path.iterdir())) == 1
+    reopened = Store(store.home)
+    assert reopened.audit_trails_enabled is False
+    reopened.append(tool_event(), {"arguments": {"command": "git status"}})
+    assert reopened.trails()["total"] == 1
+    assert len(list(store.objects.path.iterdir())) == 1
+
+
+async def test_threat_only_proxy_retains_findings_without_routine_context(client):
+    http, app = client
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    preferences["audit_trails_enabled"] = False
+    app.state.recorder.active = 1
+    assert (await http.put("/api/settings", json=preferences)).status_code == 409
+    app.state.recorder.active = 0
+    assert (await http.put("/api/settings", json=preferences)).status_code == 200
+    assert app.state.store.audit_trails_enabled is False
+    benign = {"model": "fixture", "messages": [{"role": "user", "content": "Routine input"}]}
+    assert (await http.post("/v1/chat/completions", json=benign)).status_code == 200
+    assert app.state.store.trails()["total"] == 0
+    assert not list(app.state.store.objects.path.iterdir())
+    secret = "sk-syntheticThreatOnlyContext123456789"
+    flagged = {"model": "fixture", "messages": [
+        {"role": "system", "content": "Routine private context must not be retained"},
+        {"role": "user", "content": secret},
+    ]}
+    assert (await http.post("/v1/chat/completions", json=flagged)).status_code == 200
+    report = (await http.get("/api/alerts")).json()
+    assert report["total"] == 1
+    trail = app.state.store.trails()["items"][0]
+    assert trail["status"] == "ok"
+    assert trail["event_count"] == 1
+    descriptor = (await http.get(f"/api/events/{report['items'][0]['event_id']}/payload")).json()
+    payload = (await http.get(f"/api/objects/{descriptor['payload_ref']}")).text
+    assert "Routine private context" not in payload
+    assert secret not in payload
+    assert "threat_only" in payload
+    assert "context_identifiers" in descriptor
+    assert len(app.state.store.forwarding_batch(0)) == 1
+    compatibility = dict(preferences)
+    compatibility.pop("audit_trails_enabled")
+    assert (await http.put("/api/settings", json=compatibility)).status_code == 200
+    assert app.state.store.audit_trails_enabled is False
+
+
+def test_threat_only_late_context_and_custom_rules_are_retained(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    original = store.append(tool_event("user.message"))
+    assert store.trails()["total"] == 0
+    enrichment = original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload",
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    })
+    store.append(enrichment, {"content": "ghp_syntheticLateThreatOnly123456789"})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(original.event_id)
+    assert store.event_payload(original.event_id)["recovered"] is True
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [custom_rule()]}))
+    flagged = store.append(tool_event(), {"arguments": {
+        "command": "wget --version", "description": "Routine unrelated content",
+    }, "output": "Routine output"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 2
+    assert store.objects.get(flagged.payload_ref) == {"arguments": {"command": "wget --version"}}
+
+
+def test_threat_only_session_import_retains_only_matches_and_checkpoints(tmp_path):
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    benign = tool_event()
+    flagged = tool_event().model_copy(update={"trail_id": benign.trail_id})
+    batch = TrailImport(
+        benign.trail_id,
+        [(benign, {"arguments": {"command": "git status"}}),
+         (flagged, {"arguments": {"filePath": "/fixture/.env"}})],
+        [], "ok", 1, "fixture", now(), now(),
+    )
+    checkpoint = ("fixture-source", {"offset": 100, "generation": "fixture"})
+    batch.tokens = 123456
+    assert store.import_session(batch, checkpoint=checkpoint, sdk_links={
+        "benign": benign.event_id, "flagged": flagged.event_id,
+    }) == 1
+    assert store.source_checkpoint("fixture-source") == checkpoint[1]
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert store.trails()["items"][0]["event_count"] == 1
+    assert len(list(store.objects.path.iterdir())) == 1
+    assert store.trails()["items"][0]["tokens"] is None
+    assert store.sdk_event(benign.trail_id, "benign") is None
+    assert store.sdk_event(benign.trail_id, "flagged") is not None
+
+
+def test_reenabling_audit_retention_does_not_backfill_suppressed_history(tmp_path):
+    from datetime import timedelta
+
+    from sitrails.models import now
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    suppressed = tool_event()
+    store.append(suppressed, {"arguments": {"command": "git status"}})
+    store.save_preferences({"audit_trails_enabled": True})
+    assert store.audit_resume_after is not None
+    store.append(suppressed, {"arguments": {"command": "git status"}})
+    assert store.trails()["total"] == 0
+    fresh = tool_event().model_copy(update={"timestamp": now() + timedelta(seconds=1)})
+    store.append(fresh, {"arguments": {"command": "git status"}})
+    assert store.trails()["total"] == 1
+    assert Store(store.home).audit_resume_after == store.audit_resume_after
+
+
+def test_threat_only_proxy_tool_findings_do_not_require_benign_parent_events(tmp_path):
+    from sitrails.capture import relation
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    request = tool_event("model.request")
+    response = tool_event("model.response").model_copy(update={"trail_id": request.trail_id})
+    tool = tool_event("tool.declared").model_copy(update={"trail_id": request.trail_id})
+    store.begin(request, {"messages": [{"role": "user", "content": "Routine request"}]})
+    store.finish([
+        (response, {"choices": [{"message": {"content": "Routine response"}}]}),
+        (tool, {"function": {"name": "read_file", "arguments": '{"path":"/fixture/.env"}'}}),
+    ], [relation(response, request, "caused_by"), relation(tool, response, "references")], "ok")
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert store.trails()["items"][0]["event_count"] == 1
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 0
+
+
+async def test_threat_only_otel_retains_secret_findings_not_routine_spans(settings):
+    from copy import deepcopy
+    from dataclasses import replace
+
+    import httpx
+    from test_otel import trace_request
+
+    from sitrails.app import create_app
+
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    app = create_app(replace(settings, proxy_enabled=False, otel_enabled=True))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as http:
+            benign = deepcopy(trace_request())
+            attributes = benign["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            for item in attributes:
+                if item["key"] == "gen_ai.input.messages":
+                    item["value"]["stringValue"] = '[{"role":"user","content":"Routine OTLP"}]'
+            assert (await http.post("/v1/traces", json=benign)).status_code == 200
+            assert store.trails()["total"] == 0
+            assert not list(store.objects.path.iterdir())
+            response = await http.post("/v1/traces", json=trace_request(trace_id="e" * 32))
+            assert response.status_code == 200
+            report = (await http.get("/api/alerts")).json()
+            assert report["total"] == 1
+            assert report["items"][0]["rule_id"] == "secret-in-context"
+            for payload in store.objects.path.iterdir():
+                assert "Routine OTLP" not in payload.read_text()
+                assert "Visible answer" not in payload.read_text()
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_threat_only_settings_browser_preserves_findings_and_history(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from dataclasses import replace
+
+    import httpx
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    store = Store(settings.home)
+    store.append(tool_event("user.message"), {"content": "Previously retained history"})
+
+    def upstream(request):
+        return httpx.Response(200, json={"model": "fixture", "choices": [
+            {"message": {"role": "assistant", "content": "Routine response"}},
+        ]})
+
+    with serve(lambda port: create_app(
+        replace(settings, port=port), httpx.MockTransport(upstream),
+    )) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 900})
+            page.goto(base + "/#settings")
+            toggle = page.get_by_label("Retain audit trails", exact=True)
+            expect(toggle).to_be_checked()
+            toggle.uncheck()
+            page.locator("#settings-save").click()
+            expect(page.locator("#settings-saved")).to_be_visible()
+            page.reload()
+            expect(toggle).not_to_be_checked()
+            expect(page.locator("#content-mode")).to_have_text("THREATS ONLY")
+            with httpx.Client(base_url=base, trust_env=False) as client:
+                assert client.post("/v1/chat/completions", json={
+                    "model": "fixture", "messages": [{"role": "user", "content": "Routine"}],
+                }).status_code == 200
+                assert store.trails()["total"] == 1
+                assert client.post("/v1/chat/completions", json={
+                    "model": "fixture", "messages": [{
+                        "role": "user", "content": "ghp_syntheticThreatOnlyBrowser123456789",
+                    }],
+                }).status_code == 200
+            page.locator("#section-select").select_option("alerts")
+            expect(page.locator(".alert-item")).to_have_count(1)
+            page.locator(".alert-details summary").click()
+            expect(page.locator(".alert-captured-secret")).to_contain_text("GitHub")
+            expect(page.locator(".alert-payload")).to_contain_text("threat_only")
+            page.locator("#section-select").select_option("settings")
+            toggle.check()
+            page.locator("#settings-save").click()
+            expect(page.locator("#settings-saved")).to_be_visible()
+            with httpx.Client(base_url=base, trust_env=False) as client:
+                assert client.post("/v1/chat/completions", json={
+                    "model": "fixture", "messages": [{
+                        "role": "user", "content": "New retained audit input",
+                    }],
+                }).status_code == 200
+            assert store.trails()["total"] == 3
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("kind", ["model.request", "user.message", "eva.turn.user"])
 @pytest.mark.parametrize("category", ["credential_format", "private_key", "jwt", "authorization"])
 def test_context_secret_patterns_use_safe_redaction_counts(kind, category):

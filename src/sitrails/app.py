@@ -111,6 +111,7 @@ def create_app(
     saved = store.preferences()
     preferences = UserPreferences.model_validate(saved) if saved is not None else defaults
     capabilities = {
+        "audit_trails_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "vscode_usage_enabled": settings.copilot_auto_discover,
@@ -329,6 +330,7 @@ def create_app(
             "degraded": degraded,
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
+            "audit_trails_enabled": store.audit_trails_enabled,
             "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
             if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
@@ -635,6 +637,10 @@ def create_app(
                 raise HTTPException(413, "Settings request exceeds 8 KiB")
         try:
             desired = UserPreferences.model_validate(parse_json(bytes(body)))
+            if "audit_trails_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "audit_trails_enabled": preferences.audit_trails_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"

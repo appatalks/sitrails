@@ -138,6 +138,7 @@ class EventQuery(StrictModel):
 
 
 class UserPreferences(StrictModel):
+    audit_trails_enabled: bool = Field(default=True, strict=True)
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
     vscode_usage_enabled: bool = Field(default=False, strict=True)

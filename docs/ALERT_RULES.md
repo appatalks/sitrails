@@ -19,6 +19,12 @@ An alert is a reason to inspect evidence, not a verdict. Sitrails does not block
 commands or prove that a file was read or an upload succeeded. It only evaluates
 activity its sources actually recorded.
 
+With **Retain audit trails** off in Settings, selected sources are still inspected
+for threats but benign activity is not saved. Findings retain reduced linked
+evidence for review. Coverage counts describe retained evidence, not all activity
+inspected in this mode. New rules cannot rescan discarded benign history, and
+source/payload privacy restrictions still apply.
+
 ## Secret patterns in context
 
 The built-in **Secret pattern in model context** rule creates a **High** severity

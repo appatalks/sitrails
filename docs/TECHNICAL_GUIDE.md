@@ -543,6 +543,23 @@ can also be enabled/disabled. Existing evidence is never deleted by these switch
 Capture-policy changes wait for idle proxy activity and close/drain subscriptions
 before replacing collectors. Existing evidence is retained.
 
+Turn off **Recording > Retain audit trails** to retain threat findings without
+routine audit history. Selected sources continue to be inspected using the existing
+capture permissions. Benign events/payloads are discarded before storage; findings
+retain a linked evidence event and a small supporting Trail. Secret-context findings
+keep redaction counts and masked identifiers rather than the full prompt. Supported
+tool arguments remain available for tool-related findings. The top bar shows
+**THREATS ONLY** while this mode is active.
+
+Existing history is not removed; use the separate confirmed local purge when needed.
+Forwarding still includes any existing retained backlog and new finding evidence.
+Usage, Trail counts, and scan counts describe retained evidence, not all inspected
+activity. Re-enabling retention does not backfill suppressed benign source history.
+New custom rules cannot rescan benign events that were discarded. Source/cursor
+metadata and the in-memory live view can remain available; native request working
+state is memory-only and bounded. Turning off payload capture separately reduces
+threat-detection coverage rather than bypassing privacy restrictions.
+
 **Service configuration** edits the upstream URL, recorder and LM Studio ports,
 data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture
 source permissions. **Save startup changes** persists a pending configuration;

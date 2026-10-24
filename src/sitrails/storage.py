@@ -9,7 +9,7 @@ import shlex
 import sqlite3
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -217,6 +217,16 @@ class Store:
         self.migrate()
         epoch = self.preferences("capture-epoch")
         self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
+        preferences = self.preferences()
+        self.audit_trails_enabled = (
+            not isinstance(preferences, dict)
+            or preferences.get("audit_trails_enabled") is not False
+        )
+        resumed = self.preferences("audit-resume-after")
+        self.audit_resume_after = (
+            datetime.fromisoformat(resumed) if isinstance(resumed, str) else None
+        )
+        self._recent_inputs: OrderedDict[UUID, Event] = OrderedDict()
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -631,7 +641,7 @@ class Store:
                 (now().isoformat(), now().isoformat()),
             )
 
-    def _prepare(self, event: Event, payload: JsonValue) -> Event:
+    def _sanitize_event(self, event: Event, payload: JsonValue) -> tuple[Event, JsonValue]:
         preserve_reasoning = (
             event.source.type == "copilot_session"
             and event.kind in {"assistant.message", "assistant.reasoning"}
@@ -642,13 +652,15 @@ class Store:
             and event.attributes.get("reasoning_visibility") == "provider_reported_opt_in"
         )
         envelope = sanitize(
-            event.model_dump(mode="json"),
+            event.model_dump(mode="json", exclude={"redactions"}),
             omit_reasoning=not preserve_reasoning,
         )
         clean = Event.model_validate(envelope.value)
-        counts = Counter(clean.redactions)
+        counts = Counter({
+            str(sanitize(key).value): count for key, count in event.redactions.items()
+        })
         counts.update(envelope.counts)
-        ref = None
+        body_value: JsonValue = None
         if payload is not None:
             body = sanitize(
                 payload, omit_reasoning=not preserve_reasoning,
@@ -657,12 +669,72 @@ class Store:
                 },
             )
             counts.update(body.counts)
-            ref = self.objects.put(body.value)
+            body_value = body.value
             if body.identifiers:
                 attributes = dict(clean.attributes)
                 attributes["context_identifiers"] = [dict(item) for item in body.identifiers]
                 clean = clean.model_copy(update={"attributes": attributes})
-        return clean.model_copy(update={"payload_ref": ref, "redactions": dict(counts)})
+        clean = clean.model_copy(update={"payload_ref": None, "redactions": dict(counts)})
+        return clean, body_value
+
+    def _prepare(self, event: Event, payload: JsonValue) -> Event:
+        clean, body = self._sanitize_event(event, payload)
+        if payload is not None and (
+            not self.audit_trails_enabled
+            or self.audit_resume_after is not None and event.timestamp < self.audit_resume_after
+        ):
+            target = self._evidence_target(clean)
+            arguments = tool_arguments(target, body)
+            body = {"arguments": {
+                key: value for key, value in arguments.items()
+                if key in {"command", "cmd", "filePath", "file_path", "path"}
+            }} if arguments is not None else {
+                "capture": "threat_only", "redactions": dict(clean.redactions),
+                "notice": "Routine context is not retained; see the masked secret identifiers.",
+            }
+        reference = self.objects.put(body) if payload is not None else None
+        return clean.model_copy(update={"payload_ref": reference})
+
+    def _evidence_target(self, event: Event) -> Event:
+        if event.kind != "capture.payload":
+            return event
+        try:
+            identity = UUID(str(event.attributes.get("enriches_event_id", "")))
+            try:
+                target = Event.model_validate(self.event(identity))
+            except LookupError:
+                target = self._recent_inputs.get(identity, event)
+            return target if target.trail_id == event.trail_id else event
+        except ValueError:
+            return event
+
+    def _should_record(self, event: Event, payload: JsonValue) -> bool:
+        if self.audit_trails_enabled and (
+            self.audit_resume_after is None or event.timestamp >= self.audit_resume_after
+        ):
+            return True
+        clean, body = self._sanitize_event(event, payload)
+        target = self._evidence_target(clean)
+        if detect_context_secrets(target, clean.redactions) or detect(target, body):
+            return True
+        if tool_arguments(target, body) is not None:
+            with self.connection() as db:
+                if detect_custom(target, body, self._alert_rules(db)):
+                    return True
+        if clean.kind in {
+            "model.request", "user.message", "eva.turn.user", "tool.declared",
+            "tool.started", "tool.reported", "tool.completed",
+        }:
+            self._recent_inputs[clean.event_id] = clean.model_copy(update={
+                "redactions": {}, "attributes": {
+                    key: value for key, value in clean.attributes.items()
+                    if key in {"tool", "agent", "model"}
+                },
+            })
+            self._recent_inputs.move_to_end(clean.event_id)
+            if len(self._recent_inputs) > 1024:
+                self._recent_inputs.popitem(last=False)
+        return False
 
     def _insert(self, db: sqlite3.Connection, event: Event) -> None:
         document = event.model_dump_json()
@@ -701,6 +773,11 @@ class Store:
 
     def _relationships(self, db: sqlite3.Connection, relations: list[Relationship]) -> None:
         for relationship in relations:
+            if (not self.audit_trails_enabled or self.audit_resume_after is not None) and any(
+                db.execute("SELECT 1 FROM events WHERE event_id=?", (str(identity),)).fetchone()
+                is None for identity in (relationship.source_event_id, relationship.target_event_id)
+            ):
+                continue
             clean = Relationship.model_validate(
                 sanitize(relationship.model_dump(mode="json")).value
             )
@@ -720,9 +797,17 @@ class Store:
         payload: JsonValue = None,
         relations: list[Relationship] | None = None,
     ) -> Event:
+        if not self._should_record(event, payload):
+            return self._sanitize_event(event, payload)[0]
         clean = self._prepare(event, payload)
         with self.connection() as db:
             self._trail(db, clean)
+            if clean.kind == "capture.payload":
+                target = self._evidence_target(clean)
+                if target.event_id != clean.event_id and not db.execute(
+                    "SELECT 1 FROM events WHERE event_id=?", (str(target.event_id),)
+                ).fetchone():
+                    self._insert(db, target)
             self._insert(db, clean)
             self._relationships(db, relations or [])
             db.execute(
@@ -888,6 +973,41 @@ class Store:
     ) -> int:
         if len(batch.events) > 10000:
             raise ValueError("Session import exceeds the 10000-event limit")
+        if any(event.trail_id != batch.trail_id for event, _ in batch.events):
+            raise ValueError("Imported events must belong to their session Trail")
+        if not self.audit_trails_enabled or self.audit_resume_after is not None:
+            retained = [
+                (event, payload) for event, payload in batch.events
+                if self._should_record(event, payload)
+            ]
+            retained_ids = {event.event_id for event, _ in retained}
+            omitted_ids = {event.event_id for event, _ in batch.events} - retained_ids
+            if sdk_links is not None:
+                sdk_links = {
+                    key: value if value not in omitted_ids else None
+                    for key, value in sdk_links.items()
+                }
+            parents = []
+            for event, _ in retained:
+                parent = self._evidence_target(event)
+                if parent.event_id != event.event_id and parent.event_id not in retained_ids:
+                    parents.append((parent, None))
+                    retained_ids.add(parent.event_id)
+            batch = replace(batch, events=[*parents, *retained])
+            if not self.audit_trails_enabled:
+                session_counts = None
+                batch = replace(
+                    batch, request_count=sum(
+                        event.kind in {"model.request", "user.message", "eva.turn.user"}
+                        for event, _ in retained
+                    ), tokens=None,
+                    started_at=min(
+                        (event.timestamp for event, _ in retained), default=batch.started_at,
+                    ),
+                    last_activity=max(
+                        (event.timestamp for event, _ in retained), default=batch.last_activity,
+                    ),
+                )
         generation_value = checkpoint[1].get("generation") if checkpoint is not None else None
         generation = generation_value if isinstance(generation_value, str) else None
         if self.capture_after is not None:
@@ -995,6 +1115,12 @@ class Store:
                 known.add(str(event.event_id))
                 inserted += 1
             for edge in [*batch.relationships, *enrichments]:
+                if (not self.audit_trails_enabled or self.audit_resume_after is not None) and any(
+                    str(identity) not in known and not db.execute(
+                        "SELECT 1 FROM events WHERE event_id=?", (str(identity),)
+                    ).fetchone() for identity in (edge.source_event_id, edge.target_event_id)
+                ):
+                    continue
                 for endpoint in (edge.source_event_id, edge.target_event_id):
                     if (
                         str(endpoint) not in known
@@ -1213,6 +1339,8 @@ class Store:
         return parse_json(row[0])
 
     def begin(self, event: Event, payload: JsonValue) -> None:
+        if not self._should_record(event, payload):
+            return
         clean = self._prepare(event, payload)
         with self.connection() as db:
             self._trail(db, clean)
@@ -1230,6 +1358,9 @@ class Store:
         status: Status,
         tokens: int | None = None,
     ) -> None:
+        if not self.audit_trails_enabled:
+            self._finish_threat_request(events, relations, status)
+            return
         clean = [self._prepare(event, payload) for event, payload in events]
         if not clean:
             raise ValueError("Finishing a request requires a terminal event")
@@ -1259,6 +1390,46 @@ class Store:
                 "WHEN cancelled_count>0 THEN 'cancelled' ELSE 'ok' END,"
                 "ended_at=CASE WHEN active_count=0 THEN ? ELSE NULL END WHERE trail_id=?",
                 (stamp, trail),
+            )
+
+    def _finish_threat_request(
+        self, events: list[tuple[Event, JsonValue]], relations: list[Relationship], status: Status,
+    ) -> None:
+        if not events:
+            raise ValueError("Finishing a request requires a terminal event")
+        trail = events[0][0].trail_id
+        if any(event.trail_id != trail for event, _ in events):
+            raise ValueError("Terminal events must belong to the same Trail")
+        retained = [
+            self._prepare(event, payload) for event, payload in events
+            if self._should_record(event, payload)
+        ]
+        stamp = events[0][0].timestamp.isoformat()
+        with self.connection() as db:
+            recorded_request = any(
+                db.execute(
+                    "SELECT 1 FROM events WHERE event_id=? AND kind='model.request'",
+                    (str(edge.target_event_id),),
+                ).fetchone() is not None for edge in relations if edge.kind == "caused_by"
+            )
+            if not retained and not recorded_request:
+                return
+            for event in retained:
+                self._trail(db, event)
+                self._insert(db, event)
+            self._relationships(db, relations)
+            db.execute(
+                "UPDATE trails SET active_count=max(0,active_count-?),last_activity=?,"
+                "error_count=error_count+?,cancelled_count=cancelled_count+? WHERE trail_id=?",
+                (int(recorded_request), stamp, int(status == "error"),
+                 int(status == "cancelled"), str(trail)),
+            )
+            db.execute(
+                "UPDATE trails SET status=CASE WHEN active_count>0 THEN 'active' "
+                "WHEN error_count>0 THEN 'error' "
+                "WHEN cancelled_count>0 THEN 'cancelled' ELSE 'ok' END,"
+                "ended_at=CASE WHEN active_count=0 THEN ? ELSE NULL END WHERE trail_id=?",
+                (stamp, str(trail)),
             )
 
     def trails(
@@ -1355,12 +1526,25 @@ class Store:
         return parse_json(row[0]) if row else None
 
     def save_preferences(self, value: JsonValue, key: str = "user-settings") -> None:
+        resume = (
+            key == "user-settings" and isinstance(value, dict)
+            and value.get("audit_trails_enabled") is not False and not self.audit_trails_enabled
+        )
         with self.connection() as db:
             db.execute(
                 "INSERT INTO preferences(key,value) VALUES (?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, canonical(value).decode()),
             )
+            if resume:
+                self.audit_resume_after = now()
+                db.execute(
+                    "INSERT INTO preferences VALUES ('audit-resume-after',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (canonical(self.audit_resume_after.isoformat()).decode(),),
+                )
+        if key == "user-settings" and isinstance(value, dict):
+            self.audit_trails_enabled = value.get("audit_trails_enabled") is not False
 
     def events(
         self,
