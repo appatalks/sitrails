@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -141,6 +142,98 @@ def test_live_redaction_can_preserve_engine_reported_reasoning():
         "password": "[REDACTED]",
         "content": "Visible answer",
     }
+
+
+PROVIDER_CREDENTIALS = [
+    ("ASIA" + "A1B2" * 4, "AWS temporary access key ID"),
+    ("glpat-" + "aB3_" * 4 + "cD5-", "GitLab personal access token"),
+    ("sk_live_" + "aB3d" * 6, "Stripe secret key"),
+    ("sk_test_" + "aB3d" * 6, "Stripe secret key"),
+    ("rk_live_" + "aB3d" * 6, "Stripe restricted key"),
+    ("rk_test_" + "aB3d" * 6, "Stripe restricted key"),
+    ("npm_" + "aB3d" * 9, "npm access token"),
+]
+
+
+@pytest.mark.parametrize(("credential", "provider"), PROVIDER_CREDENTIALS)
+def test_provider_credential_redaction_and_provenance(credential, provider):
+    clean = sanitize(f"use '{credential}' now", identify=True)
+    assert clean.value == "use '[REDACTED]' now"
+    assert clean.counts == {"credential_format": 1}
+    assert clean.identifiers == [{
+        "provider": provider,
+        "mask": credential[:4] + "...[REDACTED]..." + credential[-4:],
+        "fingerprint": hashlib.sha256(credential.encode()).hexdigest(),
+    }]
+    assert sanitize(credential).identifiers == []
+
+
+@pytest.mark.parametrize(("credential", "provider"), PROVIDER_CREDENTIALS)
+def test_provider_credential_near_misses_are_preserved(credential, provider):
+    for candidate in (
+        credential[:-1], credential + "A", credential.swapcase(),
+        "a" + credential, credential + "_", "-" + credential, credential + "-",
+        credential[:-5] + "." + credential[-4:],
+    ):
+        clean = sanitize(candidate, identify=True)
+        assert clean.value == candidate
+        assert clean.counts == {}
+        assert clean.identifiers == []
+
+
+@pytest.mark.parametrize("credential", [
+    "AKIA" + "A1B2" * 4,
+    "sk-placeholder123456789",
+    "ghp_placeholder123456789",
+    "github_pat_placeholder123456789",
+    "xoxb-placeholder123456789",
+    "AIza" + "aB3d" * 8,
+])
+def test_existing_credential_formats_still_redact_placeholders(credential):
+    clean = sanitize(credential, identify=True)
+    assert clean.value == "[REDACTED]"
+    assert clean.counts == {"credential_format": 1}
+    assert len(clean.identifiers) == 1
+
+
+def test_provider_credential_identifier_limit_and_reasoning_omission():
+    credentials = ["npm_" + f"{number:036d}" for number in range(20)]
+    clean = sanitize({
+        "content": " ".join(credentials),
+        "reasoning_content": credentials[0],
+        "other": f"<think>{credentials[1]}</think>",
+    }, identify=True)
+    assert clean.counts == {"credential_format": 20, "reasoning_omitted": 2}
+    assert len(clean.identifiers) == 16
+    assert clean.value == {"content": " ".join(["[REDACTED]"] * 20), "other": "[REDACTED]"}
+    repeated = sanitize(" ".join([credentials[0]] * 3), identify=True)
+    assert repeated.counts == {"credential_format": 3}
+    assert len(repeated.identifiers) == 1
+
+
+@pytest.mark.parametrize(("credential", "provider"), PROVIDER_CREDENTIALS)
+def test_provider_credentials_are_not_persisted(settings, credential, provider):
+    store = Store(settings.home)
+    saved = store.append(event(
+        subject=credential, attributes={"note": credential},
+        actor=Actor(type="agent", name=credential),
+    ).model_copy(update={"kind": "user.message"}), {
+        "content": credential,
+        "arguments": json.dumps({"content": credential}),
+        "reasoning_content": credential,
+    })
+    assert saved.redactions == {"credential_format": 5, "reasoning_omitted": 1}
+    assert saved.attributes["context_identifiers"] == sanitize(
+        credential, identify=True,
+    ).identifiers
+    reopened = Store(settings.home)
+    assert credential not in json.dumps(reopened.export(saved.trail_id))
+    assert reopened.objects.get(saved.payload_ref) == {
+        "content": "[REDACTED]", "arguments": '{"content":"[REDACTED]"}',
+    }
+    for path in settings.home.rglob("*"):
+        if path.is_file():
+            assert credential.encode() not in path.read_bytes()
 
 
 def test_strict_json_and_evidence():

@@ -37,9 +37,17 @@ from sitrails.models import (
     now,
 )
 from sitrails.redaction import parse_json, sanitize
+from sitrails.threat_sequences import (
+    MAX_HISTORY,
+    WINDOW,
+    detect_sequences,
+    sequence_download_path,
+    sequence_script_path,
+)
 from sitrails.threats import (
     BUILTIN_RULES,
     RULE_VERSION,
+    Finding,
     detect,
     detect_context_secrets,
     detect_custom,
@@ -464,13 +472,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "2":
+            if context_version is None or context_version["value"] != "3":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','2') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','3') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -497,6 +505,7 @@ class Store:
                         "context_identifiers": event.attributes["context_identifiers"],
                     }})
                 findings = detect_context_secrets(context_target, event.redactions)
+                matches = []
                 if target.kind in {
                     "tool.declared", "tool.started", "tool.reported", "tool.completed"
                 }:
@@ -514,18 +523,23 @@ class Store:
                             findings += detect(target, payload) + detect_custom(
                                 target, payload, custom_rules,
                             )
-                for finding in findings:
+                            matches = self._sequence_findings(
+                                db, target, payload, recovered=event.kind == "capture.payload",
+                            )
+                matches.extend((target, finding) for finding in findings)
+                for matched_target, finding in matches:
                     version = finding.rule_version
-                    alert_id = str(uuid5(target.event_id, f"{finding.rule_id}:{version}"))
+                    alert_id = str(uuid5(matched_target.event_id, f"{finding.rule_id}:{version}"))
                     db.execute(
                         "INSERT OR IGNORE INTO threat_alerts "
                         "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,"
                         "confidence,title,explanation,timestamp,source) VALUES "
                         "(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (alert_id, str(target.event_id), str(target.trail_id), finding.rule_id,
+                        (alert_id, str(matched_target.event_id), str(matched_target.trail_id),
+                         finding.rule_id,
                          version, finding.category, finding.severity, finding.confidence,
-                         finding.title, finding.explanation, target.timestamp.isoformat(),
-                         target.source.type),
+                         finding.title, finding.explanation, matched_target.timestamp.isoformat(),
+                         matched_target.source.type),
                     )
                     if finding.rule_id == "secret-in-context" and context_target.attributes.get(
                         "context_identifiers"
@@ -541,6 +555,60 @@ class Store:
                     "WHERE id=1",
                     (rows[-1]["seq"], len(rows), tool_count, evaluated, unavailable),
                 )
+
+    def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
+        reference = event.payload_ref
+        if reference is None:
+            recovered = db.execute(
+                "SELECT envelope FROM events WHERE kind='capture.payload' AND "
+                "json_extract(envelope,'$.attributes.enriches_event_id')=? "
+                "ORDER BY seq DESC LIMIT 1", (str(event.event_id),),
+            ).fetchone()
+            if recovered is not None:
+                reference = Event.model_validate_json(recovered["envelope"]).payload_ref
+        try:
+            return self.objects.get(reference) if reference else None
+        except (OSError, ValueError):
+            return None
+
+    def _sequence_findings(
+        self, db: sqlite3.Connection, event: Event, payload: JsonValue, *, recovered: bool,
+    ) -> list[tuple[Event, Finding]]:
+        candidates = [(event, payload)] if sequence_script_path(event, payload) else []
+        scoped = (
+            "SELECT envelope FROM events WHERE trail_id=? "
+            "AND kind IN ('tool.declared','tool.started','tool.reported','tool.completed') "
+            "AND json_extract(envelope,'$.source.type')=? "
+            "AND json_extract(envelope,'$.source.instance')=? "
+        )
+        identity = (str(event.trail_id), event.source.type, event.source.instance)
+        if recovered and sequence_download_path(event, payload):
+            following = db.execute(
+                scoped + "AND timestamp>? AND timestamp<=? ORDER BY timestamp,seq LIMIT ?",
+                (*identity, event.timestamp.isoformat(),
+                 (event.timestamp + WINDOW).isoformat(), MAX_HISTORY),
+            ).fetchall()
+            for row in following:
+                candidate = Event.model_validate_json(row["envelope"])
+                candidate_payload = self._threat_payload(db, candidate)
+                if sequence_script_path(candidate, candidate_payload):
+                    candidates.append((candidate, candidate_payload))
+        matches: list[tuple[Event, Finding]] = []
+        for candidate, candidate_payload in candidates:
+            previous = db.execute(
+                scoped + "AND timestamp>=? AND timestamp<? "
+                "ORDER BY timestamp DESC,seq DESC LIMIT ?",
+                (*identity, (candidate.timestamp - WINDOW).isoformat(),
+                 candidate.timestamp.isoformat(), MAX_HISTORY),
+            ).fetchall()
+            history = []
+            for row in reversed(previous):
+                antecedent = Event.model_validate_json(row["envelope"])
+                history.append((antecedent, self._threat_payload(db, antecedent)))
+            matches.extend((candidate, finding) for finding in detect_sequences(
+                candidate, candidate_payload, history,
+            ))
+        return matches
 
     def threat_alerts(self, options: AlertQuery) -> dict[str, JsonValue]:
         lower, upper = time_window(options.after, options.before)
@@ -587,6 +655,10 @@ class Store:
             "not secret values. Tool observation counts do not measure secret coverage. "
             "No alerts does not establish safety. Missing context/redaction counts or redacted, "
             "missing, unsupported or oversized arguments can hide activity. "
+            "Saved-file sequences require retained evidence from the same Trail and source "
+            "within ten minutes, limited to 64 preceding tool observations. Threat-only "
+            "retention can discard prerequisites; recovered downloads recheck at most 64 "
+            "following tool observations. "
             "Counts include enrichment observations.",
         }
 
@@ -1070,7 +1142,9 @@ class Store:
                     continue
                 prepared = self._prepare(event, payload)
                 enrichment_id = uuid5(event.event_id, f"payload:{prepared.payload_ref}")
-                if str(enrichment_id) in known:
+                if str(enrichment_id) in known or db.execute(
+                    "SELECT 1 FROM events WHERE event_id=?", (str(enrichment_id),),
+                ).fetchone() is not None:
                     continue
                 enrichment = prepared.model_copy(
                     update={

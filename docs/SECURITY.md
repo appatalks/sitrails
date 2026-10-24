@@ -69,7 +69,14 @@ Initial rules flag credential-bearing path references (including `.env`, SSH
 keys, AWS credentials, and gcloud application credentials), curl commands with
 sensitive-file upload syntax, wget `--post-file` / `--body-file` uploads with an
 HTTP destination, and direct downloader-to-shell
-pipelines. `.env.example`, `.env.sample`, `.env.template`, and `.env.dist` are
+pipelines where the shell reads its program from stdin. A bounded saved-file
+sequence also correlates an explicit absolute download path with later shell
+use of that path in the same Trail and source within ten minutes. It requires
+retained evidence and inspects at most 64 preceding tool observations; recovery
+of a download payload rechecks at most 64 following observations. Threat-only
+retention can discard prerequisites and does not provide general sequence coverage.
+Matching paths do not prove unchanged file contents, successful execution, or
+causal influence. `.env.example`, `.env.sample`, `.env.template`, and `.env.dist` are
 excluded. Legitimate administration and installation can trigger these rules.
 Severity describes potential impact; confidence describes a heuristic finding,
 not a measured probability or a verdict about intent. Neither a declaration nor
@@ -88,6 +95,15 @@ echoed inputs; findings do not establish the origin of a secret or disclosure
 beyond the recording source. Secret values are not stored in findings. Ordinary
 sensitive field names alone and arbitrary unrecognized passwords do not trigger
 these rules. Missing receipts and metadata-only capture can prevent detection.
+New recognizers include selected AWS temporary access IDs, GitLab, Stripe, and
+npm token formats; values are not verified with providers. Immutable historical
+objects are not resanitized on upgrade and can still contain previously
+unrecognized values. Rescans cannot reconstruct receipts that were never recorded.
+
+An OTLP source may supply tool definitions as sanitized `tool.declared` evidence.
+This does not establish complete MCP coverage, server identity, definition-to-call
+relationships, a trusted baseline, or protection against definition changes and
+prompt injection. No MCP servers or scanned skill packages are launched.
 
 The Alerts view exposes global scan progress, unavailable argument observations,
 source evidence, and review state. Counts do not imply every tool invocation was

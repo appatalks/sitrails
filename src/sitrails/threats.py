@@ -54,10 +54,12 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "Execution and delivery are not proven.",
      "category": "exfiltration", "severity": "high", "enabled": True,
         "builtin": True, "version": 2},
-    {"id": "download-and-execute", "name": "Download piped to a shell",
-     "description": "Downloader output piped to a shell. Legitimate installers can match.",
+    {"id": "download-and-execute", "name": "Downloaded content passed to a shell",
+        "description": "Downloader output piped to a shell, or a recorded download followed by "
+        "shell use of the downloaded file. Legitimate installers can match; "
+        "execution is not proven.",
      "category": "execution", "severity": "high", "enabled": True,
-    "builtin": True, "version": 2},
+        "builtin": True, "version": 3},
 ]
 
 
@@ -177,7 +179,7 @@ def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | N
     )):
         return None
     try:
-        if len(json.dumps(value).encode()) > MAX_ARGUMENT_BYTES:
+        if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_ARGUMENT_BYTES:
             return None
     except (ValueError, RecursionError):
         return None
@@ -202,6 +204,122 @@ def command_pipelines(command: str) -> list[list[list[str]]]:
 
 def command_segments(command: str) -> list[list[str]]:
     return [segment for pipeline in command_pipelines(command) for segment in pipeline]
+
+
+def _unwrap_command(tokens: list[str]) -> list[str]:
+    position = 0
+    allow_assignments = True
+    for _ in range(8):
+        while allow_assignments and position < len(tokens) and re.fullmatch(
+            r"[A-Za-z_][A-Za-z_0-9]*=.*", tokens[position],
+        ):
+            position += 1
+        if position >= len(tokens):
+            return []
+        program = tokens[position].rsplit("/", 1)[-1]
+        if program not in {"env", "command"}:
+            return tokens[position:]
+        position += 1
+        allow_assignments = program == "env"
+        while position < len(tokens) and tokens[position].startswith("-"):
+            option = tokens[position]
+            position += 1
+            if option == "--":
+                break
+            if program == "command" and option == "-p":
+                continue
+            if program == "env":
+                if option in {"-i", "--ignore-environment"} or option.startswith("--unset="):
+                    continue
+                if option in {"-u", "--unset"} and position < len(tokens):
+                    position += 1
+                    continue
+            return []
+    return []
+
+
+def _shell_reads_program_from_stdin(tokens: list[str]) -> bool:
+    tokens = _unwrap_command(tokens)
+    if not tokens or tokens[0].rsplit("/", 1)[-1] not in {"sh", "bash", "zsh", "dash", "ksh"}:
+        return False
+    stdin_program = False
+    position = 1
+    while position < len(tokens):
+        option = tokens[position]
+        position += 1
+        if option in {"--", "-"}:
+            break
+        if not option.startswith(("-", "+")):
+            return stdin_program
+        if option in {"-o", "+o"}:
+            if position >= len(tokens) or tokens[position] == "noexec":
+                return False
+            position += 1
+            continue
+        if option in {"--noprofile", "--norc", "--posix"}:
+            continue
+        flags = option[1:]
+        if not flags or any(flag not in "abefhiklmnprstuvxBCEHPT" for flag in flags):
+            return False
+        if option.startswith("-"):
+            if "n" in flags:
+                return False
+        if "s" in flags:
+            stdin_program = option.startswith("-")
+    return stdin_program or position == len(tokens) or tokens[position] == "-"
+
+
+def _download_to_shell(command: str) -> bool:
+    if len(command.encode()) > MAX_ARGUMENT_BYTES:
+        return False
+    pattern = re.compile(
+        r"#[^\n]*|[0-9]*(?:>>|<<|<>|>&|<&|>|<)|\|\||&&|[|;&\n]|"
+        r"(?:[^\s|;&<>'\"\\]+|\\[\s\S]|'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\")+"
+    )
+    pipelines: list[list[tuple[list[str], bool, bool]]] = [[]]
+    words: list[str] = []
+    input_redirected = output_redirected = False
+    redirect: str | None = None
+    end = 0
+    for match in pattern.finditer(command):
+        if command[end:match.start()].strip():
+            return False
+        end = match.end()
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if redirect is not None:
+            if re.fullmatch(r"[0-9]*(?:>>|<<|<>|>&|<&|>|<)|[|;&\n]+", token):
+                return False
+            redirect = None
+            continue
+        if token in {"|", "||", "&&", ";", "&", "\n"}:
+            pipelines[-1].append((words, input_redirected, output_redirected))
+            words = []
+            input_redirected = output_redirected = False
+            if token != "|":
+                pipelines.append([])
+        elif re.fullmatch(r"[0-9]*(?:>>|<<|<>|>&|<&|>|<)", token):
+            if "<<" in token:
+                return False
+            redirect = token
+            descriptor = token.rstrip("<>&")
+            input_redirected |= "<" in token and descriptor in {"", "0"}
+            output_redirected |= ">" in token and descriptor in {"", "1"}
+        else:
+            decoded = shlex.split(token)
+            if decoded:
+                words.append(decoded[0])
+    if redirect is not None or command[end:].strip():
+        return False
+    pipelines[-1].append((words, input_redirected, output_redirected))
+    return any(
+        downloader and downloader[0].rsplit("/", 1)[-1] in {"curl", "wget"}
+        and not left[2] and not right[1] and _shell_reads_program_from_stdin(right[0])
+        for pipeline in pipelines
+        for left, right in zip(pipeline, pipeline[1:], strict=False)
+        for downloader in [_unwrap_command(left[0])]
+    )
 
 
 def sensitive_upload(tokens: list[str], program: str = "curl") -> bool:
@@ -273,20 +391,12 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
             "and an HTTP destination. Execution, delivery, and malicious intent are not proven.",
             rule_version=2,
         ))
-    if (
-        any(
-            left[0].rsplit("/", 1)[-1] in {"curl", "wget"}
-            and right[0].rsplit("/", 1)[-1] in {"sh", "bash", "zsh", "dash", "ksh"}
-            for pipeline in pipelines
-            for left, right in zip(pipeline, pipeline[1:], strict=False)
-        )
-        and re.search(r"\|\s*(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh(?:\s|$)", command)
-    ):
+    if _download_to_shell(command):
         findings.append(Finding(
             "download-and-execute", "execution", "high",
             "Download piped to a shell",
             "A recorded command pipes downloader output to a shell. This may be an installer; "
             "the downloaded code and successful execution are not verified.",
-            rule_version=2,
+            rule_version=3,
         ))
     return findings

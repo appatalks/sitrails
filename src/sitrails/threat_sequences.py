@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import re
+from datetime import timedelta
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from sitrails.models import Event
+from sitrails.threats import Finding, command_pipelines, tool_arguments
+
+MAX_HISTORY = 64
+WINDOW = timedelta(minutes=10)
+_PATH = re.compile(r"/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+")
+_UNSUPPORTED = re.compile(r"[\x00-\x1f\x7f$`\\<>();|&#{}*?\[\]~]")
+_SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+
+
+def _absolute_path(value: str) -> str | None:
+    if not _PATH.fullmatch(value) or any(part in {".", ".."} for part in value.split("/")):
+        return None
+    return value
+
+
+def _tokens(event: Event, payload: JsonValue) -> list[str]:
+    arguments = tool_arguments(event, payload)
+    if arguments is None:
+        return []
+    if "command" in arguments and "cmd" in arguments:
+        return []
+    command = arguments.get("command", arguments.get("cmd"))
+    if not isinstance(command, str) or _UNSUPPORTED.search(command):
+        return []
+    try:
+        pipelines = command_pipelines(command)
+    except ValueError:
+        return []
+    if len(pipelines) != 1 or len(pipelines[0]) != 1:
+        return []
+    return pipelines[0][0]
+
+
+def _program(token: str) -> str:
+    if "/" not in token:
+        return token
+    directory, _, name = token.rpartition("/")
+    return name if directory in {"/bin", "/usr/bin"} else ""
+
+
+def _script(tokens: list[str]) -> str | None:
+    if not tokens or _program(tokens[0]) not in _SHELLS:
+        return None
+    position = 1
+    while position < len(tokens) and tokens[position].startswith("-"):
+        option = tokens[position]
+        position += 1
+        if option == "--":
+            break
+        if not re.fullmatch(r"-[euxvf]+", option):
+            return None
+    return _absolute_path(tokens[position]) if len(tokens) == position + 1 else None
+
+
+def _download(tokens: list[str]) -> str | None:
+    if not tokens or (program := _program(tokens[0])) not in {"curl", "wget"}:
+        return None
+    options = iter(tokens[1:])
+    outputs: list[str] = []
+    urls: list[str] = []
+    for token in options:
+        output_option = "--output" if program == "curl" else "--output-document"
+        short_option = "-o" if program == "curl" else "-O"
+        if token in {output_option, short_option}:
+            output = next(options, None)
+            if output is None:
+                return None
+            outputs.append(output)
+        elif token.startswith(output_option + "="):
+            outputs.append(token.split("=", 1)[1])
+        elif token.startswith(short_option) and len(token) > 2:
+            outputs.append(token[2:])
+        elif (
+            program == "curl"
+            and (token in {"--fail", "--silent", "--show-error", "--location"}
+                 or re.fullmatch(r"-[fsSL]+", token))
+        ) or (program == "wget" and token in {"-q", "-nv", "--quiet", "--no-verbose"}):
+            continue
+        elif token.startswith(("http://", "https://")):
+            try:
+                url = urlsplit(token)
+                if not url.hostname or url.username or url.password:
+                    return None
+            except ValueError:
+                return None
+            urls.append(token)
+        else:
+            return None
+    return _absolute_path(outputs[0]) if len(outputs) == len(urls) == 1 else None
+
+
+def sequence_script_path(event: Event, payload: JsonValue) -> str | None:
+    return _script(_tokens(event, payload))
+
+
+def sequence_download_path(event: Event, payload: JsonValue) -> str | None:
+    return _download(_tokens(event, payload))
+
+
+def detect_sequences(
+    event: Event, payload: JsonValue, history: list[tuple[Event, JsonValue]],
+) -> list[Finding]:
+    """Correlate explicit recorded arguments; callers supply oldest-to-newest evidence.
+
+    Only the last 64 observations are inspected. Missing or unsupported evidence
+    yields no finding, not a clean security result. No evidence is retained here.
+    """
+    script = sequence_script_path(event, payload)
+    if script is None or not event.source.type.strip() or not event.source.instance.strip():
+        return []
+    observations = history[-MAX_HISTORY:]
+    candidates: dict[UUID, tuple[Event, str | None]] = {}
+    ambiguous: set[UUID] = set()
+    for previous, previous_payload in observations:
+        if (
+            previous.event_id == event.event_id
+            or previous.trail_id != event.trail_id
+            or previous.source.type != event.source.type
+            or previous.source.instance != event.source.instance
+            or not timedelta(0) < event.timestamp - previous.timestamp <= WINDOW
+        ):
+            continue
+        path = sequence_download_path(previous, previous_payload)
+        known = candidates.get(previous.event_id)
+        if known is not None and (known[0].timestamp != previous.timestamp or known[1] != path):
+            ambiguous.add(previous.event_id)
+        candidates[previous.event_id] = previous, path
+    matches = [
+        previous for identifier, (previous, path) in candidates.items()
+        if identifier not in ambiguous and path == script
+    ]
+    if not matches:
+        return []
+    antecedent = max(matches, key=lambda item: (item.timestamp, str(item.event_id)))
+    return [Finding(
+        "download-and-execute", "execution", "high", "Downloaded file passed to a shell",
+        f"Recorded download event {antecedent.event_id} precedes a shell invocation of the "
+        "same explicit absolute path within ten minutes. This sequence is not proof of "
+        "execution, malice, or influence.",
+        confidence="medium", rule_version=3,
+    )]
