@@ -96,9 +96,12 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
 @pytest.mark.parametrize("quit_mode", [
     "tray", "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
 ])
-def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform):
     import sys
     import threading
+    from queue import Empty, Queue
+    from types import ModuleType
 
     pytest.importorskip("PIL.Image")
     updated = threading.Event()
@@ -106,6 +109,26 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
     icons = []
     shutdown_requests = []
     original_client = httpx.Client
+    main_thread = threading.get_ident()
+    queued = Queue()
+    dispatched_from = []
+    monkeypatch.setattr("sitrails.tray.sys.platform", platform)
+    helpers = ModuleType("PyObjCTools.AppHelper")
+
+    def call_after(action):
+        dispatched_from.append(threading.get_ident())
+        queued.put(action)
+
+    helpers.callAfter = call_after
+    monkeypatch.setitem(sys.modules, "PyObjCTools", ModuleType("PyObjCTools"))
+    monkeypatch.setitem(sys.modules, "PyObjCTools.AppHelper", helpers)
+
+    def drain_ui():
+        while True:
+            try:
+                queued.get_nowait()()
+            except Empty:
+                return
 
     def shutdown(request):
         assert request.method == "POST" and request.url.path == "/api/shutdown"
@@ -145,12 +168,37 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
 
         @title.setter
         def title(self, value):
+            assert platform != "darwin" or threading.get_ident() == main_thread
             self._title = value
             updated.set()
 
+        @property
+        def icon(self):
+            return self._image
+
+        @icon.setter
+        def icon(self, value):
+            assert platform != "darwin" or threading.get_ident() == main_thread
+            self._image = value
+
+        @property
+        def visible(self):
+            return self._visible
+
+        @visible.setter
+        def visible(self, value):
+            assert platform != "darwin" or threading.get_ident() == main_thread
+            self._visible = value
+
         def run(self, setup):
-            setup(self)
-            assert updated.wait(3), "Tray did not poll the recorder"
+            setup_worker = threading.Thread(target=setup, args=(self,))
+            setup_worker.start()
+            if platform == "darwin":
+                while not updated.is_set():
+                    queued.get(timeout=3)()
+            else:
+                assert updated.wait(3), "Tray did not poll the recorder"
+            setup_worker.join(timeout=2)
             assert self.visible
             assert self.title == "Test high alert"
             assert self.icon.getpixel((32, 10)) == (220, 38, 38, 255)
@@ -161,6 +209,7 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
             else:
                 self.menu.items[4].action()
                 if quit_mode in {"busy-then-retry", "timeout-then-retry"}:
+                    drain_ui()
                     assert not self.stopped
                     assert "quit failed" in self.title
                     self.menu.items[4].action()
@@ -181,6 +230,9 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode):
 
     monkeypatch.setattr("sitrails.tray.alert_status", status)
     run_tray("http://127.0.0.1:8765")
+    drain_ui()
+    if platform == "darwin":
+        assert any(identity != main_thread for identity in dispatched_from)
     assert opened == ["http://127.0.0.1:8765/#alerts", "http://127.0.0.1:8765"]
     assert icons[0].stopped
     assert len(shutdown_requests) == (

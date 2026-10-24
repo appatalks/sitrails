@@ -82,6 +82,138 @@ def test_login_startup_registration_failure_rolls_back(settings, tmp_path, monke
     assert not list(manager.directory.glob(".sitrails-*"))
 
 
+def test_login_startup_serializes_saves_and_status_across_instances(
+    settings, tmp_path, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+
+    from sitrails.autostart import LoginSettings, LoginStartup
+
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "login-config"))
+    monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    enabling = LoginStartup(settings)
+    disabling = LoginStartup(settings)
+    entered = Event()
+    release = Event()
+    disable_started = Event()
+    original = enabling.write
+
+    def paused_write(path, payload):
+        original(path, payload)
+        if path == enabling.paths["recorder"]:
+            entered.set()
+            assert release.wait(3)
+
+    def disable():
+        disable_started.set()
+        return disabling.save(LoginSettings(enabled=False))
+
+    monkeypatch.setattr(enabling, "write", paused_write)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        enabled = pool.submit(enabling.save, LoginSettings(enabled=True, tray=True))
+        try:
+            assert entered.wait(2)
+            disabled = pool.submit(disable)
+            assert disable_started.wait(2)
+            status = pool.submit(disabling.report)
+            with pytest.raises(TimeoutError):
+                status.result(timeout=0.1)
+            assert not disabled.done()
+        finally:
+            release.set()
+        assert enabled.result(timeout=2)["tray"] is True
+        assert disabled.result(timeout=2)["enabled"] is False
+        status.result(timeout=2)
+    assert not enabling.report()["enabled"]
+    assert not enabling.report()["tray"]
+
+
+@pytest.mark.parametrize("source", ["proxy", "custom-session"])
+def test_login_command_loads_saved_sole_source_before_privacy_flags(
+    settings, tmp_path, monkeypatch, source,
+):
+    import socket
+    import subprocess
+    import sys
+
+    import httpx
+    from network import eventually
+
+    from sitrails.autostart import LoginStartup
+    from sitrails.cli import main
+
+    configuration_home = tmp_path / "configuration with spaces"
+    session_home = tmp_path / "custom sessions" / "chatSessions"
+    session_home.mkdir(parents=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    configured = replace(
+        settings, home=tmp_path / "separate evidence", port=port,
+        proxy_enabled=source == "proxy",
+        copilot_sessions=session_home if source == "custom-session" else None,
+        otel_enabled=False, copilot_auto_discover=False, eva_enabled=False, lmstudio_enabled=False,
+    )
+    configuration = configuration_home / "startup.json"
+    save_startup(configuration, StartupSettings.from_settings(configured), settings)
+    locked = {
+        "capture_content": False, "otel_enabled": False, "copilot_auto_discover": False,
+        "eva_enabled": False, "lmstudio_enabled": False,
+    }
+    if source == "custom-session":
+        locked["proxy_enabled"] = False
+    command = LoginStartup(configured, locked, configuration).command("recorder")
+    called = []
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda **kwargs: settings)
+    monkeypatch.setattr(
+        "sitrails.runtime.run_recorder", lambda base, locks: called.append((base, locks)),
+    )
+    monkeypatch.setattr(sys, "argv", ["sitrails", *command[3:]])
+    main()
+    base, restrictions = called[0]
+    assert base.home == configuration_home
+    actual = load_startup(configuration, base)
+    assert actual.home == configured.home
+    assert actual.proxy_enabled == configured.proxy_enabled
+    assert actual.copilot_sessions == configured.copilot_sessions
+    assert restrictions == locked
+    process = subprocess.Popen(
+        command, cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        with httpx.Client(timeout=1, trust_env=False) as client:
+            url = f"http://127.0.0.1:{port}"
+
+            def ready():
+                if process.poll() is not None:
+                    raise AssertionError(process.communicate()[0])
+                try:
+                    return client.get(url + "/api/settings").status_code == 200
+                except httpx.HTTPError:
+                    return False
+
+            eventually(ready, timeout=10)
+            active = client.get(url + "/api/settings").json()["startup"]["active"]
+            assert active["home"] == str(configured.home)
+            assert active["proxy_enabled"] == configured.proxy_enabled
+            assert active["capture_content"] is False
+            assert active["otel_enabled"] is False
+            assert client.post(url + "/api/shutdown").status_code == 200
+            output, _ = process.communicate(timeout=10)
+            assert process.returncode == 0, output
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=5)
+
+
 def test_login_startup_escaping_and_unsupported_platform(settings, tmp_path, monkeypatch):
     from sitrails.autostart import LoginSettings, LoginStartup
 

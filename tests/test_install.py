@@ -11,7 +11,8 @@ import pytest
 
 @pytest.mark.parametrize("platform", ["Linux", "Darwin"])
 @pytest.mark.parametrize("custom_data_home", [False, True])
-def test_installer_desktop_launcher(tmp_path, platform, custom_data_home):
+@pytest.mark.parametrize("launcher_fails", [False, True])
+def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launcher_fails):
     home = tmp_path / 'home with spaces $cash `tick` "quote" %field% \\slash'
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
@@ -19,13 +20,20 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home):
         "uname": f"#!/bin/sh\nprintf '%s\\n' '{platform}'\n",
         "curl": "#!/bin/sh\nexit 99\n",
         "uv": "#!/bin/sh\nexit 0\n",
-        "sitrails": '#!/bin/sh\nprintf "%s\\n" "$*"\n',
+        "sitrails": (
+            '#!/bin/sh\nif [ "$1" = install-launcher ]; then\n'
+            '  printf "launcher-otel=%s\\n" "$SITRAILS_OTEL_ENABLED"\n'
+            '  if [ "$SITRAILS_TEST_LAUNCHER_FAIL" = true ]; then exit 1; fi\n'
+            'fi\nprintf "%s\\n" "$*"\n'
+        ),
     }
     for name, content in commands.items():
         command = bin_dir / name
         command.write_text(content)
         command.chmod(0o755)
     environment = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin")
+    environment["SITRAILS_OTEL_ENABLED"] = "false"
+    environment["SITRAILS_TEST_LAUNCHER_FAIL"] = str(launcher_fails).lower()
     environment.pop("XDG_DATA_HOME", None)
     data_home = home / ".local" / "share"
     if custom_data_home:
@@ -42,7 +50,11 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home):
     launcher = data_home / "applications" / "sitrails.desktop"
     if platform == "Darwin":
         assert not launcher.exists()
-        assert "install-launcher\n" in result.stdout
+        assert "launcher-otel=true\n" in result.stdout
+        if launcher_fails:
+            assert "optional macOS app launcher; continuing" in result.stderr
+        else:
+            assert "install-launcher\n" in result.stdout
         return
     content = launcher.read_text()
     assert "Name=Sitrails\n" in content

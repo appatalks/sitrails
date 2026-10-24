@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import sys
 import threading
 import webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import httpx
 
@@ -69,6 +72,23 @@ def run_tray(base: str) -> None:
     stopped = threading.Event()
     quit_failed = threading.Event()
 
+    def dispatch(action: Callable[[], None]) -> None:
+        if sys.platform == "darwin":
+            from PyObjCTools.AppHelper import callAfter
+
+            callAfter(action)
+        else:
+            action()
+
+    def display(status: TrayStatus) -> None:
+        if not stopped.is_set():
+            icon.icon = images[status.color]
+            icon.title = status.title
+
+    def display_polled(status: TrayStatus) -> None:
+        if not quit_failed.is_set():
+            display(status)
+
     def open_alerts() -> None:
         webbrowser.open(base + "/#alerts")
 
@@ -90,8 +110,9 @@ def run_tray(base: str) -> None:
             return
         except httpx.HTTPError:
             quit_failed.set()
-            icon.icon = images["gray"]
-            icon.title = "Sitrails: quit failed; recorder is busy or unavailable. Try again."
+            dispatch(lambda: display(TrayStatus(
+                "gray", "Sitrails: quit failed; recorder is busy or unavailable. Try again.",
+            )))
             return
         quit_tray()
 
@@ -116,8 +137,7 @@ def run_tray(base: str) -> None:
                 if stopped.is_set():
                     break
                 if status != previous and not quit_failed.is_set():
-                    icon.icon = images[status.color]
-                    icon.title = status.title
+                    dispatch(partial(display_polled, status))
                     previous = status
                 if stopped.wait(5):
                     break
@@ -125,8 +145,12 @@ def run_tray(base: str) -> None:
     worker = threading.Thread(target=poll, name="sitrails-tray", daemon=True)
 
     def setup(_icon: object) -> None:
-        icon.visible = True
-        worker.start()
+        def show() -> None:
+            if not stopped.is_set():
+                icon.visible = True
+                worker.start()
+
+        dispatch(show)
 
     try:
         icon.run(setup=setup)

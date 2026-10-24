@@ -218,6 +218,14 @@ def main() -> None:
             print("Settings preserved. Recording will not re-import pre-purge evidence.")
             return
         if args.command == "start":
+            configuration_home = args.home.expanduser() if args.home else settings.home
+            saved = load_startup(
+                configuration_home / "startup.json", replace(settings, home=configuration_home),
+            )
+            settings = replace(
+                settings, upstream=saved.upstream, proxy_enabled=saved.proxy_enabled,
+                copilot_sessions=saved.copilot_sessions,
+            )
             settings = replace(
                 settings,
                 upstream=args.upstream or settings.upstream,

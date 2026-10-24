@@ -150,9 +150,17 @@ def test_latest_release_requires_stable_semver_tag():
 
 
 @pytest.mark.parametrize("s3_enabled", [False, True])
-def test_install_release_uses_uv_tool(monkeypatch, s3_enabled):
+@pytest.mark.parametrize("tray_enabled", [False, True])
+def test_install_release_uses_uv_tool(monkeypatch, s3_enabled, tray_enabled):
     commands = []
-    monkeypatch.setattr("sitrails.updater.find_spec", lambda name: object() if s3_enabled else None)
+    installed = set()
+    if s3_enabled:
+        installed.update({"boto3", "keyring"})
+    if tray_enabled:
+        installed.update({"pystray", "PIL"})
+    monkeypatch.setattr(
+        "sitrails.updater.find_spec", lambda name: object() if name in installed else None,
+    )
     monkeypatch.setattr("sitrails.updater.shutil.which", lambda name: "/usr/bin/uv")
     monkeypatch.setattr(
         "sitrails.updater.subprocess.run",
@@ -171,6 +179,7 @@ def test_install_release_uses_uv_tool(monkeypatch, s3_enabled):
                 "install",
                 "--force",
                 *(["--extra", "s3"] if s3_enabled else []),
+                *(["--extra", "tray"] if tray_enabled else []),
                 "https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz",
             ],
             False,

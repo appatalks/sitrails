@@ -61,5 +61,6 @@ files = ["src/sitrails"]
 module = [
   "ijson", "boto3", "botocore.config", "keyring", "secretstorage",
   "pystray", "PIL", "PIL.*",
+  "PyObjCTools", "PyObjCTools.*",
 ]
 ignore_missing_imports = true

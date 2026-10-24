@@ -6,12 +6,15 @@ import sys
 import tempfile
 from importlib.util import find_spec
 from pathlib import Path
+from threading import RLock
 
 from pydantic import Field, JsonValue
 
 from sitrails.config import Settings
 from sitrails.models import StrictModel
 from sitrails.startup import StartupSettings, save_startup
+
+_LOGIN_LOCK = RLock()
 
 
 class LoginSettings(StrictModel):
@@ -45,6 +48,10 @@ class LoginStartup:
             }
 
     def report(self) -> dict[str, JsonValue]:
+        with _LOGIN_LOCK:
+            return self._report()
+
+    def _report(self) -> dict[str, JsonValue]:
         supported = self.platform in {"linux", "darwin"}
         tray_available = all(find_spec(name) is not None for name in ("pystray", "PIL"))
         if self.platform == "linux":
@@ -95,6 +102,10 @@ class LoginStartup:
         ).encode()
 
     def save(self, desired: LoginSettings) -> dict[str, JsonValue]:
+        with _LOGIN_LOCK:
+            return self._save(desired)
+
+    def _save(self, desired: LoginSettings) -> dict[str, JsonValue]:
         report = self.report()
         if not report["supported"]:
             raise ValueError("Login startup is supported on Linux and macOS")

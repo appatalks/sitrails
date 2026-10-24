@@ -69,7 +69,9 @@ if [[ "$(uname -s)" == Linux ]]; then
 fi
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  "${bin_dir}/sitrails" install-launcher
+  if ! SITRAILS_OTEL_ENABLED=true "${bin_dir}/sitrails" install-launcher; then
+    printf 'Warning: could not install the optional macOS app launcher; continuing.\n' >&2
+  fi
 fi
 
 export PATH="${bin_dir}:${PATH}"
