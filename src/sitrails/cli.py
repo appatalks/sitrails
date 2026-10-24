@@ -131,6 +131,8 @@ def main() -> None:
     )
     commands.add_parser("status", help="Show recording state")
     commands.add_parser("open", help="Open the local GUI")
+    tray = commands.add_parser("tray", help="Show desktop tray status for unacknowledged alerts")
+    tray.add_argument("--home", type=Path, help="Private recorder configuration directory")
     commands.add_parser("doctor", help="Check storage and upstream reachability")
     commands.add_parser("version", help="Show the installed version")
     purge = commands.add_parser(
@@ -248,10 +250,17 @@ def main() -> None:
             }
             run_recorder(settings, {key: False for key, disabled in restricted.items() if disabled})
             return
+        if args.home is not None:
+            settings = replace(settings, home=args.home.expanduser())
         settings = load_startup(settings.home / "startup.json", settings)
         if args.port is not None:
             settings = replace(settings, port=args.port)
         base = f"http://127.0.0.1:{settings.port}"
+        if args.command == "tray":
+            from sitrails.tray import run_tray
+
+            run_tray(base)
+            return
         if args.command == "open":
             if not webbrowser.open(base):
                 print(f"Open {base} in your browser")

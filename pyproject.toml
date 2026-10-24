@@ -23,6 +23,7 @@ sitrails = "sitrails.cli:main"
 
 [project.optional-dependencies]
 s3 = ["boto3>=1.35,<2", "keyring>=25,<26"]
+tray = ["pystray>=0.19,<1", "Pillow>=10.4,<13"]
 
 [tool.hatch.version]
 path = "src/sitrails/__init__.py"
@@ -56,5 +57,8 @@ strict = true
 files = ["src/sitrails"]
 
 [[tool.mypy.overrides]]
-module = ["ijson", "boto3", "botocore.config", "keyring", "secretstorage"]
+module = [
+  "ijson", "boto3", "botocore.config", "keyring", "secretstorage",
+  "pystray", "PIL", "PIL.*",
+]
 ignore_missing_imports = true

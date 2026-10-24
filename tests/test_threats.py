@@ -646,11 +646,26 @@ def test_alerts_browser_workflow(settings, request, tmp_path):
                 with page.expect_response(lambda response: "/api/alerts?" in response.url):
                     page.locator("#alerts-refresh").click()
                 expect(details).not_to_have_attribute("open", "")
-                review = page.locator(".alert-item select")
-                review.select_option("acknowledged")
+                reviewed = page.get_by_role("button", name="Mark reviewed", exact=True)
+                expect(reviewed).to_be_visible()
+                page.route("**/api/alerts/*", lambda route: route.fulfill(
+                    status=503, json={"detail": "Review temporarily unavailable"}
+                ) if route.request.method == "PUT" else route.continue_())
+                reviewed.click()
+                expect(page.locator("#alerts-error")).to_contain_text(
+                    "Review temporarily unavailable"
+                )
+                expect(reviewed).to_be_enabled()
+                expect(page.locator(".alert-item")).to_have_count(1)
+                page.unroute("**/api/alerts/*")
+                reviewed.click()
                 expect(page.locator(".alert-item")).to_have_count(0)
+                assert store.threat_alerts(AlertQuery(
+                    status="acknowledged", severity="high"
+                ))["total"] == 1
                 page.locator("#alerts-status").select_option("acknowledged")
                 expect(page.locator(".alert-item")).to_have_count(1)
+                expect(reviewed).to_have_count(0)
                 page.get_by_role("button", name="Suppress rule in this Trail", exact=True).click()
                 expect(page.locator(".alert-item")).to_have_count(0)
                 page.locator("#alerts-status").select_option("suppressed")
@@ -669,6 +684,13 @@ def test_alerts_browser_workflow(settings, request, tmp_path):
                 page.locator(".alert-details summary").click()
                 expect(page.locator(".alert-payload")).to_be_visible()
                 expect(page.get_by_label("Event ID", exact=True)).to_have_value(str(event.event_id))
+                page.locator(".alert-item select").select_option("open")
+                expect(page.locator(".alert-item")).to_have_count(0)
+                page.locator("#alerts-status").select_option("open")
+                expect(reviewed).to_be_visible()
+                page.screenshot(path=str(tmp_path / "alerts-review-mobile.png"), full_page=True)
+                reviewed.click()
+                expect(page.locator(".alert-item")).to_have_count(0)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 assert page.evaluate("document.documentElement.scrollHeight <= innerHeight + 1")
                 assert page.locator("#alerts-section").evaluate(

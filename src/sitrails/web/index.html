@@ -271,6 +271,15 @@
       <p id="settings-saved" role="status" hidden>Settings saved.</p>
       <button id="settings-save" class="button" type="submit">Save settings</button>
     </form>
+    <form id="login-startup-form">
+      <fieldset><legend>Login startup</legend>
+        <label><input id="login-enabled" type="checkbox" disabled> Start Sitrails at login</label>
+        <label><input id="login-tray" type="checkbox" disabled> Start tray icon at login</label>
+        <p id="login-status" role="status" aria-live="polite"></p>
+        <div id="login-error" role="alert" hidden></div>
+        <button id="login-save" class="button secondary" type="submit" disabled>Save login settings</button>
+      </fieldset>
+    </form>
     <form id="startup-form">
       <fieldset><legend>Audit-log forwarding</legend>
         <p id="forwarding-status" role="status"></p>
