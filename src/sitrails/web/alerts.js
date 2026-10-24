@@ -118,9 +118,10 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
         const summaries = {
           "secret-in-context": "Secret pattern detected in model context. Review the captured secret in Alert details.",
+          "secret-in-output": "Secret pattern detected in recorded model or tool output. Review the linked evidence.",
           "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
-          "download-and-execute": "Recorded command pipes downloaded content to a shell.",
+          "download-and-execute": "Recorded download piped to a shell or saved file passed to a shell. Execution is not confirmed.",
         };
         const summary = summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
         item.append(heading, node("p", summary.length > 160 ? `${summary.slice(0, 157)}...` : summary, "alert-summary"));

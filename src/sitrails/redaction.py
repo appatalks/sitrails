@@ -38,7 +38,10 @@ PATTERNS = [
         re.compile(
             r"\b(?:sk-(?:[A-Za-z0-9_-]{12,})|gh[pousr]_[A-Za-z0-9_]{12,}|"
             r"github_pat_[A-Za-z0-9_]{12,}|AKIA[A-Z0-9]{16}|"
-            r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})\b"
+            r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})\b|"
+            r"(?<![A-Za-z0-9_-])(?:ASIA[A-Z0-9]{16}|glpat-[A-Za-z0-9_-]{20}|"
+            r"[sr]k_(?:live|test)_[A-Za-z0-9]{24}|npm_[A-Za-z0-9]{36})"
+            r"(?![A-Za-z0-9_-])"
         ),
     ),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
@@ -85,6 +88,11 @@ def sanitize(
                 ("ghp_", "GitHub personal access token"), ("gho_", "GitHub OAuth token"),
                 ("ghu_", "GitHub user access token"), ("ghs_", "GitHub installation token"),
                 ("ghr_", "GitHub refresh token"), ("AKIA", "AWS access key ID"),
+                ("ASIA", "AWS temporary access key ID"),
+                ("glpat-", "GitLab personal access token"),
+                ("sk_live_", "Stripe secret key"), ("sk_test_", "Stripe secret key"),
+                ("rk_live_", "Stripe restricted key"), ("rk_test_", "Stripe restricted key"),
+                ("npm_", "npm access token"),
                 ("xox", "Slack token"), ("AIza", "Google API key"),
                 ("sk-ant-", "Anthropic-style API key"),
                 ("sk-", "OpenAI-compatible API key (provider not verified)"),

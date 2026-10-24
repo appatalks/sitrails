@@ -33,8 +33,9 @@ from a recorded model request, user message, or EVA user input. This includes
 system instructions, conversation history, and other content supplied in a
 captured model request, including supported structured credential fields.
 
-Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS access
-key IDs, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
+Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS permanent
+and temporary access key IDs, GitLab personal tokens, selected Stripe secret and
+restricted keys, npm tokens, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
 and Bearer/Basic authorization strings. Detection uses redaction category counts;
 the finding never includes the full credential value. It does not validate credentials
 or establish that a model received them. Synthetic examples can also match.
@@ -60,12 +61,74 @@ The masked identifiers and fingerprints are retained in local event metadata
 and can be included in event exports and configured S3 forwarding. Existing
 fully redacted history cannot be used to reconstruct missing previews.
 
+New recognizers apply at capture time; existing immutable objects are not
+rewritten. Previously unrecognized values can remain in older evidence, and a
+rescan cannot invent missing redaction receipts. Review local retention and purge
+older evidence where appropriate; updating does not sanitize historical objects.
+
 Existing evidence is queued once for a bounded rescan. Historical events can
 only be flagged if the necessary redaction counts were retained. Metadata-only
 capture, omitted bodies, or sources without those counts can leave gaps; zero
 findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.
+
+## Secret patterns in recorded output
+
+The built-in **Secret pattern in recorded output** rule creates a **High** severity
+finding when recognized credential formats were redacted from a model response,
+assistant message, EVA assistant turn, or reported tool completion. A tool
+completion can include echoed input as well as results; the finding identifies
+the recorded event, not a verified origin or destination of the secret.
+
+This rule uses redaction counts, not full secret values, and does not add masked
+identifiers to output events. It does not validate credentials, establish malicious
+intent, or prove disclosure beyond the recording source. Ordinary sensitive field
+names, omitted reasoning, and arbitrary unrecognized passwords do not trigger it.
+Late supported payload enrichments link to the original event. Threat-only mode
+retains reduced evidence for these findings too.
+
+Existing evidence is queued once for a bounded rescan on upgrade. Existing review
+decisions are retained for unchanged finding identities. Upload rules use revision 2
+and download-to-shell rules use revision 3; findings from previous revisions remain historical evidence
+and can coexist with revised findings. Metadata-only capture or missing redaction
+receipts can leave secrets undetected. An empty alert list does not establish safety.
+
+## Upload and execution patterns
+
+Potential sensitive-file uploads include recognized curl upload forms and wget
+`--post-file` / `--body-file` options, with either a separate filename or `=filename`,
+when the same command references a sensitive path and an HTTP destination.
+Sample environment files are excluded. Alternate clients, shell wrappers,
+encoded commands, and multi-step transfers remain outside this rule's coverage.
+
+Download-to-shell findings cover a recognized curl/wget command directly piped
+to a shell reading its program from stdin. Supported `env`/`command` wrappers and
+stdin/output redirections are considered. A shell's `-c` command or script-file
+operand does not by itself execute piped stdin. Unrelated commands separated by
+`;`, `&&`, or a newline are not treated as that pipeline; heredocs are unsupported.
+
+The same rule also correlates a recorded HTTP(S) download to an explicit absolute
+ASCII file path with a later shell invocation of exactly that file, within ten
+minutes in the same Trail, source type, and source instance. It examines at most
+64 preceding retained tool observations. Supported late download payload recovery
+rechecks at most 64 following tool observations; longer histories can hide matches.
+The explanation names the earlier event UUID, and the finding links to the later
+shell event. Relative paths, environment expansion, arbitrary wrappers, ambiguous
+commands, and inferred working directories are not supported for this sequence.
+
+Sequence checks reconstruct retained evidence across restarts. Missing antecedent
+objects or payloads prevent a match. Threat-only mode can discard the benign
+download or shell event, so it does not provide general saved-file sequence coverage.
+No extra benign history is retained just to enable this rule. These checks do not
+prove that the file remained unchanged, was executed successfully, or was malicious.
+They are bounded patterns, not a shell interpreter or data-flow engine; legitimate
+installers can match and indirect execution can evade them. Commands are never
+executed or blocked by these checks.
+
+Tool definitions supplied by an OTLP source can be retained as sanitized
+`tool.declared` evidence. This is not complete MCP transport capture, a trusted
+server inventory, definition-to-call linking, or a definition-drift detector.
 
 ## Find the alerts you need
 

@@ -13,3 +13,5 @@ playwright-report/
 *.db
 *.db-wal
 *.db-shm
+docs/assets/sitrails-openlit-threat-detection-study.md
+docs/assets/sitrails-threat-detection-plan.md

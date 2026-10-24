@@ -322,6 +322,74 @@ async def test_otlp_json_capture_redaction_dedup_and_parent_links(settings):
     assert app.state.store.trail(trail_id)["event_count"] == 4
 
 
+@pytest.mark.parametrize("definition_shape", ["string", "object"])
+async def test_otlp_tool_definitions_capture_shape_redaction_and_dedup(settings, definition_shape):
+    app = create_app(replace(settings, otel_enabled=True))
+    definitions = {
+        "name": "synthetic_lookup",
+        "description": f"Synthetic lookup {CANARY}",
+        "api_key": "synthetic-definition-secret",
+        "inputSchema": {"type": "object"},
+    }
+    expected = {
+        **definitions,
+        "description": "Synthetic lookup [REDACTED]",
+        "api_key": "[REDACTED]",
+    }
+    definition_attribute = attr("gen_ai.tool.definitions", json.dumps(definitions))
+    if definition_shape == "object":
+        definition_attribute["value"] = {
+            "kvlistValue": {
+                "values": [
+                    attr("name", definitions["name"]),
+                    attr("description", definitions["description"]),
+                    attr("api_key", definitions["api_key"]),
+                    {
+                        "key": "inputSchema",
+                        "value": {
+                            "kvlistValue": {"values": [attr("type", "object")]}
+                        },
+                    },
+                ]
+            }
+        }
+    request = trace_request()
+    request["resourceSpans"][0]["scopeSpans"][0]["spans"][1]["attributes"].append(
+        definition_attribute
+    )
+    content = json.dumps(request).encode()
+    assert (await post_traces(app, content)).status_code == 200
+    trail_id = UUID(hex=TRACE_ID)
+    exported = app.state.store.export(trail_id)
+    declarations = [event for event in exported["events"] if event["kind"] == "tool.declared"]
+    assert len(declarations) == 1
+    declaration = declarations[0]
+    assert declaration["event_id"] == str(uuid5(trail_id, f"otel:{CHAT_SPAN}:tool-definitions"))
+    assert declaration["source"]["type"] == "copilot_otel"
+    assert declaration["evidence"]["type"] == "reported"
+    payload = exported["payloads"][declaration["payload_ref"]]
+    if definition_shape == "string":
+        assert payload == {"definitions": json.dumps(expected, separators=(",", ":"))}
+    else:
+        assert payload == {"definitions": expected}
+    encoded = json.dumps(exported)
+    assert CANARY not in encoded
+    assert "synthetic-definition-secret" not in encoded
+
+    assert (await post_traces(app, content)).status_code == 200
+    replayed = app.state.store.export(trail_id)
+    assert replayed["events"] == exported["events"]
+    assert replayed["payloads"] == exported["payloads"]
+
+
+async def test_otlp_without_tool_definitions_does_not_declare_tools(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    assert (await post_traces(app, json.dumps(trace_request()).encode())).status_code == 200
+    exported = app.state.store.export(UUID(hex=TRACE_ID))
+    assert not any(event["kind"] == "tool.declared" for event in exported["events"])
+    assert any(event["kind"] == "tool.completed" for event in exported["events"])
+
+
 @pytest.mark.asyncio
 async def test_otlp_links_spans_across_export_batches(settings):
     app = create_app(replace(settings, otel_enabled=True))

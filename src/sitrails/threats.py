@@ -38,25 +38,36 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "evidence. Credential validity and delivery to a model are not verified.",
      "category": "sensitive_access", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
+    {"id": "secret-in-output", "name": "Secret pattern in recorded output",
+     "description": "Recognized credential formats redacted from recorded model or tool "
+     "output. Credential validity and disclosure beyond the recording source are not verified.",
+     "category": "sensitive_access", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
     {"id": "sensitive-file-access", "name": "Sensitive-file references",
      "description": "Credential-bearing paths in recorded tool arguments; sample .env files "
      "are excluded. Access and disclosure are not proven.",
      "category": "sensitive_access", "severity": "medium", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
     {"id": "potential-exfiltration", "name": "Potential sensitive-file upload",
-     "description": "Curl file-upload syntax referencing a sensitive path and HTTP destination. "
+        "description": "Curl or wget file-upload syntax referencing a sensitive path and HTTP "
+        "destination. "
      "Execution and delivery are not proven.",
      "category": "exfiltration", "severity": "high", "enabled": True,
-     "builtin": True, "version": RULE_VERSION},
-    {"id": "download-and-execute", "name": "Download piped to a shell",
-     "description": "Downloader output piped to a shell. Legitimate installers can match.",
+        "builtin": True, "version": 2},
+    {"id": "download-and-execute", "name": "Downloaded content passed to a shell",
+        "description": "Downloader output piped to a shell, or a recorded download followed by "
+        "shell use of the downloaded file. Legitimate installers can match; "
+        "execution is not proven.",
      "category": "execution", "severity": "high", "enabled": True,
-     "builtin": True, "version": RULE_VERSION},
+        "builtin": True, "version": 3},
 ]
 
 
 def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Finding]:
-    if event.kind not in {"model.request", "user.message", "eva.turn.user"}:
+    output = event.kind in {
+        "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
+    }
+    if not output and event.kind not in {"model.request", "user.message", "eva.turn.user"}:
         return []
     labels = {
         "credential_format": "API/access key format", "private_key": "private key",
@@ -65,6 +76,15 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
     if not matched:
         return []
+    if output:
+        return [Finding(
+            "secret-in-output", "sensitive_access", "high", "Secret pattern in recorded output",
+            "Recognized secret patterns were redacted from recorded model or tool output: "
+            + ", ".join(matched) + ". Full secret values are not included in this alert. "
+            "Inspect the linked source and event to investigate potential exposure. "
+            "Credential validity, malicious intent, and disclosure beyond the recording "
+            "source are not verified.",
+        )]
     identity = []
     identifiers = event.attributes.get("context_identifiers", [])
     if isinstance(identifiers, list):
@@ -159,32 +179,159 @@ def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | N
     )):
         return None
     try:
-        if len(json.dumps(value).encode()) > MAX_ARGUMENT_BYTES:
+        if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_ARGUMENT_BYTES:
             return None
     except (ValueError, RecursionError):
         return None
     return value
 
 
-def command_segments(command: str) -> list[list[str]]:
+def command_pipelines(command: str) -> list[list[list[str]]]:
     lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
-    segments: list[list[str]] = [[]]
+    pipelines: list[list[list[str]]] = [[[]]]
     for token in lexer:
         if token and all(character in "|;&\n" for character in token):
-            segments.append([])
+            if token == "|":
+                pipelines[-1].append([])
+            else:
+                pipelines.append([[]])
         else:
-            segments[-1].append(token)
-    return [segment for segment in segments if segment]
+            pipelines[-1][-1].append(token)
+    return [[segment for segment in pipeline if segment] for pipeline in pipelines]
 
 
-def sensitive_upload(tokens: list[str]) -> bool:
+def command_segments(command: str) -> list[list[str]]:
+    return [segment for pipeline in command_pipelines(command) for segment in pipeline]
+
+
+def _unwrap_command(tokens: list[str]) -> list[str]:
+    position = 0
+    allow_assignments = True
+    for _ in range(8):
+        while allow_assignments and position < len(tokens) and re.fullmatch(
+            r"[A-Za-z_][A-Za-z_0-9]*=.*", tokens[position],
+        ):
+            position += 1
+        if position >= len(tokens):
+            return []
+        program = tokens[position].rsplit("/", 1)[-1]
+        if program not in {"env", "command"}:
+            return tokens[position:]
+        position += 1
+        allow_assignments = program == "env"
+        while position < len(tokens) and tokens[position].startswith("-"):
+            option = tokens[position]
+            position += 1
+            if option == "--":
+                break
+            if program == "command" and option == "-p":
+                continue
+            if program == "env":
+                if option in {"-i", "--ignore-environment"} or option.startswith("--unset="):
+                    continue
+                if option in {"-u", "--unset"} and position < len(tokens):
+                    position += 1
+                    continue
+            return []
+    return []
+
+
+def _shell_reads_program_from_stdin(tokens: list[str]) -> bool:
+    tokens = _unwrap_command(tokens)
+    if not tokens or tokens[0].rsplit("/", 1)[-1] not in {"sh", "bash", "zsh", "dash", "ksh"}:
+        return False
+    stdin_program = False
+    position = 1
+    while position < len(tokens):
+        option = tokens[position]
+        position += 1
+        if option in {"--", "-"}:
+            break
+        if not option.startswith(("-", "+")):
+            return stdin_program
+        if option in {"-o", "+o"}:
+            if position >= len(tokens) or tokens[position] == "noexec":
+                return False
+            position += 1
+            continue
+        if option in {"--noprofile", "--norc", "--posix"}:
+            continue
+        flags = option[1:]
+        if not flags or any(flag not in "abefhiklmnprstuvxBCEHPT" for flag in flags):
+            return False
+        if option.startswith("-"):
+            if "n" in flags:
+                return False
+        if "s" in flags:
+            stdin_program = option.startswith("-")
+    return stdin_program or position == len(tokens) or tokens[position] == "-"
+
+
+def _download_to_shell(command: str) -> bool:
+    if len(command.encode()) > MAX_ARGUMENT_BYTES:
+        return False
+    pattern = re.compile(
+        r"#[^\n]*|[0-9]*(?:>>|<<|<>|>&|<&|>|<)|\|\||&&|[|;&\n]|"
+        r"(?:[^\s|;&<>'\"\\]+|\\[\s\S]|'[^']*'|\"(?:\\[\s\S]|[^\"\\])*\")+"
+    )
+    pipelines: list[list[tuple[list[str], bool, bool]]] = [[]]
+    words: list[str] = []
+    input_redirected = output_redirected = False
+    redirect: str | None = None
+    end = 0
+    for match in pattern.finditer(command):
+        if command[end:match.start()].strip():
+            return False
+        end = match.end()
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if redirect is not None:
+            if re.fullmatch(r"[0-9]*(?:>>|<<|<>|>&|<&|>|<)|[|;&\n]+", token):
+                return False
+            redirect = None
+            continue
+        if token in {"|", "||", "&&", ";", "&", "\n"}:
+            pipelines[-1].append((words, input_redirected, output_redirected))
+            words = []
+            input_redirected = output_redirected = False
+            if token != "|":
+                pipelines.append([])
+        elif re.fullmatch(r"[0-9]*(?:>>|<<|<>|>&|<&|>|<)", token):
+            if "<<" in token:
+                return False
+            redirect = token
+            descriptor = token.rstrip("<>&")
+            input_redirected |= "<" in token and descriptor in {"", "0"}
+            output_redirected |= ">" in token and descriptor in {"", "1"}
+        else:
+            decoded = shlex.split(token)
+            if decoded:
+                words.append(decoded[0])
+    if redirect is not None or command[end:].strip():
+        return False
+    pipelines[-1].append((words, input_redirected, output_redirected))
+    return any(
+        downloader and downloader[0].rsplit("/", 1)[-1] in {"curl", "wget"}
+        and not left[2] and not right[1] and _shell_reads_program_from_stdin(right[0])
+        for pipeline in pipelines
+        for left, right in zip(pipeline, pipeline[1:], strict=False)
+        for downloader in [_unwrap_command(left[0])]
+    )
+
+
+def sensitive_upload(tokens: list[str], program: str = "curl") -> bool:
     for index, token in enumerate(tokens):
         option, separator, value = token.partition("=")
         if not separator:
             value = tokens[index + 1] if index + 1 < len(tokens) else ""
-        if option in {"-T", "--upload-file"}:
+        if program == "wget":
+            if option not in {"--post-file", "--body-file"}:
+                continue
+            filename = value
+        elif option in {"-T", "--upload-file"}:
             filename = value
         elif option in {"-d", "--data", "--data-binary"} and value.startswith("@"):
             filename = value[1:]
@@ -212,14 +359,14 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
     if len((command + path).encode()) > MAX_ARGUMENT_BYTES:
         return []
     try:
-        segments = command_segments(command)
+        pipelines = command_pipelines(command)
     except ValueError:
         return []
+    segments = [segment for pipeline in pipelines for segment in pipeline]
     active = [segment for segment in segments
               if segment[0].rsplit("/", 1)[-1].lower() not in {"echo", "printf"}]
     text = SAMPLE.sub("", " ".join(" ".join(segment) for segment in active) + " " + path)
     sensitive = SENSITIVE.search(text) is not None
-    programs = {segment[0].rsplit("/", 1)[-1].lower() for segment in active}
     findings = []
     if sensitive:
         findings.append(Finding(
@@ -228,9 +375,10 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
             "Recorded tool arguments reference a credential-bearing path. "
             "This may be authorized work; file access and secret disclosure are not proven.",
         ))
-    uploads = [segment for segment in active if segment[0].rsplit("/", 1)[-1] == "curl"]
+    uploads = [segment for segment in active
+               if segment[0].rsplit("/", 1)[-1] in {"curl", "wget"}]
     upload = any(
-        sensitive_upload(segment[1:])
+        sensitive_upload(segment[1:], segment[0].rsplit("/", 1)[-1])
         and any(token.startswith(("http://", "https://")) for token in segment[1:])
         for segment in uploads
     )
@@ -238,18 +386,17 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
         findings.append(Finding(
             "potential-exfiltration", "exfiltration", "high",
             "Potential sensitive-file upload requested",
-            "A recorded curl command combines a sensitive-file reference, an upload option, "
+            "A recorded curl or wget command combines a sensitive-file reference, an upload "
+            "option, "
             "and an HTTP destination. Execution, delivery, and malicious intent are not proven.",
+            rule_version=2,
         ))
-    if (
-        programs & {"curl", "wget"}
-        and programs & {"sh", "bash", "zsh", "dash", "ksh"}
-        and re.search(r"\|\s*(?:(?:/usr)?/bin/)?(?:ba|z|da|k)?sh(?:\s|$)", command)
-    ):
+    if _download_to_shell(command):
         findings.append(Finding(
             "download-and-execute", "execution", "high",
             "Download piped to a shell",
             "A recorded command pipes downloader output to a shell. This may be an installer; "
             "the downloaded code and successful execution are not verified.",
+            rule_version=3,
         ))
     return findings
