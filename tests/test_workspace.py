@@ -30,9 +30,16 @@ def test_audit_retention_banner_and_period_settings(settings, request, width):
                 banner = page.locator("#audit-retention-banner")
                 expect(banner).to_be_visible()
                 expect(banner).to_contain_text("Monitoring usage are not retained")
+                for section in ("trails", "agent-glass", "alerts", "monitoring"):
+                    page.locator("#section-select").select_option(section)
+                    if section in {"trails", "monitoring"}:
+                        expect(banner).to_be_visible()
+                    else:
+                        expect(banner).to_be_hidden()
                 page.screenshot(path=f"/tmp/sitrails-retention-monitoring-{width}.png")
                 banner.get_by_role("link", name="Recording settings").click()
                 expect(page.locator("#settings-section")).to_be_visible()
+                expect(banner).to_be_hidden()
                 period = page.locator("#setting-retention")
                 expect(period).to_have_value("0")
                 assert period.locator("option").evaluate_all(
@@ -41,14 +48,18 @@ def test_audit_retention_banner_and_period_settings(settings, request, width):
                 period.select_option("7")
                 page.locator("#settings-save").click()
                 expect(page.locator("#settings-saved")).to_be_visible()
-                expect(banner).to_be_visible()
+                expect(banner).to_be_hidden()
                 page.reload()
                 expect(period).to_have_value("7")
+                expect(banner).to_be_hidden()
                 page.screenshot(path=f"/tmp/sitrails-retention-settings-{width}.png")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 page.locator("#setting-audit-trails").check()
                 page.locator("#settings-save").click()
                 expect(banner).to_be_hidden()
+                for section in ("trails", "monitoring"):
+                    page.locator("#section-select").select_option(section)
+                    expect(banner).to_be_hidden()
                 assert not errors
             finally:
                 browser.close()

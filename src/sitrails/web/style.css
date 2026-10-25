@@ -15,6 +15,7 @@ body:not([data-section=trails]) .workspace,body:not([data-section=trails]) .sear
 @media(max-height:800px){main .page-heading,main .metrics{display:none}main .topbar{flex-basis:44px}main .window-controls{padding:5px 0}main .detail-header{padding-top:8px}main footer{padding:4px 0}}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
+body:not([data-section=trails]):not([data-section=monitoring]) .audit-retention-banner{display:none}
 .audit-retention-banner{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap;padding:7px 10px;margin:8px 0;border-left:3px solid #ae7b18;background:#fff6df;color:#71500e;font-size:11px;line-height:1.5;overflow-wrap:anywhere;letter-spacing:0}.audit-retention-banner span{min-width:0}.audit-retention-banner a{font-weight:600;text-decoration:underline;text-underline-offset:2px}html[data-theme=dark] .audit-retention-banner{background:#332b1a;color:#efd18a;border-color:#c59b43}
 body{margin:0;height:100dvh;overflow:hidden;display:flex;font-size:13px}
 button,input,select{font:inherit}button,summary{cursor:pointer}button:disabled{opacity:.4;cursor:default}button,a,input,select{outline-offset:3px}
