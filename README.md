@@ -55,8 +55,13 @@ the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
 ### Desktop tray
 
-The macOS app includes tray support. For other installations, install optional
-tray support with `uv tool install --upgrade 'sitrails[tray]'`
+The one-command installer includes tray dependencies on macOS and Linux. On Linux
+it also starts the tray when a graphical session and a menu-capable backend are
+available. If desktop support is missing, it prints a warning and still starts
+the recorder. It does not change your login-startup preferences.
+
+For other installations, install optional tray support with
+`uv tool install --upgrade 'sitrails[tray]'`
 (or `uv sync --extra tray` for a source checkout). Keep `sitrails start` running,
 then run `sitrails tray` in your graphical desktop session. For a custom recorder
 port, use `sitrails --port 8765 tray`.
@@ -94,6 +99,14 @@ Linux requires desktop tray support and a menu-capable pystray backend
 also require an AppIndicator extension. The Xorg-only backend has no tray menu
 and is not supported. Missing desktop support is reported without stopping the
 recorder. See [pystray's Linux setup](https://pystray.readthedocs.io/en/latest/usage.html#selecting-a-backend).
+
+On Debian/Ubuntu, install `python3-gi`, `gir1.2-gtk-3.0`, and
+`gir1.2-ayatanaappindicator3-0.1` using your system package manager. GNOME also
+needs an enabled AppIndicator extension (commonly packaged as
+`gnome-shell-extension-appindicator`). Rerun the installer after adding these
+prerequisites. It selects a Python 3.11+ interpreter with GTK bindings and exposes
+its system packages to the Sitrails environment, avoiding a PyGObject source build.
+Tray diagnostics are saved in `tray.log` in the Sitrails data directory.
 
 ## Your data, your control
 

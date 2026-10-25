@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,10 +18,21 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     home = tmp_path / 'home with spaces $cash `tick` "quote" %field% \\slash'
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
+    tool_dir = tmp_path / "tools"
+    tool_python = tool_dir / "sitrails" / "bin" / "python"
+    tool_python.parent.mkdir(parents=True)
+    tool_python.write_text("#!/bin/sh\nexit 1\n")
+    tool_python.chmod(0o755)
+    configuration = tool_dir / "sitrails" / "pyvenv.cfg"
+    configuration.write_text("include-system-site-packages = false\n")
     commands = {
         "uname": f"#!/bin/sh\nprintf '%s\\n' '{platform}'\n",
         "curl": "#!/bin/sh\nexit 99\n",
-        "uv": '#!/bin/sh\nprintf "uv-args=%s\\n" "$*"\nexit 0\n',
+        "uv": (
+            '#!/bin/sh\nif [ "$2" = dir ]; then\n'
+            '  printf "%s\\n" "$SITRAILS_TEST_TOOL_DIR"\n'
+            'else\n  printf "uv-args=%s\\n" "$*"\nfi\n'
+        ),
         "sitrails": (
             '#!/bin/sh\nif [ "$1" = install-launcher ]; then\n'
             '  printf "launcher-otel=%s\\n" "$SITRAILS_OTEL_ENABLED"\n'
@@ -33,6 +46,7 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
         command.chmod(0o755)
     environment = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin")
     environment["SITRAILS_OTEL_ENABLED"] = "false"
+    environment["SITRAILS_TEST_TOOL_DIR"] = str(tool_dir)
     environment["SITRAILS_TEST_LAUNCHER_FAIL"] = str(launcher_fails).lower()
     environment.pop("XDG_DATA_HOME", None)
     data_home = home / ".local" / "share"
@@ -47,17 +61,18 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.endswith("start --otel\n")
+    assert "sitrails[tray] @ https://github.com/appatalks/sitrails/" in result.stdout
+    assert "--extra" not in result.stdout
     launcher = data_home / "applications" / "sitrails.desktop"
     if platform == "Darwin":
         assert not launcher.exists()
-        assert "--extra tray" in result.stdout
         assert "launcher-otel=true\n" in result.stdout
         if launcher_fails:
             assert "optional macOS app launcher; continuing" in result.stderr
         else:
             assert "install-launcher\n" in result.stdout
         return
-    assert "--extra tray" not in result.stdout
+    assert "desktop tray unavailable; the recorder will still start" in result.stderr
     content = launcher.read_text()
     assert "Name=Sitrails\n" in content
     assert "Terminal=true\n" in content
@@ -68,6 +83,78 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     executable = executable.replace("%", "%%").replace("\\", "\\\\")
     assert f'Exec="{executable}" start --otel\n' in content
     assert f'Exec="{executable}" open\n' in content
+
+
+@pytest.mark.parametrize("mode", ["ready", "headless", "backend-missing", "launch-failure"])
+def test_linux_installer_native_tray(tmp_path, mode):
+    home = tmp_path / "home with spaces"
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    tool_dir = tmp_path / "tools with spaces"
+    tool_python = tool_dir / "sitrails" / "bin" / "python"
+    tool_python.parent.mkdir(parents=True)
+    configuration = tool_python.parent.parent / "pyvenv.cfg"
+    configuration.write_text("version_info = 3.13.5\ninclude-system-site-packages = false\n")
+    commands = {
+        "uname": "#!/bin/sh\nprintf 'Linux\\n'\n",
+        "curl": "#!/bin/sh\nexit 99\n",
+        "uv": (
+            '#!/bin/sh\nif [ "$2" = dir ]; then\n'
+            '  printf "%s\\n" "$SITRAILS_TEST_TOOL_DIR"\n'
+            'else\n  printf "uv-args=%s\\n" "$*"\nfi\n'
+        ),
+        "python3": (
+            '#!/bin/sh\nif [ "$1" = -c ]; then exit 0; fi\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        ),
+        "sitrails": '#!/bin/sh\nprintf "%s\\n" "$*"\n',
+    }
+    for name, content in commands.items():
+        path = bin_dir / name
+        path.write_text(content)
+        path.chmod(0o755)
+    launch_probe = (
+        "import subprocess, sys; "
+        "subprocess.Popen = lambda command, **kwargs: print('tray-command=' + repr(command)); "
+        "exec(sys.stdin.read())"
+    )
+    tool_python.write_text(
+        '#!/bin/sh\nif [ "$1" = -c ]; then\n'
+        '  [ "$SITRAILS_TEST_TRAY_MODE" != backend-missing ]\n  exit $?\nfi\n'
+        'printf "tray-launch-attempted\\n"\n'
+        'if [ "$SITRAILS_TEST_TRAY_MODE" = launch-failure ]; then exit 1; fi\n'
+        f'exec {shlex.quote(sys.executable)} -c {shlex.quote(launch_probe)}\n'
+    )
+    tool_python.chmod(0o755)
+    environment = dict(
+        os.environ, HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin",
+        SITRAILS_TEST_TOOL_DIR=str(tool_dir), SITRAILS_TEST_TRAY_MODE=mode,
+        DISPLAY="" if mode == "headless" else ":1", WAYLAND_DISPLAY="",
+        XDG_DATA_HOME=str(home / ".local" / "share"),
+    )
+    installer = Path(__file__).resolve().parents[1] / "install.sh"
+    result = subprocess.run(
+        ["bash", str(installer)], env=environment, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith("start --otel\n")
+    assert f"--python {bin_dir / 'python3'}" in result.stdout
+    assert configuration.read_text() == (
+        "version_info = 3.13.5\ninclude-system-site-packages = true\n"
+    )
+    if mode == "ready":
+        assert "tray-launch-attempted\n" in result.stdout
+        assert "'from sitrails.cli import main; main()', 'tray']" in result.stdout
+        log = home / ".sitrails" / "tray.log"
+        assert log.is_file()
+        assert log.stat().st_mode & 0o777 == 0o600
+        assert "Started desktop tray" in result.stdout
+    elif mode == "launch-failure":
+        assert "tray-launch-attempted\n" in result.stdout
+        assert "could not launch desktop tray; the recorder will still start" in result.stderr
+    else:
+        assert "tray-launch-attempted" not in result.stdout
+        assert "desktop tray unavailable; the recorder will still start" in result.stderr
 
 
 def test_macos_application_bundle_preserves_configuration_and_quotes_paths(
