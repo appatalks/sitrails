@@ -33,10 +33,15 @@ export function createAgentGlass({api, node}) {
     return target.turns[target.turns.length - 1];
   }
 
-  function appendTool(target, call, fallback) {
+  function appendTool(target, call, fallback, timestamp) {
     if (!call || typeof call !== "object") return;
     const key = String(call.index ?? call.id ?? fallback);
     const tool = target.tools[key] || {name: "", arguments: ""};
+    if (!tool.timestamp && typeof timestamp === "string") {
+      tool.timestamp = timestamp;
+      tool.timestamp_precision = "model_response";
+      tool.status = "requested";
+    }
     const fn = call.function;
     if (call.id) tool.id = call.id;
     if (fn && typeof fn === "object") {
@@ -46,7 +51,7 @@ export function createAgentGlass({api, node}) {
     target.tools[key] = tool;
   }
 
-  function consumePayload(target, payload) {
+  function consumePayload(target, payload, timestamp) {
     if (!payload || typeof payload !== "object") return;
     if (payload.error) target.errors.push(text(payload.error.message) || "Model request failed");
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
@@ -60,9 +65,9 @@ export function createAgentGlass({api, node}) {
         if (typeof message[key] === "string") target.reasoning += message[key];
       }
       if (Array.isArray(message.tool_calls)) {
-        message.tool_calls.forEach((call, toolIndex) => appendTool(target, call, `${choiceIndex}:${toolIndex}`));
+        message.tool_calls.forEach((call, toolIndex) => appendTool(target, call, `${choiceIndex}:${toolIndex}`, timestamp));
       }
-      if (message.function_call) appendTool(target, {index: `${choiceIndex}:legacy`, function: message.function_call}, `${choiceIndex}:legacy`);
+      if (message.function_call) appendTool(target, {index: `${choiceIndex}:legacy`, function: message.function_call}, `${choiceIndex}:legacy`, timestamp);
     });
   }
 
@@ -96,7 +101,7 @@ export function createAgentGlass({api, node}) {
           }
         }
       } else if (item.kind === "stream" || item.kind === "complete") {
-        consumePayload(currentTurn(target), payload);
+        consumePayload(currentTurn(target), payload, item.timestamp);
       } else if (item.kind === "copilot_snapshot" && payload && typeof payload === "object") {
         if (typeof payload.request_id !== "string") continue;
         const snapshot = turn();
@@ -126,6 +131,51 @@ export function createAgentGlass({api, node}) {
     return element;
   }
 
+  function toolText(value) {
+    if (value === null || value === undefined || value === "") return "";
+    return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  }
+
+  function toolContext(tool) {
+    if (!tool || typeof tool !== "object") return "";
+    const name = typeof tool.name === "string" ? tool.name : (typeof tool.id === "string" ? tool.id : "tool");
+    const status = typeof tool.status === "string" ? `[${tool.status}]` : "";
+    const lines = [[name, status].filter(Boolean).join(" ")];
+    if (typeof tool.message === "string" && tool.message) lines.push(tool.message);
+    if (typeof tool.started_at === "string") lines.push(`Started: ${tool.started_at}`);
+    if (typeof tool.completed_at === "string") lines.push(`Completed: ${tool.completed_at}`);
+    if (typeof tool.duration_ms === "number" && Number.isFinite(tool.duration_ms)) {
+      lines.push(`Duration: ${Number(tool.duration_ms.toFixed(2))} ms`);
+    }
+    if (typeof tool.timestamp === "string") {
+      const precision = {
+        session_snapshot: "session snapshot; execution time unavailable",
+        turn_completion: "turn completion; execution time unavailable",
+        model_response: "model response; execution not confirmed",
+      }[tool.timestamp_precision];
+      lines.push(`Reported: ${tool.timestamp}${precision ? ` (${precision})` : ""}`);
+    }
+    const callId = tool.call_id || tool.id;
+    if (typeof callId === "string" && callId) lines.push(`Call: ${callId}`);
+    for (const [key, label] of [["arguments", "Arguments"], ["result", "Result"], ["error", "Error"]]) {
+      const content = toolText(tool[key]);
+      if (content) lines.push(`${label}: ${content}`);
+    }
+    if (tool.details && typeof tool.details === "object") {
+      for (const [key, value] of Object.entries(tool.details)) {
+        if (["invocationMessage", "pastTenseMessage"].includes(key) && typeof value === "string") continue;
+        const content = toolText(value);
+        const label = {
+          toolSpecificData: "Context", resultDetails: "Result", resultError: "Error",
+          arguments: "Arguments", result: "Result", parameters: "Parameters",
+          hook_input: "Hook input", hook_output: "Hook output",
+        }[key] || key;
+        if (content) lines.push(`${label}: ${content}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
   function renderTranscript(session) {
     const live = node("div", undefined, "glass-stream");
     const output = session.transcript;
@@ -137,15 +187,8 @@ export function createAgentGlass({api, node}) {
       if (languageTurn.reasoning) turnElement.append(section("visible reasoning", languageTurn.reasoning, "glass-thinking"));
       if (languageTurn.response) turnElement.append(section("output", languageTurn.response, "glass-response"));
       const tools = Array.isArray(languageTurn.tools) ? languageTurn.tools : Object.values(languageTurn.tools);
-      const toolLines = tools.map((tool) => {
-        if (!tool || typeof tool !== "object") return "";
-        const name = typeof tool.name === "string" ? tool.name : (typeof tool.id === "string" ? tool.id : "tool");
-        const status = typeof tool.status === "string" ? `[${tool.status}]` : "";
-        const message = typeof tool.message === "string" ? tool.message : "";
-        const args = text(tool.arguments);
-        return [name, status, message, args ? `Arguments: ${args}` : ""].filter(Boolean).join(" — ");
-      }).filter(Boolean);
-      if (toolLines.length) turnElement.append(section("tools", toolLines.join("\n"), "glass-tools"));
+      const toolLines = tools.map(toolContext).filter(Boolean);
+      if (toolLines.length) turnElement.append(section("tools", toolLines.join("\n\n"), "glass-tools"));
       languageTurn.errors.forEach((message) => turnElement.append(section("output", message, "glass-error-entry")));
       if (turnElement.children.length) live.append(turnElement);
     });

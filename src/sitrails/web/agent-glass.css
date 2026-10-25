@@ -50,6 +50,11 @@
   line-height: 1.5;
 }
 
+.glass-tools .glass-prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .glass-pagination {
   display: flex;
   align-items: center;

@@ -390,10 +390,16 @@ serialized native `thinking` parts and SDK `think` tool output in both the
 Trail and Agent Glass. This is provider-reported output, not access to
 unexposed model state.
 
-The default presentation uses dark terminal-style panes and intentionally hides
-transport metadata, model IDs, paths, status labels, timestamps, token totals,
-and raw event envelopes. It shows only language-bearing context/instructions,
-user input, tool descriptions, explicitly returned reasoning, and model output.
+The default presentation uses dark terminal-style panes without raw event
+envelopes or transport metadata. Each turn's **Tools** section includes available
+call IDs, status, structured arguments, captured file/command context, and results
+or errors. SDK tool events and OTEL spans include start/completion timestamps and
+duration when both endpoints are available. Native VS Code snapshots show their
+reported time and explicitly distinguish session-snapshot or turn-completion
+timestamps from an unknown execution time. Proxy tool calls are marked as
+requested: a model requesting a tool is not evidence that the tool executed.
+These details are redacted, require content capture, and are included in
+**Save JSONL** exports. Missing source details are not inferred.
 Sequential requests from the same agent/model/path continue as turns in one
 pane for up to 15 minutes. Concurrent unidentified requests remain separate.
 For deterministic grouping across model changes or concurrency, clients should

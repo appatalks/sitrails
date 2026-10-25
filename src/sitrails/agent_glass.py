@@ -289,8 +289,13 @@ class AgentGlass:
                     tool: dict[str, JsonValue] = {
                         "name": event.actor.name,
                         "status": event.status,
+                        "timestamp": event.timestamp.isoformat(),
+                        "timestamp_precision": event.attributes.get("timestamp_precision"),
+                        "call_id": event.attributes.get("tool_call_id"),
                     }
                     if isinstance(payload, dict):
+                        if payload:
+                            tool["details"] = payload
                         keys = (
                             ("invocationMessage", "pastTenseMessage")
                             if event.status == "active"
@@ -409,7 +414,15 @@ class AgentGlass:
                     tool: dict[str, JsonValue] = {
                         "name": event.attributes.get("tool_name", event.actor.name),
                         "status": event.status,
+                        "call_id": event.span_id,
+                        "completed_at": event.timestamp.isoformat(),
+                        "timestamp_precision": "span",
                     }
+                    if event.duration_ms is not None:
+                        tool["started_at"] = (
+                            event.timestamp - timedelta(milliseconds=event.duration_ms)
+                        ).isoformat()
+                        tool["duration_ms"] = event.duration_ms
                     if self.capture_content and payload is not None:
                         tool["details"] = payload
                     tools.append(tool)
@@ -484,6 +497,17 @@ class AgentGlass:
             reasoning[request_id] = []
             tools[request_id] = {}
             statuses[request_id] = "ok"
+            previous = self.copilot_snapshots.get((batch.trail_id, request_id))
+            if previous and self.capture_content:
+                snapshot = parse_json(previous)
+                previous_tools = snapshot.get("tools") if isinstance(snapshot, dict) else None
+                if isinstance(previous_tools, list):
+                    for tool in previous_tools:
+                        if not isinstance(tool, dict):
+                            continue
+                        call_id = tool.get("call_id")
+                        if isinstance(call_id, str):
+                            tools[request_id][call_id] = tool
 
         for event, payload in batch.events:
             original_id = event.attributes.get("original_event_id")
@@ -555,10 +579,27 @@ class AgentGlass:
                         if isinstance(call_id, str)
                         else f"{event.actor.name}:{len(tools[request_id])}"
                     )
-                    tools[request_id][key] = {
-                        "name": event.actor.name,
-                        "status": event.status,
-                    }
+                    tool = tools[request_id].setdefault(key, {"call_id": key})
+                    tool.update(
+                        name=event.actor.name, status=event.status,
+                        timestamp_precision="event",
+                    )
+                    if event.kind == "tool.started":
+                        tool["started_at"] = event.timestamp.isoformat()
+                        if self.capture_content and isinstance(payload, dict):
+                            tool["arguments"] = payload.get("arguments")
+                    else:
+                        tool["completed_at"] = event.timestamp.isoformat()
+                        started = tool.get("started_at")
+                        if isinstance(started, str):
+                            duration = (
+                                event.timestamp - datetime.fromisoformat(started)
+                            ).total_seconds() * 1000
+                            if duration >= 0:
+                                tool["duration_ms"] = duration
+                        if self.capture_content and isinstance(payload, dict):
+                            tool["result"] = payload.get("result")
+                            tool["error"] = payload.get("error")
 
         active = {turn_requests[turn_id] for turn_id in open_turns if turn_id in turn_requests}
         previous = self.copilot_active.get(batch.trail_id, set())
