@@ -115,9 +115,9 @@ captured user input. They are fixed for the buffered session and included in
 its JSONL export header. No prompt excerpts are generated in metadata-only
 mode; existing buffered content and titles are not deleted when capture is
 disabled. Treat terminal titles as potentially sensitive.
-The Linux/macOS installer explicitly starts the receiver; ordinary manual
-launches also enable it by default. The installer does not change VS Code
-settings.
+The Linux/macOS installer does not start the recorder or receiver. Explicit app
+and manual recorder launches enable the receiver by default unless configured
+otherwise. The installer does not change VS Code settings.
 Agent Glass can also display
 reasoning fields explicitly returned by a proxy upstream, but does not infer or
 access hidden model state. Live values use credential and sensitive-field

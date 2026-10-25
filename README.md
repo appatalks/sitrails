@@ -40,14 +40,17 @@ does not block actions or independently verify execution.
 
 ## Get started
 
-Install and start Sitrails on macOS or Linux with one command:
+Install Sitrails on macOS or Linux with one command:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
-On macOS, the installer adds **Sitrails** to your user Applications folder.
-Find it with Spotlight to open the dashboard, recorder, and menu-bar tray together.
+Installation does not start the recorder or tray. Open **Sitrails** from your
+application menu on Linux or your user Applications folder/Spotlight on macOS.
+The launcher opens the dashboard and starts the recorder and tray in the
+background without a terminal window. You can also run `~/.local/bin/sitrails launch`.
+For foreground recording, run `~/.local/bin/sitrails start --otel`.
 
 Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
@@ -55,10 +58,9 @@ the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
 ### Desktop tray
 
-The one-command installer includes tray dependencies on macOS and Linux. On Linux
-it also starts the tray when a graphical session and a menu-capable backend are
-available. If desktop support is missing, it prints a warning and still starts
-the recorder. It does not change your login-startup preferences.
+The one-command installer includes tray dependencies on macOS and Linux, but does
+not start anything or change login-startup preferences. Opening the app launcher
+starts the tray when a graphical session and a menu-capable backend are available.
 
 For other installations, install optional tray support with
 `uv tool install --upgrade 'sitrails[tray]'`

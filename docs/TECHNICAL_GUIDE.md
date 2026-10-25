@@ -125,15 +125,18 @@ Removing local evidence also removes any not-yet-forwarded backlog.
 
 ## Quick start: passive Copilot capture
 
-For a single-command macOS/Linux install and start:
+For a single-command macOS/Linux installation:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
 The installer installs Astral's `uv` if needed, installs Sitrails from the
-current `main` branch, and starts the local OpenTelemetry receiver. It does not
-change VS Code settings or enable editor content export automatically.
+current `main` branch, and registers an application launcher. It does not start
+the recorder or tray, change VS Code settings, or enable editor content export.
+Open **Sitrails** from your application menu/Applications folder when ready, or
+run `~/.local/bin/sitrails launch` to start the app in the background. For
+foreground recording, use `~/.local/bin/sitrails start --otel`.
 
 On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
 icon and registers it for application discovery. Search **Sitrails** in Spotlight
@@ -157,12 +160,15 @@ source checkout, use `.venv/bin/sitrails install-launcher`. Use `--home` after
 Python installation that created it; reinstall it if that installation moves.
 Startup failures appear in a native alert, with diagnostic output in
 `launcher.log` inside the configured data directory. Remove the app bundle to
-uninstall the launcher; this does not delete evidence or stop a running recorder.
+uninstall the macOS launcher; this does not delete evidence or stop a running recorder.
 
-On Linux, the installer also adds Sitrails to the application menu. The launcher
-starts the recorder in a terminal; closing it stops recording. Use its
-**Open Dashboard** action to open the running app. The launcher is stored in
-`${XDG_DATA_HOME:-~/.local/share}/applications`.
+On Linux, the installer adds Sitrails to the application menu with a native icon.
+Opening it starts the recorder and tray in the background and opens the dashboard,
+without leaving a terminal window open. The launcher is stored in
+`${XDG_DATA_HOME:-~/.local/share}/applications/sitrails.desktop`; remove that file
+to remove the launcher. The icon is installed under the matching `icons/hicolor`
+directory. Use GNOME application search to find **Sitrails**; installation does
+not add a shortcut to the desktop or pin the app to the dock.
 
 Open **http://127.0.0.1:8000** and **keep using Copilot normally**. No client
 base URL, API key, model configuration, routing changes, or session-path

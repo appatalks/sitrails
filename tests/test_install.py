@@ -37,6 +37,13 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
             '#!/bin/sh\nif [ "$1" = install-launcher ]; then\n'
             '  printf "launcher-otel=%s\\n" "$SITRAILS_OTEL_ENABLED"\n'
             '  if [ "$SITRAILS_TEST_LAUNCHER_FAIL" = true ]; then exit 1; fi\n'
+            '  if [ "$(uname -s)" = Linux ]; then\n'
+            f'    {shlex.quote(sys.executable)} -c '
+            + shlex.quote(
+                "from pathlib import Path; from sitrails.config import Settings; "
+                "from sitrails.launcher import install_launcher; "
+                "print(install_launcher(Settings(home=Path.home() / '.sitrails')))"
+            ) + '\n  fi\n'
             'fi\nprintf "%s\\n" "$*"\n'
         ),
     }
@@ -60,33 +67,36 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout.endswith("start --otel\n")
+    assert "Sitrails installed. Nothing has been started." in result.stdout
+    assert "\nstart --otel\n" not in result.stdout
+    assert "\nlaunch\n" not in result.stdout
+    assert "\ntray\n" not in result.stdout
+    assert "Start the recorder:" in result.stdout
+    assert "Start the app without a terminal window:" in result.stdout
     assert "sitrails[tray] @ https://github.com/appatalks/sitrails/" in result.stdout
     assert "--extra" not in result.stdout
     launcher = data_home / "applications" / "sitrails.desktop"
+    if launcher_fails:
+        assert not launcher.exists()
+        assert "optional desktop app launcher; continuing" in result.stderr
+        return
     if platform == "Darwin":
         assert not launcher.exists()
-        assert "launcher-otel=true\n" in result.stdout
-        if launcher_fails:
-            assert "optional macOS app launcher; continuing" in result.stderr
-        else:
-            assert "install-launcher\n" in result.stdout
+        assert "launcher-otel=false\n" in result.stdout
+        assert "install-launcher\n" in result.stdout
         return
-    assert "desktop tray unavailable; the recorder will still start" in result.stderr
     content = launcher.read_text()
     assert "Name=Sitrails\n" in content
-    assert "Terminal=true\n" in content
-    assert "[Desktop Action OpenDashboard]\n" in content
-    executable = str(bin_dir / "sitrails")
-    for character in ("\\", '"', "`", "$"):
-        executable = executable.replace(character, "\\" + character)
-    executable = executable.replace("%", "%%").replace("\\", "\\\\")
-    assert f'Exec="{executable}" start --otel\n' in content
-    assert f'Exec="{executable}" open\n' in content
+    assert "Terminal=false\n" in content
+    assert "from sitrails.launcher import launch" in content
+    assert " start --otel\n" not in content
+    icon = data_home / "icons/hicolor/256x256/apps/sitrails.png"
+    assert icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert "utilities-system-monitor" not in content
 
 
-@pytest.mark.parametrize("mode", ["ready", "headless", "backend-missing", "launch-failure"])
-def test_linux_installer_native_tray(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["desktop", "headless"])
+def test_linux_installer_native_tray_stays_stopped(tmp_path, mode):
     home = tmp_path / "home with spaces"
     bin_dir = home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
@@ -113,18 +123,7 @@ def test_linux_installer_native_tray(tmp_path, mode):
         path = bin_dir / name
         path.write_text(content)
         path.chmod(0o755)
-    launch_probe = (
-        "import subprocess, sys; "
-        "subprocess.Popen = lambda command, **kwargs: print('tray-command=' + repr(command)); "
-        "exec(sys.stdin.read())"
-    )
-    tool_python.write_text(
-        '#!/bin/sh\nif [ "$1" = -c ]; then\n'
-        '  [ "$SITRAILS_TEST_TRAY_MODE" != backend-missing ]\n  exit $?\nfi\n'
-        'printf "tray-launch-attempted\\n"\n'
-        'if [ "$SITRAILS_TEST_TRAY_MODE" = launch-failure ]; then exit 1; fi\n'
-        f'exec {shlex.quote(sys.executable)} -c {shlex.quote(launch_probe)}\n'
-    )
+    tool_python.write_text('#!/bin/sh\nprintf "tray-launch-attempted\\n"\nexit 99\n')
     tool_python.chmod(0o755)
     environment = dict(
         os.environ, HOME=str(home), PATH=f"{bin_dir}:/usr/bin:/bin",
@@ -137,24 +136,70 @@ def test_linux_installer_native_tray(tmp_path, mode):
         ["bash", str(installer)], env=environment, capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.endswith("start --otel\n")
+    assert "Sitrails installed. Nothing has been started." in result.stdout
+    assert "\nstart --otel\n" not in result.stdout
     assert f"--python {bin_dir / 'python3'}" in result.stdout
     assert configuration.read_text() == (
         "version_info = 3.13.5\ninclude-system-site-packages = true\n"
     )
-    if mode == "ready":
-        assert "tray-launch-attempted\n" in result.stdout
-        assert "'from sitrails.cli import main; main()', 'tray']" in result.stdout
-        log = home / ".sitrails" / "tray.log"
-        assert log.is_file()
-        assert log.stat().st_mode & 0o777 == 0o600
-        assert "Started desktop tray" in result.stdout
-    elif mode == "launch-failure":
-        assert "tray-launch-attempted\n" in result.stdout
-        assert "could not launch desktop tray; the recorder will still start" in result.stderr
-    else:
-        assert "tray-launch-attempted" not in result.stdout
-        assert "desktop tray unavailable; the recorder will still start" in result.stderr
+    assert "tray-launch-attempted" not in result.stdout
+    assert not (home / ".sitrails" / "tray.log").exists()
+
+
+def test_linux_launcher_has_native_icon_and_never_starts_the_app(settings, tmp_path, monkeypatch):
+    import shutil
+    from unittest.mock import Mock
+
+    from sitrails.launcher import install_launcher
+
+    validator = shutil.which("desktop-file-validate")
+    original_popen = subprocess.Popen
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data with spaces"))
+    monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: None)
+    start = Mock()
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    settings = replace(settings, home=tmp_path / 'config with spaces $cash `tick` "quote" %field')
+    launcher = install_launcher(settings)
+    content = launcher.read_text()
+    assert "Terminal=false\n" in content
+    assert "StartupNotify=false\n" in content
+    assert "from sitrails.launcher import launch" in content
+    assert "%%field" in content
+    icon = tmp_path / "data with spaces/icons/hicolor/256x256/apps/sitrails.png"
+    assert f"Icon={icon}\n" in content
+    assert icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    configuration = settings.home / "startup.json"
+    original = configuration.read_bytes()
+    install_launcher(settings)
+    assert configuration.read_bytes() == original
+    start.assert_not_called()
+    if validator:
+        monkeypatch.setattr("sitrails.launcher.subprocess.Popen", original_popen)
+        result = subprocess.run([validator, str(launcher)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("target", ["launcher", "icon", "configuration"])
+def test_linux_launcher_rejects_symlinks(settings, tmp_path, monkeypatch, target):
+    from sitrails.launcher import install_launcher
+
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "linux")
+    data = tmp_path / "data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    paths = {
+        "launcher": data / "applications/sitrails.desktop",
+        "icon": data / "icons/hicolor/256x256/apps/sitrails.png",
+        "configuration": settings.home / "startup.json",
+    }
+    path = paths[target]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_text("unchanged")
+    path.symlink_to(unrelated)
+    with pytest.raises(ValueError, match="Symlinked"):
+        install_launcher(settings)
+    assert unrelated.read_text() == "unchanged"
 
 
 def test_macos_application_bundle_preserves_configuration_and_quotes_paths(
@@ -216,7 +261,10 @@ def test_macos_application_bundle_refuses_symlinks_and_unrelated_apps(
 
 
 @pytest.mark.parametrize("mode", ["already-running", "start-recorder", "startup-failure"])
-def test_application_launch_reuses_recorder_and_reports_failure(settings, monkeypatch, mode):
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_application_launch_reuses_recorder_and_reports_failure(
+    settings, monkeypatch, mode, platform,
+):
     from unittest.mock import Mock
 
     from sitrails.launcher import launch
@@ -236,6 +284,8 @@ def test_application_launch_reuses_recorder_and_reports_failure(settings, monkey
     start = Mock(return_value=process)
     notify = Mock()
     monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.sys.platform", platform)
+    monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: "/usr/bin/notify-send")
     monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
@@ -251,6 +301,8 @@ def test_application_launch_reuses_recorder_and_reports_failure(settings, monkey
     if mode == "startup-failure":
         assert not opened
         assert "Recorder startup failed" in notify.call_args.args[0][-1]
+        expected = "/usr/bin/osascript" if platform == "darwin" else "/usr/bin/notify-send"
+        assert notify.call_args.args[0][0] == expected
     else:
         assert opened == ["http://127.0.0.1:8000"]
         notify.assert_not_called()

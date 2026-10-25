@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 import plistlib
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import webbrowser
+from configparser import ConfigParser
 from dataclasses import replace
 from importlib.resources import files
 from importlib.util import find_spec
@@ -25,8 +27,10 @@ from sitrails.storage import private_dir, secure_file
 def install_launcher(
     settings: Settings, applications: Path | None = None, *, register: bool = True,
 ) -> Path:
+    if sys.platform == "linux":
+        return _install_linux_launcher(settings, applications)
     if sys.platform != "darwin":
-        raise ValueError("The application bundle launcher is available on macOS")
+        raise ValueError("Application launchers are available on Linux and macOS")
     configuration = settings.home / "startup.json"
     bundle = (applications or Path.home() / "Applications") / "Sitrails.app"
     contents = bundle / "Contents"
@@ -90,6 +94,57 @@ def install_launcher(
     return bundle
 
 
+def _install_linux_launcher(settings: Settings, applications: Path | None) -> Path:
+    data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    directory = applications or data / "applications"
+    icon = data / "icons/hicolor/256x256/apps/sitrails.png"
+    launcher = directory / "sitrails.desktop"
+    if any(path.is_symlink() for path in (directory, launcher, icon.parent, icon)):
+        raise ValueError("Symlinked application launchers are not permitted")
+    configuration = settings.home / "startup.json"
+    if configuration.is_symlink():
+        raise ValueError("Symlinked startup configuration is not permitted")
+    if any(ord(character) < 32 for character in str(settings.home) + sys.executable + str(icon)):
+        raise ValueError("Launcher paths cannot contain control characters")
+    if launcher.exists():
+        metadata = ConfigParser(interpolation=None)
+        metadata.read(launcher)
+        if metadata.get("Desktop Entry", "Name", fallback=None) != "Sitrails":
+            raise ValueError("An unrelated sitrails.desktop already exists")
+    directory.mkdir(parents=True, exist_ok=True)
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    icon_data = files("sitrails").joinpath("assets/sitrails.png").read_bytes()
+    if not configuration.exists():
+        save_startup(configuration, StartupSettings.from_settings(settings), settings)
+
+    def argument(value: str) -> str:
+        for character in ("\\", '"', "`", "$"):
+            value = value.replace(character, "\\" + character)
+        return '"' + value.replace("%", "%%").replace("\\", "\\\\") + '"'
+
+    code = f"from sitrails.launcher import launch; launch({str(settings.home.absolute())!r})"
+    command = " ".join(argument(value) for value in (sys.executable, "-c", code))
+    icon_path = str(icon).replace("\\", "\\\\")
+    content = (
+        "[Desktop Entry]\nType=Application\nName=Sitrails\n"
+        "Comment=Local-first provenance for AI systems\n"
+        f"Exec={command}\nIcon={icon_path}\nTerminal=false\n"
+        "Categories=Development;\nKeywords=AI;Recorder;Alerts;\nStartupNotify=false\n"
+    )
+    for target, payload in ((icon, icon_data), (launcher, content.encode())):
+        descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".sitrails-")
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    if updater := shutil.which("update-desktop-database"):
+        subprocess.run([updater, str(directory)], check=False)
+    return launcher
+
+
 def launch(configuration_home: str) -> None:
     try:
         home = Path(configuration_home)
@@ -135,9 +190,14 @@ def launch(configuration_home: str) -> None:
         if all(find_spec(name) is not None for name in ("pystray", "PIL")):
             start_background("tray")
     except (OSError, ValueError, RuntimeError) as exc:
-        subprocess.run(
-            ["/usr/bin/osascript", "-e",
-             'on run argv\ndisplay alert "Sitrails could not open" '
-             'message (item 1 of argv)\nend run',
-             str(exc)], check=False,
-        )
+        if sys.platform == "darwin":
+            subprocess.run(
+                ["/usr/bin/osascript", "-e",
+                 'on run argv\ndisplay alert "Sitrails could not open" '
+                 'message (item 1 of argv)\nend run',
+                 str(exc)], check=False,
+            )
+        else:
+            print(f"Sitrails could not open: {exc}", file=sys.stderr)
+            if notifier := shutil.which("notify-send"):
+                subprocess.run([notifier, "Sitrails could not open", str(exc)], check=False)

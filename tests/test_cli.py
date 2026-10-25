@@ -26,6 +26,16 @@ def cli(base, *args):
     )
 
 
+def test_cli_launch_uses_configuration_home_without_foreground_start(settings, monkeypatch):
+    calls = []
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.launch", calls.append)
+    home = settings.home / "custom configuration"
+    monkeypatch.setattr(sys, "argv", ["sitrails", "launch", "--home", str(home)])
+    main()
+    assert calls == [str(home)]
+
+
 def test_bare_command_starts_recorder(settings, monkeypatch, capsys):
     app = object()
     started = {}
