@@ -136,7 +136,8 @@ current `main` branch, and registers an application launcher. It does not start
 the recorder or tray, change VS Code settings, or enable editor content export.
 Open **Sitrails** from your application menu/Applications folder when ready, or
 run `~/.local/bin/sitrails launch` to start the app in the background. For
-foreground recording, use `~/.local/bin/sitrails start --otel`.
+both entry points, one action starts the recorder and tray and opens the dashboard;
+no separate recorder or tray command is needed. Reopening reuses running instances.
 
 On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
 icon and registers it for application discovery. Search **Sitrails** in Spotlight

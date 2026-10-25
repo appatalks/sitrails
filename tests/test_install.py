@@ -71,8 +71,10 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     assert "\nstart --otel\n" not in result.stdout
     assert "\nlaunch\n" not in result.stdout
     assert "\ntray\n" not in result.stdout
-    assert "Start the recorder:" in result.stdout
-    assert "Start the app without a terminal window:" in result.stdout
+    assert "Start Sitrails:" in result.stdout
+    assert "Either starts the recorder and tray in the background" in result.stdout
+    assert "start --otel" not in result.stdout
+    assert "another terminal" not in result.stdout
     assert "sitrails[tray] @ https://github.com/appatalks/sitrails/" in result.stdout
     assert "--extra" not in result.stdout
     launcher = data_home / "applications" / "sitrails.desktop"
@@ -306,6 +308,86 @@ def test_application_launch_reuses_recorder_and_reports_failure(
     else:
         assert opened == ["http://127.0.0.1:8000"]
         notify.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["command", "desktop"])
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_one_launch_action_starts_recorder_and_tray(
+    settings, tmp_path, monkeypatch, entry, platform,
+):
+    from configparser import ConfigParser
+    from unittest.mock import Mock
+
+    from sitrails.cli import main
+    from sitrails.launcher import install_launcher
+
+    actions = []
+
+    def respond(request):
+        if "start" not in actions:
+            raise httpx.ConnectError("Synthetic recorder not started")
+        return httpx.Response(200, json={"version": "fixture", "recording": True})
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(respond), base_url=f"http://127.0.0.1:{settings.port}",
+    )
+
+    def start(command, **kwargs):
+        actions.append(command[-3])
+        assert command[-2:] == ["--home", str(settings.home)]
+        assert kwargs["start_new_session"] is True
+        process = Mock()
+        process.poll.return_value = None
+        return process
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setattr("sitrails.launcher.sys.platform", platform)
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: object())
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "sitrails.launcher.webbrowser.open", lambda url: actions.append("browser") or True,
+    )
+    if entry == "command":
+        monkeypatch.setattr(sys, "argv", ["sitrails", "launch"])
+        main()
+    else:
+        launcher = install_launcher(settings, tmp_path / "applications", register=False)
+        if platform == "linux":
+            metadata = ConfigParser(interpolation=None)
+            metadata.read(launcher)
+            arguments = shlex.split(metadata["Desktop Entry"]["Exec"])
+        else:
+            script = (launcher / "Contents/MacOS/sitrails").read_text()
+            arguments = shlex.split(script.splitlines()[1])[1:]
+        assert arguments[:2] == [sys.executable, "-c"]
+        exec(arguments[2], {})
+    assert actions == ["start", "tray", "browser"]
+
+
+def test_application_launch_starts_tray_even_when_browser_cannot_open(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    from sitrails.launcher import launch
+
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"version": "fixture", "recording": True},
+    )), base_url="http://127.0.0.1:8000")
+    start = Mock()
+    notify = Mock()
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: object())
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", notify)
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "linux")
+    monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: "/usr/bin/notify-send")
+    monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: False)
+    launch(str(settings.home))
+    assert start.call_args.args[0][-3:] == ["tray", "--home", str(settings.home)]
+    assert "Open http://127.0.0.1:8000 in your browser" in notify.call_args.args[0][-1]
 
 
 def test_application_launcher_starts_real_recorder_once(settings, tmp_path, monkeypatch):

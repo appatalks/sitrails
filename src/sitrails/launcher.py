@@ -185,10 +185,10 @@ def launch(configuration_home: str) -> None:
                             "Recorder startup failed; check launcher.log in the data directory"
                         )
                     threading.Event().wait(0.1)
-        if not webbrowser.open(base):
-            raise RuntimeError(f"Open {base} in your browser")
         if all(find_spec(name) is not None for name in ("pystray", "PIL")):
             start_background("tray")
+        if not webbrowser.open(base):
+            raise RuntimeError(f"Open {base} in your browser")
     except (OSError, ValueError, RuntimeError) as exc:
         if sys.platform == "darwin":
             subprocess.run(

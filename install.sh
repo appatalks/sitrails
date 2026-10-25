@@ -68,8 +68,6 @@ if ! "${bin_dir}/sitrails" install-launcher; then
 fi
 
 printf '\nSitrails installed. Nothing has been started.\n'
-printf 'Find Sitrails in your application menu (Linux) or Applications folder (macOS).\n'
-printf 'Start the app without a terminal window: %q launch\n' "${bin_dir}/sitrails"
-printf 'Start the recorder: %q start --otel\n' "${bin_dir}/sitrails"
-printf 'Open the dashboard: http://127.0.0.1:8000\n'
-printf 'Start the optional tray in another terminal: %q tray\n' "${bin_dir}/sitrails"
+printf '\nStart Sitrails: %q launch\n' "${bin_dir}/sitrails"
+printf 'Or open Sitrails from your application menu (Linux) or Applications folder (macOS).\n'
+printf 'Either starts the recorder and tray in the background and opens the dashboard.\n'

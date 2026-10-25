@@ -50,7 +50,9 @@ Installation does not start the recorder or tray. Open **Sitrails** from your
 application menu on Linux or your user Applications folder/Spotlight on macOS.
 The launcher opens the dashboard and starts the recorder and tray in the
 background without a terminal window. You can also run `~/.local/bin/sitrails launch`.
-For foreground recording, run `~/.local/bin/sitrails start --otel`.
+That single command starts both the recorder and tray and opens the dashboard;
+there is no need to run separate start or tray commands. Opening it again reuses
+the running recorder and tray.
 
 Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
@@ -64,9 +66,8 @@ starts the tray when a graphical session and a menu-capable backend are availabl
 
 For other installations, install optional tray support with
 `uv tool install --upgrade 'sitrails[tray]'`
-(or `uv sync --extra tray` for a source checkout). Keep `sitrails start` running,
-then run `sitrails tray` in your graphical desktop session. For a custom recorder
-port, use `sitrails --port 8765 tray`.
+(or `uv sync --extra tray` for a source checkout). Run `sitrails launch` in your
+graphical desktop session to start the recorder, tray, and dashboard together.
 
 The icon polls every five seconds: **green** means no open alerts, **yellow** means
 medium-severity alerts, and **red** means high-severity alerts. **Gray** means the
