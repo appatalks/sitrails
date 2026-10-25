@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime
 from importlib.resources import files
 from pathlib import Path
+from threading import RLock
 from typing import BinaryIO
 from uuid import UUID, uuid5
 
@@ -235,6 +236,30 @@ class Store:
             datetime.fromisoformat(resumed) if isinstance(resumed, str) else None
         )
         self._recent_inputs: OrderedDict[UUID, Event] = OrderedDict()
+        self._session_secrets: OrderedDict[str, str] = OrderedDict()
+        self._session_secrets_lock = RLock()
+
+    def _remember_secret(self, identity: str, value: str) -> None:
+        if len(value.encode()) > 4096:
+            return
+        with self._session_secrets_lock:
+            self._session_secrets[identity] = value
+            self._session_secrets.move_to_end(identity)
+            while len(self._session_secrets) > 256:
+                self._session_secrets.popitem(last=False)
+
+    def reveal_secret(self, event_id: UUID, identity: UUID) -> str:
+        identifiers = self.event_payload(event_id)["context_identifiers"]
+        if not isinstance(identifiers, list) or not any(
+            isinstance(item, dict) and item.get("reveal_id") == str(identity)
+            for item in identifiers
+        ):
+            raise LookupError("Secret is not available for this event")
+        with self._session_secrets_lock:
+            value = self._session_secrets.get(str(identity))
+        if value is None:
+            raise LookupError("Original value is no longer available in this recorder session")
+        return value
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -343,6 +368,8 @@ class Store:
         self._lock = handle
 
     def release(self) -> None:
+        with self._session_secrets_lock:
+            self._session_secrets.clear()
         if self._lock:
             self._lock.close()
             self._lock = None
@@ -713,7 +740,9 @@ class Store:
                 (now().isoformat(), now().isoformat()),
             )
 
-    def _sanitize_event(self, event: Event, payload: JsonValue) -> tuple[Event, JsonValue]:
+    def _sanitize_event(
+        self, event: Event, payload: JsonValue, *, retain_secrets: bool = False,
+    ) -> tuple[Event, JsonValue]:
         preserve_reasoning = (
             event.source.type == "copilot_session"
             and event.kind in {"assistant.message", "assistant.reasoning"}
@@ -739,6 +768,7 @@ class Store:
                 identify=clean.kind in {
                     "model.request", "user.message", "eva.turn.user", "capture.payload",
                 },
+                on_secret=self._remember_secret if retain_secrets else None,
             )
             counts.update(body.counts)
             body_value = body.value
@@ -750,7 +780,7 @@ class Store:
         return clean, body_value
 
     def _prepare(self, event: Event, payload: JsonValue) -> Event:
-        clean, body = self._sanitize_event(event, payload)
+        clean, body = self._sanitize_event(event, payload, retain_secrets=True)
         if payload is not None and (
             not self.audit_trails_enabled
             or self.audit_resume_after is not None and event.timestamp < self.audit_resume_after
@@ -1395,12 +1425,21 @@ class Store:
                     ).fetchone()
                 if richer:
                     selected = Event.model_validate_json(richer[0])
+        identifiers = selected.attributes.get("context_identifiers", [])
+        if isinstance(identifiers, list):
+            with self._session_secrets_lock:
+                identifiers = [
+                    {**item, "reveal_available": item.get("reveal_id") in self._session_secrets}
+                    if isinstance(item, dict) and isinstance(item.get("reveal_id"), str)
+                    else item
+                    for item in identifiers
+                ]
         return {
             "event_id": str(event_id),
             "evidence_event_id": str(selected.event_id),
             "payload_ref": selected.payload_ref,
             "redactions": {key: count for key, count in selected.redactions.items()},
-            "context_identifiers": selected.attributes.get("context_identifiers", []),
+            "context_identifiers": identifiers,
             "recovered": selected.event_id != original.event_id,
         }
 

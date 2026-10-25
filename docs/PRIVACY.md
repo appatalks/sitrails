@@ -67,13 +67,29 @@ last four characters of recognized API-key formats of at least 16 characters,
 and a SHA-256 comparison fingerprint of sufficiently long recognized values.
 Payload bodies remain fully redacted. JWT contents, private-key material,
 Basic-auth values, and short values have no visible-character previews;
-Basic-auth and short values have no fingerprint. Arbitrary passwords and secret
-assignments do not receive identification metadata unless a recognized format
-also matches. Up to 16 distinct identifiers are retained per captured event.
+Basic-auth and short values have no fingerprint. Secret assignments can also
+receive identification metadata. Newly captured identifiers include a sanitized
+field path and a sanitized context excerpt of at most 240 characters, including
+when routine audit retention is off. Up to 16 distinct identifiers are retained
+per captured event.
 These identifiers are sensitive, secret-derived metadata, exposed through linked
 alert/event evidence and included in event exports or configured S3 forwarding.
 They do not establish the provider, account/project owner, or credential validity.
 Existing fully redacted data cannot reconstruct missing identifiers.
+
+For newly captured context, the recorder additionally keeps up to 256 original
+secret matches of at most 4 KiB each in process memory for explicit click-to-reveal
+in Alert details. Older entries are evicted; stopping the recorder clears this
+cache. Only opaque reveal identifiers, never these original values, are written
+to evidence or included in exports/S3 forwarding. Reveal uses a local-origin POST
+endpoint with `Cache-Control: no-store`. Values are sent to the browser only on
+request and are not saved in browser storage. They remask after 30 seconds, when
+details close, when the tab hides, or when navigating to another view. Hiding does
+not guarantee erasure from browser or process memory. OS swap, crash dumps,
+screenshots, browser extensions, and local privileged processes are outside this
+protection; use metadata-only capture for sensitive workloads. Restarted,
+evicted, oversized, and previously redacted values cannot be revealed. Upstream
+sources may already have sanitized a value before Sitrails receives it.
 
 Agent Glass is a separate bounded, in-memory live view. Proxy traffic appears
 while it is forwarded. VS Code Copilot Chat appears only as the sanitized

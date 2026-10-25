@@ -520,6 +520,78 @@ def test_context_secret_late_identity_keeps_review_status(tmp_path):
     assert "ghp_...[REDACTED]...7654" in report["items"][0]["explanation"]
 
 
+def test_session_secret_reveal_is_scoped_bounded_and_not_persisted(tmp_path):
+    store = Store(tmp_path / "data")
+    secret = "Bearer synthetic-session-only-authorization-123456789"
+    event = store.append(tool_event("model.request"), {"content": secret})
+    descriptor = store.event_payload(event.event_id)
+    identifier = descriptor["context_identifiers"][0]
+    identity = UUID(identifier["reveal_id"])
+    assert identifier["reveal_available"] is True
+    assert store.reveal_secret(event.event_id, identity) == secret
+    other = store.append(tool_event("model.request"), {"content": "No credential"})
+    with pytest.raises(LookupError):
+        store.reveal_secret(other.event_id, identity)
+    assert secret not in json.dumps(store.event(event.event_id))
+    assert secret not in json.dumps(store.objects.get(event.payload_ref))
+    for path in store.home.rglob("*"):
+        if path.is_file():
+            assert secret.encode() not in path.read_bytes()
+    reopened = Store(store.home)
+    assert reopened.event_payload(event.event_id)["context_identifiers"][0][
+        "reveal_available"
+    ] is False
+    with pytest.raises(LookupError):
+        reopened.reveal_secret(event.event_id, identity)
+    store._remember_secret("oversized", "x" * 4097)
+    assert "oversized" not in store._session_secrets
+    for index in range(256):
+        store._remember_secret(str(index), "synthetic")
+    assert len(store._session_secrets) == 256
+    with pytest.raises(LookupError):
+        store.reveal_secret(event.event_id, identity)
+    store.release()
+    assert not store._session_secrets
+
+
+async def test_session_secret_reveal_api_is_explicit_local_and_uncached(client):
+    http, _ = client
+    secret = "ghp_syntheticRevealApi1234567890123"
+    response = await http.post("/v1/chat/completions", json={
+        "model": "fixture-model", "messages": [{"role": "user", "content": secret}],
+    })
+    assert response.status_code == 200
+    alert = (await http.get("/api/alerts")).json()["items"][0]
+    descriptor = (await http.get(f"/api/events/{alert['event_id']}/payload")).json()
+    identifier = descriptor["context_identifiers"][0]
+    endpoint = f"/api/events/{alert['event_id']}/secrets/{identifier['reveal_id']}/reveal"
+    assert secret not in json.dumps(descriptor)
+    assert (await http.get(endpoint)).status_code == 405
+    assert (await http.post(endpoint, headers={"Origin": "https://example.org"})).status_code == 403
+    revealed = await http.post(endpoint)
+    assert revealed.json() == {"value": secret}
+    assert revealed.headers["cache-control"] == "no-store"
+    expired_endpoint = endpoint.replace(identifier["reveal_id"], str(uuid4()))
+    assert (await http.post(expired_endpoint)).status_code == 410
+
+
+def test_secret_reveal_callback_keeps_raw_values_out_of_sanitized_context():
+    from sitrails.redaction import sanitize
+
+    secret = "synthetic-value-for-session-reveal"
+    captured = {}
+    clean = sanitize(
+        {"messages": [{"content": f"Deployment password='{secret}' for staging"}]},
+        identify=True, on_secret=lambda identity, value: captured.update({identity: value}),
+    )
+    identifier = clean.identifiers[0]
+    assert captured == {identifier["reveal_id"]: secret}
+    assert identifier["location"] == "$.messages[0].content"
+    assert identifier["context"] == "Deployment password=[REDACTED] for staging"
+    assert secret not in json.dumps(clean.value)
+    assert secret not in json.dumps(clean.identifiers)
+
+
 def test_context_identifiers_do_not_retain_private_material_or_basic_auth():
     from sitrails.redaction import sanitize
 
@@ -662,6 +734,77 @@ async def test_secret_context_without_capture_does_not_claim_detection(client):
     })
     assert response.status_code == 200
     assert (await http.get("/api/alerts")).json()["total"] == 0
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_session_secret_reveal_browser(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from dataclasses import replace
+
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    secret = "Bearer syntheticSessionBrowser123456789"
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        store = app.state.store
+        store.audit_trails_enabled = False
+        store.append(tool_event("model.request"), {"messages": [{
+            "content": "Deploy staging Authorization: " + secret,
+        }]})
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                failures = []
+                page.on("pageerror", lambda error: failures.append(str(error)))
+                reveals = []
+                page.on("request", lambda request: reveals.append(request.url)
+                        if request.url.endswith("/reveal") else None)
+                page.goto(base + "/#alerts")
+                page.locator(".alert-details summary").click()
+                captured = page.locator(".alert-captured-secret")
+                reveal = captured.get_by_role("button", name="Reveal captured secret", exact=True)
+                expect(reveal).to_be_enabled()
+                expect(reveal).to_have_text("[REDACTED]")
+                expect(captured).to_contain_text("$.messages[0].content")
+                expect(captured).to_contain_text("Deploy staging Authorization: [REDACTED]")
+                expect(page.locator(".alert-payload")).to_contain_text('"capture": "threat_only"')
+                expect(page.locator("body")).not_to_contain_text(secret)
+                assert not reveals
+                reveal.click()
+                hide = captured.get_by_role("button", name="Hide captured secret", exact=True)
+                expect(hide).to_have_text(secret)
+                page.screenshot(path=str(settings.home.parent / f"secret-reveal-{width}.png"))
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                hide.click()
+                expect(page.locator("body")).not_to_contain_text(secret)
+                reveal.click()
+                expect(hide).to_have_text(secret)
+                page.locator(".alert-details summary").click()
+                expect(page.locator("body")).not_to_contain_text(secret)
+                page.locator(".alert-details summary").click()
+                page.clock.install()
+                reveal.click()
+                expect(hide).to_have_text(secret)
+                page.clock.fast_forward(30001)
+                expect(reveal).to_have_text("[REDACTED]")
+                with store._session_secrets_lock:
+                    store._session_secrets.clear()
+                reveal.click()
+                expect(captured.get_by_role("status")).to_contain_text("may have expired")
+                expect(page.locator("body")).not_to_contain_text(secret)
+                page.reload()
+                page.locator(".alert-details summary").click()
+                expect(reveal).to_be_disabled()
+                expect(captured).to_contain_text(
+                    "Original value unavailable in this recorder session"
+                )
+                assert not failures
+            finally:
+                browser.close()
 
 
 @pytest.mark.parametrize("width", [1440, 390])

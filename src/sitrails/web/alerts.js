@@ -33,6 +33,63 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     } else row.append(node("span", value, "alert-detail-value"));
     parent.append(row);
   }
+  function maskSecrets(parent = document) {
+    for (const button of parent.querySelectorAll(".alert-secret-toggle")) {
+      button.dispatchEvent(new Event("mask-secret"));
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) maskSecrets();
+  });
+  window.addEventListener("hashchange", () => maskSecrets());
+  function secretField(parent, alert, identifier) {
+    const row = node("div", undefined, "alert-detail-field");
+    row.append(node("span", "Masked value", "alert-detail-label"));
+    const button = node("button", identifier.mask, "alert-detail-value alert-secret-toggle");
+    button.type = "button";
+    button.disabled = identifier.reveal_available !== true;
+    button.title = button.disabled ? "Original value unavailable in this recorder session" : "Reveal captured secret";
+    button.setAttribute("aria-label", "Reveal captured secret");
+    button.setAttribute("aria-pressed", "false");
+    const status = node("p", button.disabled ? "Original value unavailable in this recorder session." : "", "alert-secret-status");
+    status.setAttribute("role", "status");
+    let generation = 0;
+    let timeout;
+    function mask() {
+      generation++;
+      clearTimeout(timeout);
+      button.textContent = identifier.mask;
+      button.setAttribute("aria-pressed", "false");
+      button.setAttribute("aria-label", "Reveal captured secret");
+      if (identifier.reveal_available === true) {
+        button.disabled = false;
+        button.title = "Reveal captured secret";
+      }
+    }
+    button.addEventListener("mask-secret", mask);
+    button.addEventListener("click", async () => {
+      if (button.getAttribute("aria-pressed") === "true") {mask(); return;}
+      const current = ++generation;
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        const result = await api(`/api/events/${alert.event_id}/secrets/${encodeURIComponent(identifier.reveal_id)}/reveal`, {method: "POST"});
+        if (current !== generation || !button.isConnected || document.hidden) return;
+        if (typeof result.value !== "string") throw new Error("Original value unavailable.");
+        button.textContent = result.value;
+        button.title = "Hide captured secret";
+        button.setAttribute("aria-label", "Hide captured secret");
+        button.setAttribute("aria-pressed", "true");
+        timeout = setTimeout(mask, 30000);
+      } catch {
+        if (current === generation) status.textContent = "Original value unavailable; it may have expired from this recorder session.";
+      } finally {
+        if (current === generation) button.disabled = false;
+      }
+    });
+    row.append(button);
+    parent.append(row, status);
+  }
   async function loadEvidence(alert, container) {
     container.replaceChildren(node("p", "Loading recorded evidence..."));
     try {
@@ -58,7 +115,9 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         }
         for (const identifier of retained) {
           detailField(captured, "Likely provider", identifier.provider);
-          detailField(captured, "Masked value", identifier.mask);
+          secretField(captured, alert, identifier);
+          if (typeof identifier.location === "string") detailField(captured, "Field", identifier.location);
+          if (typeof identifier.context === "string") detailField(captured, "Context", identifier.context);
           if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
             detailField(captured, "SHA-256", identifier.fingerprint, true);
           }
@@ -139,6 +198,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const recorded = node("div", undefined, "alert-recorded-evidence");
         let loaded = false;
         identity.addEventListener("toggle", () => {
+          if (!identity.open) maskSecrets(recorded);
           if (identity.open && !loaded) {loaded = true; loadEvidence(alert, recorded);}
         });
         const collapse = node("button", "Collapse details", "button secondary");

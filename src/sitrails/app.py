@@ -869,6 +869,16 @@ def create_app(
         except LookupError:
             raise HTTPException(404, "Event not found") from None
 
+    @app.post("/api/events/{event_id}/secrets/{identity}/reveal")
+    async def reveal_secret(event_id: UUID, identity: UUID) -> Response:
+        try:
+            value = await anyio.to_thread.run_sync(partial(store.reveal_secret, event_id, identity))
+        except LookupError:
+            raise HTTPException(
+                410, "Original value is unavailable; only current-session secrets can be revealed",
+            ) from None
+        return JSONResponse({"value": value}, headers={"cache-control": "no-store"})
+
     @app.get("/api/events/{event_id}")
     async def event_by_id(event_id: UUID) -> JsonValue:
         try:

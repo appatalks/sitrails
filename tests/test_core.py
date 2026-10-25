@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -164,6 +164,8 @@ def test_provider_credential_redaction_and_provenance(credential, provider):
         "provider": provider,
         "mask": credential[:4] + "...[REDACTED]..." + credential[-4:],
         "fingerprint": hashlib.sha256(credential.encode()).hexdigest(),
+        "location": "$",
+        "context": "use '[REDACTED]' now",
     }]
     assert sanitize(credential).identifiers == []
 
@@ -223,8 +225,13 @@ def test_provider_credentials_are_not_persisted(settings, credential, provider):
         "reasoning_content": credential,
     })
     assert saved.redactions == {"credential_format": 5, "reasoning_omitted": 1}
-    assert saved.attributes["context_identifiers"] == sanitize(
-        credential, identify=True,
+    identifiers = saved.attributes["context_identifiers"]
+    assert UUID(identifiers[0]["reveal_id"])
+    assert [
+        {key: value for key, value in item.items() if key != "reveal_id"}
+        for item in identifiers
+    ] == sanitize(
+        {"content": credential}, identify=True,
     ).identifiers
     reopened = Store(settings.home)
     assert credential not in json.dumps(reopened.export(saved.trail_id))

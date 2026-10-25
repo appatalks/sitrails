@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -50,7 +52,7 @@ PATTERNS = [
 ASSIGNMENT = re.compile(
     r"(?P<prefix>\b[\w.-]*(?:password|passwd|secret|token|api_?key|"
     r"authorization|cookie|private_?key)[\w.-]*[ \t]*[:=][ \t]*)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)",
+    r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)",
     re.I,
 )
 
@@ -71,16 +73,22 @@ class Sanitized:
 
 def sanitize(
     value: JsonValue, *, omit_reasoning: bool = True, identify: bool = False,
+    on_secret: Callable[[str, str], None] | None = None,
 ) -> Sanitized:
     counts: Counter[str] = Counter()
     identifiers: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
 
-    def identify_match(category: str, matched: str) -> None:
+    def identify_match(category: str, matched: str, location: str) -> None:
         if not identify or category == "reasoning_omitted" or len(identifiers) >= 16:
             return
+        if matched == MARKER or (category, matched) in seen:
+            return
+        seen.add((category, matched))
         provider = {
             "private_key": "Private key", "jwt": "JWT (issuer not verified)",
             "authorization": "HTTP authorization (provider unknown)",
+            "secret_assignment": "Secret assignment (provider unknown)",
         }.get(category, "API key (provider unknown)")
         if category == "credential_format":
             for prefix, label in (
@@ -106,29 +114,43 @@ def sanitize(
             if scheme.casefold() == "basic":
                 provider = "HTTP Basic authorization"
                 value = ""
-        identifier = {"provider": provider, "mask": MARKER}
+        identifier = {"provider": provider, "mask": MARKER, "location": location}
         if len(value) >= 16:
             identifier["fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
             if category == "credential_format":
                 identifier["mask"] = value[:4] + "..." + MARKER + "..." + value[-4:]
-        if identifier not in identifiers:
-            identifiers.append(identifier)
+        if on_secret is not None and len(matched.encode()) <= 4096:
+            identifier["reveal_id"] = str(uuid4())
+            on_secret(identifier["reveal_id"], matched)
+        identifiers.append(identifier)
 
-    def text(raw: str) -> str:
+    def text(raw: str, location: str = "$") -> str:
+        first_identifier = len(identifiers)
         for category, pattern in PATTERNS:
             if category == "reasoning_omitted" and not omit_reasoning:
                 continue
             def replace_match(match: re.Match[str], match_category: str = category) -> str:
-                identify_match(match_category, match.group())
+                identify_match(match_category, match.group(), location)
                 return MARKER
 
             raw, count = pattern.subn(replace_match, raw)
             counts[category] += count
-        raw, count = ASSIGNMENT.subn(lambda m: m.group("prefix") + MARKER, raw)
+        def replace_assignment(match: re.Match[str]) -> str:
+            assigned = match.group("value")
+            if assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
+                assigned = assigned[1:-1]
+            identify_match("secret_assignment", assigned, location)
+            return match.group("prefix") + MARKER
+
+        raw, count = ASSIGNMENT.subn(replace_assignment, raw)
         counts["secret_assignment"] += count
+        marker = raw.find(MARKER)
+        excerpt = raw[max(0, marker - 80):max(0, marker - 80) + 240]
+        for identifier in identifiers[first_identifier:]:
+            identifier["context"] = excerpt
         return raw
 
-    def walk(item: JsonValue, depth: int = 0) -> JsonValue:
+    def walk(item: JsonValue, depth: int = 0, location: str = "$") -> JsonValue:
         if depth > 64:
             raise ValueError("Payload nesting exceeds 64 levels")
         if isinstance(item, dict):
@@ -140,23 +162,27 @@ def sanitize(
                     continue
                 clean_key = text(key)
                 metric = normalized in SAFE_METRICS and isinstance(child, (int, float))
+                child_location = f"{location}.{clean_key}"[:512]
                 if SENSITIVE.search(normalized) and not metric:
-                    walk(child, depth + 1)
+                    walk(child, depth + 1, child_location)
                     result[clean_key] = MARKER
                     counts["sensitive_field"] += 1
                 else:
-                    result[clean_key] = walk(child, depth + 1)
+                    result[clean_key] = walk(child, depth + 1, child_location)
             return result
         if isinstance(item, list):
-            return [walk(child, depth + 1) for child in item]
+                return [walk(child, depth + 1, f"{location}[{index}]")
+                    for index, child in enumerate(item)]
         if isinstance(item, str):
             if item.lstrip().startswith(("{", "[")):
                 try:
                     nested = parse_json(item)
                 except (ValueError, RecursionError):
-                    return text(item)
-                return json.dumps(walk(nested, depth + 1), ensure_ascii=True, separators=(",", ":"))
-            return text(item)
+                    return text(item, location)
+                return json.dumps(
+                    walk(nested, depth + 1, location), ensure_ascii=True, separators=(",", ":"),
+                )
+            return text(item, location)
         return item
 
     clean = walk(value)

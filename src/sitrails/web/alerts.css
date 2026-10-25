@@ -59,6 +59,10 @@ html[data-theme=dark] .alert-detail-fields, html[data-theme=dark] .alert-recorde
 .alert-detail-field { display: grid; grid-template-columns: 80px minmax(0, 1fr) 32px; gap: 8px; align-items: center; margin: 8px 0; }
 .alert-detail-label { font-size: 11px; }
 .alert-detail-value { grid-column: 2 / -1; font-size: 12px; overflow-wrap: anywhere; }
+.alert-secret-toggle { min-width: 0; max-width: 100%; padding: 4px 0; border: 0; border-radius: 0; background: transparent; color: inherit; text-align: left; white-space: pre-wrap; font-family: ui-monospace, monospace; cursor: pointer; text-decoration: underline; }
+.alert-secret-toggle:disabled { cursor: default; text-decoration: none; opacity: 0.75; }
+.alert-secret-toggle[aria-pressed=true] { user-select: text; }
+.alert-secret-status { color: var(--muted); }
 .alert-detail-field textarea { width: 100%; min-width: 0; padding: 8px; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 4px; font: 11px/1.5 ui-monospace, monospace; resize: none; overflow-wrap: anywhere; }
 .alert-copy { position: relative; width: 32px; height: 32px; padding: 0; }
 .alert-copy::before, .alert-copy::after { content: ""; position: absolute; top: 7px; left: 8px; width: 10px; height: 12px; border: 1px solid currentColor; border-radius: 1px; }
