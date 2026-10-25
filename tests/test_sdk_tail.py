@@ -251,8 +251,17 @@ def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, conte
     if content:
         assert payload["input"] == "Hello [REDACTED]"
         assert "I will call a tool" in payload["response"]
+        assert payload["tools"] == [{
+            "call_id": "call-1", "name": "read_file", "status": "ok",
+            "timestamp_precision": "event",
+            "started_at": "2026-10-04T17:00:04+00:00",
+            "completed_at": "2026-10-04T17:00:05+00:00", "duration_ms": 1000.0,
+            "arguments": {"path": "auth.py"},
+            "result": {"content": "reported tool output"}, "error": None,
+        }]
     else:
         assert "input" not in payload and "response" not in payload
+        assert "tools" not in payload
     assert CANARY not in json.dumps(session)
     before = glass.snapshot()
     recorder.scan()
@@ -272,6 +281,32 @@ def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, conte
     if content:
         assert updated["items"][-1]["payload"]["input"] == "Fast follow-up"
         assert updated["items"][-1]["payload"]["response"] == "Finished quickly"
+
+
+def test_sdk_tool_context_survives_separate_start_and_completion_batches(settings, sdk):
+    path = sdk / "events.jsonl"
+    records = sdk_records()
+    records[4]["data"]["arguments"]["api_key"] = CANARY
+    records[5]["data"]["result"]["api_key"] = CANARY
+    write_log(path, records[:5])
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    recorder.scan()
+    started = glass.snapshot()["sessions"][0]["items"][-1]["payload"]["tools"][0]
+    assert started["status"] == "active"
+    assert started["arguments"] == {"path": "auth.py", "api_key": "[REDACTED]"}
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[5:]))
+    recorder.scan()
+    completed = glass.snapshot()["sessions"][0]["items"][-1]["payload"]["tools"][0]
+    assert completed["status"] == "ok"
+    assert completed["started_at"] == started["started_at"]
+    assert completed["duration_ms"] == 1000.0
+    assert completed["arguments"] == {"path": "auth.py", "api_key": "[REDACTED]"}
+    assert completed["result"] == {
+        "content": "reported tool output", "api_key": "[REDACTED]",
+    }
+    assert CANARY not in json.dumps(glass.snapshot())
 
 
 def test_live_sdk_preview_survives_bounded_batches_and_restart(settings, sdk, monkeypatch):

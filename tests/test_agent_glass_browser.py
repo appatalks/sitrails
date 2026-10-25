@@ -7,8 +7,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from network import serve
+from test_copilot import CANARY, native_document, native_request, sdk_records, write_log
 
 from sitrails.app import create_app
+from sitrails.copilot import CopilotAdapter
 from sitrails.models import Actor, Event, Source
 
 
@@ -75,6 +77,99 @@ def trace(number: int, window_number: int | None = None) -> dict:
             }
         ]
     }
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_agent_glass_tool_metadata_and_safe_exports(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    native = native_request(0)
+    native["response"] = [{
+        "kind": "toolInvocationSerialized", "toolId": "read_file",
+        "toolCallId": "native-call", "isComplete": True,
+        "pastTenseMessage": "Read auth.py",
+        "toolSpecificData": {
+            "filePath": "auth.py", "startLine": 1, "endLine": 80, "api_key": CANARY,
+        },
+        "resultDetails": "<img src=x onerror=alert('unsafe')>" + "x" * 180,
+    }]
+    native_path = tmp_path / "native.jsonl"
+    sdk_path = tmp_path / "events.jsonl"
+    write_log(native_path, [{"kind": 0, "v": native_document([native])}])
+    write_log(sdk_path, sdk_records())
+    configured = replace(
+        settings, proxy_enabled=True, otel_enabled=False, copilot_auto_discover=False,
+        eva_enabled=False, lmstudio_enabled=False,
+    )
+
+    def create_for_port(port):
+        app = create_app(replace(configured, port=port))
+        adapter = CopilotAdapter(tmp_path, True, settings.max_body_bytes)
+        for path in (native_path, sdk_path):
+            batch, _ = adapter.load(path)
+            app.state.agent_glass.sync_copilot(batch)
+        event = Event(
+            trail_id=uuid4(), kind="model.request", subject="Model tool request",
+            source=Source(type="openai_proxy", name="Proxy fixture", instance="local"),
+            actor=Actor(type="model", name="fixture"), attributes={"agent": "Model request"},
+        )
+        app.state.agent_glass.start(
+            event, {"messages": [{"role": "user", "content": "Run checks"}]},
+        )
+        app.state.agent_glass.delta(event.event_id, {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "proxy-call", "function": {
+                "name": "run_checks", "arguments": '{"command":"pytest -q"}',
+            },
+        }]}}]})
+        return app
+
+    with serve(create_for_port) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 1000})
+            page.goto(base + "/#agent-glass")
+            expect(page.locator(".glass-tools")).to_have_count(3)
+            native_tools = page.locator(".glass-tools").filter(has_text="native-call")
+            expect(native_tools).to_contain_text("Reported:")
+            expect(native_tools).to_contain_text("session snapshot; execution time unavailable")
+            expect(native_tools).to_contain_text('"filePath": "auth.py"')
+            expect(native_tools).to_contain_text('"endLine": 80')
+            expect(native_tools).to_contain_text("Result: <img")
+            expect(native_tools.locator("img")).to_have_count(0)
+            expect(native_tools).to_contain_text("[REDACTED]")
+            sdk_tools = page.locator(".glass-tools").filter(has_text="Started:")
+            expect(sdk_tools).to_contain_text("Started: 2026-10-04T17:00:04+00:00")
+            expect(sdk_tools).to_contain_text("Completed: 2026-10-04T17:00:05+00:00")
+            expect(sdk_tools).to_contain_text("Duration: 1000 ms")
+            expect(sdk_tools).to_contain_text('"path": "auth.py"')
+            expect(sdk_tools).to_contain_text("reported tool output")
+            proxy_tools = page.locator(".glass-tools").filter(has_text="proxy-call")
+            expect(proxy_tools).to_contain_text("run_checks [requested]")
+            expect(proxy_tools).to_contain_text("model response; execution not confirmed")
+            expect(proxy_tools).to_contain_text("pytest -q")
+            assert CANARY not in page.locator("#glass-grid").inner_text()
+            assert page.locator("#glass-grid").evaluate(
+                "grid => grid.scrollWidth <= grid.clientWidth"
+            )
+            assert native_tools.evaluate("node => node.scrollWidth <= node.clientWidth")
+            page.screenshot(path=str(tmp_path / f"agent-glass-tools-{width}.png"), full_page=True)
+            pane = native_tools.locator("xpath=ancestor::*[contains(@class, 'glass-pane')]")
+            session_id = pane.get_attribute("data-session-id")
+            exported = page.request.get(f"{base}/api/agent-glass/{session_id}/log")
+            assert exported.status == 200
+            records = [json.loads(line) for line in exported.text().splitlines()]
+            captured = next(
+                item["payload"]["tools"][0] for item in records
+                if item.get("kind") == "copilot_snapshot"
+            )
+            assert captured["timestamp_precision"] == "session_snapshot"
+            assert captured["call_id"] == "native-call"
+            assert captured["details"]["toolSpecificData"]["filePath"] == "auth.py"
+            assert CANARY not in exported.text()
+        finally:
+            browser.close()
 
 
 def test_agent_glass_keeps_terminals_and_pages_pinned_during_updates(settings, request):

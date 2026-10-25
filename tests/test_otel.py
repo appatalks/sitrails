@@ -383,11 +383,30 @@ async def test_otlp_tool_definitions_capture_shape_redaction_and_dedup(settings,
 
 
 async def test_otlp_without_tool_definitions_does_not_declare_tools(settings):
+    from datetime import datetime
+
     app = create_app(replace(settings, otel_enabled=True))
     assert (await post_traces(app, json.dumps(trace_request()).encode())).status_code == 200
     exported = app.state.store.export(UUID(hex=TRACE_ID))
     assert not any(event["kind"] == "tool.declared" for event in exported["events"])
     assert any(event["kind"] == "tool.completed" for event in exported["events"])
+    completed = next(event for event in exported["events"] if event["kind"] == "tool.completed")
+    glass = app.state.agent_glass.snapshot()
+    tool = next(
+        tool
+        for session in glass["sessions"]
+        for item in session["items"]
+        for tool in item["payload"].get("tools", [])
+    )
+    assert tool["call_id"] == completed["span_id"]
+    assert datetime.fromisoformat(tool["completed_at"]) == datetime.fromisoformat(
+        completed["timestamp"]
+    )
+    assert tool["timestamp_precision"] == "span"
+    assert tool["duration_ms"] == completed["duration_ms"]
+    assert tool["started_at"] < tool["completed_at"]
+    assert tool["details"]
+    assert CANARY not in json.dumps(tool)
 
 
 @pytest.mark.asyncio

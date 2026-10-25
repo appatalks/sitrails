@@ -263,6 +263,7 @@ def test_in_progress_native_updates_reach_trails_and_agent_glass(settings, nativ
             "toolCallId": "call-1",
             "isComplete": False,
             "invocationMessage": "Reading auth.py",
+            "toolSpecificData": {"filePath": "auth.py", "startLine": 1, "endLine": 80},
         },
     ]
     write_log(path, [{"kind": 0, "v": native_document([request])}])
@@ -270,8 +271,18 @@ def test_in_progress_native_updates_reach_trails_and_agent_glass(settings, nativ
     update = glass.snapshot(first["cursor"])
     payload = update["sessions"][0]["items"][0]["payload"]
     assert payload["response"] == "Partial response"
+    updated_batch, _ = collector.adapter.load(path)
+    reported = next(event for event, _ in updated_batch.events if event.kind == "tool.reported")
     assert payload["tools"] == [
-        {"name": "read_file", "status": "active", "message": "Reading auth.py"}
+        {
+            "name": "read_file", "status": "active", "message": "Reading auth.py",
+            "timestamp": reported.timestamp.isoformat(),
+            "timestamp_precision": "session_snapshot", "call_id": "call-1",
+            "details": {
+                "invocationMessage": "Reading auth.py",
+                "toolSpecificData": {"filePath": "auth.py", "startLine": 1, "endLine": 80},
+            },
+        }
     ]
 
     request["response"][1]["isComplete"] = True
