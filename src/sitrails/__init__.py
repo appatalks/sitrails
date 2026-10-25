@@ -1,3 +1,3 @@
 """Local-first evidence capture for AI systems."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
