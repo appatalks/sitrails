@@ -12,6 +12,48 @@ from sitrails.models import Actor, Event, Source, now
 from sitrails.storage import Store
 
 
+@pytest.mark.parametrize("width", [1540, 390])
+def test_audit_retention_banner_and_period_settings(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.goto(base + "/#monitoring")
+                banner = page.locator("#audit-retention-banner")
+                expect(banner).to_be_visible()
+                expect(banner).to_contain_text("Monitoring usage are not retained")
+                page.screenshot(path=f"/tmp/sitrails-retention-monitoring-{width}.png")
+                banner.get_by_role("link", name="Recording settings").click()
+                expect(page.locator("#settings-section")).to_be_visible()
+                period = page.locator("#setting-retention")
+                expect(period).to_have_value("0")
+                assert period.locator("option").evaluate_all(
+                    "options => options.map(option => option.value)"
+                ) == ["0", "1", "3", "7", "14", "30", "90"]
+                period.select_option("7")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                expect(banner).to_be_visible()
+                page.reload()
+                expect(period).to_have_value("7")
+                page.screenshot(path=f"/tmp/sitrails-retention-settings-{width}.png")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.locator("#setting-audit-trails").check()
+                page.locator("#settings-save").click()
+                expect(banner).to_be_hidden()
+                assert not errors
+            finally:
+                browser.close()
+
+
 def test_fixed_workspace_focus_columns_and_settings(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

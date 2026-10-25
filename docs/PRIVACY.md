@@ -39,11 +39,24 @@ Source cursor/correlation metadata may remain for ingestion. Native Copilot work
 requests and resume state use bounded memory-only storage in this mode (64 MiB per
 native tailer); oversized or unsupported sources can still leave coverage gaps.
 The live Agent Glass view can continue displaying sanitized activity in memory.
+An "Audit trails off" banner remains visible while routine retention is disabled;
+Monitoring cannot accumulate routine usage in this mode.
 Re-enabling audit retention starts a new retention boundary instead of backfilling
 benign source history suppressed during the off period. Payload-capture and source
 privacy restrictions are unchanged; metadata-only capture does not recover or
 inspect omitted content. Detection is best-effort, not proof that all threats were
 observed. This setting applies immediately after saving and requires idle proxy calls.
+
+**Settings > Recording > Log retention** defaults to **Unlimited**. Select 1, 3,
+7, 14, 30, or 90 days to automatically delete whole inactive Trails whose last
+activity is older than the selected period. Active Trails are preserved. Expiry
+also deletes the Trail's alerts, relationships, and payload objects not shared
+with retained events. This applies to existing evidence even with audit retention
+off. Cleanup runs at startup, every minute, and immediately after saving settings.
+Deletion is permanent; increasing the period later cannot restore expired evidence.
+Original source files, exports, S3 copies, and live Agent Glass memory are not
+purged by this policy. Source checkpoints and correlation state may remain for
+ingestion; this is logical deletion, not a secure disk erasure guarantee.
 
 The filter removes sensitive structured fields (passwords, keys, credentials,
 tokens, authorization, cookies), PEM private keys, known API/token formats,

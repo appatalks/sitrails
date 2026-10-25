@@ -21,6 +21,88 @@ def evidence():
     )
 
 
+def test_retention_expires_inactive_trails_and_unshared_payloads(settings):
+    store = Store(settings.home)
+    anchor = now()
+    old = evidence().model_copy(update={"timestamp": anchor - timedelta(days=8)})
+    recent = evidence().model_copy(update={"timestamp": anchor - timedelta(days=2)})
+    active = evidence().model_copy(update={"timestamp": old.timestamp})
+    for event in (old, recent, active):
+        store.import_session(TrailImport(
+            event.trail_id, [(event, {"content": "shared synthetic payload"})], [],
+            "active" if event == active else "ok", 1, "fixture",
+            event.timestamp, event.timestamp,
+        ))
+    unique = evidence().model_copy(update={"timestamp": old.timestamp})
+    store.import_session(TrailImport(
+        unique.trail_id, [(unique, {"content": "expired synthetic payload"})], [],
+        "ok", 1, "fixture", unique.timestamp, unique.timestamp,
+    ))
+    store.save_preferences({"retention_days": 7})
+    assert store.expire_evidence(anchor)["trails"] == 2
+    assert store.trails()["total"] == 2
+    assert store.trail(recent.trail_id)
+    assert store.trail(active.trail_id)
+    assert len(list(store.objects.path.iterdir())) == 1
+    assert store.preferences() == {"retention_days": 7}
+    assert store.expire_evidence(anchor)["trails"] == 0
+    assert store.import_session(TrailImport(
+        old.trail_id, [(old, {"content": "shared synthetic payload"})], [],
+        "ok", 1, "fixture", old.timestamp, old.timestamp,
+    )) == 0
+
+
+@pytest.mark.parametrize("days", [0, 1, 3, 7, 14, 30, 90])
+def test_retention_period_preferences(days):
+    from sitrails.models import UserPreferences
+
+    assert UserPreferences(retention_days=days).retention_days == days
+    with pytest.raises(ValueError):
+        UserPreferences(retention_days=2)
+
+
+def test_retention_unlimited_and_exact_cutoff(settings):
+    store = Store(settings.home)
+    anchor = now()
+    for age in (7, 8):
+        event = evidence().model_copy(update={"timestamp": anchor - timedelta(days=age)})
+        store.import_session(TrailImport(
+            event.trail_id, [(event, None)], [], "ok", 1, "fixture",
+            event.timestamp, event.timestamp,
+        ))
+    assert store.expire_evidence(anchor)["trails"] == 0
+    store.save_preferences({"retention_days": 7, "audit_trails_enabled": False})
+    assert store.expire_evidence(anchor)["trails"] == 1
+    assert store.trails()["total"] == 1
+
+
+async def test_retention_settings_apply_immediately_and_survive_restart(client):
+    http, app = client
+    store = app.state.store
+    event = evidence().model_copy(update={"timestamp": now() - timedelta(days=8)})
+    store.import_session(TrailImport(
+        event.trail_id, [(event, {"content": "expire via settings"})], [], "ok", 1,
+        "fixture", event.timestamp, event.timestamp,
+    ))
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    assert preferences["retention_days"] == 0
+    invalid = await http.put("/api/settings", json={**preferences, "retention_days": 2})
+    assert invalid.status_code == 422
+    assert store.trails()["total"] == 1
+    response = await http.put("/api/settings", json={**preferences, "retention_days": 7})
+    assert response.status_code == 200
+    assert response.json()["preferences"]["retention_days"] == 7
+    assert store.trails()["total"] == 0
+    assert Store(store.home).retention_days() == 7
+    response = await http.put("/api/settings", json=preferences | {"theme": "dark"})
+    assert response.status_code == 200
+    legacy = dict(response.json()["preferences"])
+    legacy.pop("retention_days")
+    await http.put("/api/settings", json=legacy | {"retention_days": 3})
+    response = await http.put("/api/settings", json=legacy)
+    assert response.json()["preferences"]["retention_days"] == 3
+
+
 def test_purge_frees_evidence_preserves_preferences_and_sets_fresh_epoch(settings):
     store = Store(settings.home)
     preferences = {"capture_content": False, "vscode_usage_enabled": True}

@@ -155,6 +155,7 @@ async function refreshStatus() {
   $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
   $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
+  $("audit-retention-banner").hidden = status.audit_trails_enabled !== false;
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
   $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
   $("capture-source").textContent = active.join(" + ") || "Waiting / paused";
@@ -486,6 +487,7 @@ async function showSettings() {
     $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
+  $("setting-retention").value = preferences.retention_days ?? 0;
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
   $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
@@ -581,6 +583,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     audit_trails_enabled: $("setting-audit-trails").checked,
+    retention_days: Number($("setting-retention").value),
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
     vscode_usage_enabled: $("setting-vscode-usage").checked,
     capture_copilot_reasoning: $("setting-copilot-reasoning").checked,

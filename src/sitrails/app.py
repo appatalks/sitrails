@@ -205,9 +205,15 @@ def create_app(
         else None
     )
     vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
+    retention_checked = 0.0
 
     async def scan() -> None:
+        nonlocal retention_checked
         async with collector_lock:
+            current = asyncio.get_running_loop().time()
+            if current - retention_checked >= 60:
+                await anyio.to_thread.run_sync(store.expire_evidence)
+                retention_checked = current
             if collector is not None:
                 await anyio.to_thread.run_sync(collector.scan)
             if vscode_usage is not None:
@@ -641,6 +647,8 @@ def create_app(
                 desired = desired.model_copy(update={
                     "audit_trails_enabled": preferences.audit_trails_enabled,
                 })
+            if "retention_days" not in desired.model_fields_set:
+                desired = desired.model_copy(update={"retention_days": preferences.retention_days})
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"
@@ -738,6 +746,7 @@ def create_app(
                     app.state.lmstudio = lmstudio
                     app.state.vscode_usage = vscode_usage
                 preferences = desired
+                await anyio.to_thread.run_sync(store.expire_evidence)
             finally:
                 recorder.configuration_transition = False
         return settings_response()

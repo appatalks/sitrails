@@ -13,7 +13,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
 from threading import RLock
@@ -373,6 +373,69 @@ class Store:
         if self._lock:
             self._lock.close()
             self._lock = None
+
+    def retention_days(self) -> int:
+        preferences = self.preferences()
+        days = preferences.get("retention_days", 0) if isinstance(preferences, dict) else 0
+        return days if type(days) is int and days in {0, 1, 3, 7, 14, 30, 90} else 0
+
+    def expire_evidence(self, anchor: datetime | None = None) -> dict[str, int]:
+        days = self.retention_days()
+        counts = {"trails": 0, "events": 0, "objects": 0}
+        if not days:
+            return counts
+        cutoff = ((anchor or now()) - timedelta(days=days)).isoformat()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TEMP TABLE expired_trails AS SELECT trail_id FROM trails "
+                "WHERE last_activity<? AND active_count=0 AND status!='active'", (cutoff,),
+            )
+            counts["trails"] = db.execute("SELECT count(*) FROM expired_trails").fetchone()[0]
+            if not counts["trails"]:
+                return counts
+            db.execute(
+                "CREATE TEMP TABLE expired_events AS SELECT event_id,envelope FROM events "
+                "WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
+            )
+            counts["events"] = db.execute("SELECT count(*) FROM expired_events").fetchone()[0]
+            objects = db.execute(
+                "SELECT DISTINCT json_extract(envelope,'$.payload_ref') digest "
+                "FROM expired_events WHERE json_extract(envelope,'$.payload_ref') IS NOT NULL"
+            ).fetchall()
+            db.execute(
+                "UPDATE trails SET title_event_id=NULL,title=NULL,title_timestamp=NULL,"
+                "title_kind=NULL WHERE title_event_id IN (SELECT event_id FROM expired_events)"
+            )
+            db.execute(
+                "DELETE FROM relationships WHERE source_event_id IN "
+                "(SELECT event_id FROM expired_events) OR target_event_id IN "
+                "(SELECT event_id FROM expired_events)"
+            )
+            db.execute(
+                "DELETE FROM sdk_records WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
+            )
+            db.execute(
+                "UPDATE sdk_records SET event_id=NULL "
+                "WHERE event_id IN (SELECT event_id FROM expired_events)"
+            )
+            db.execute("DELETE FROM events WHERE event_id IN (SELECT event_id FROM expired_events)")
+            db.execute("DELETE FROM trails WHERE trail_id IN (SELECT trail_id FROM expired_trails)")
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for row in objects:
+                digest = row["digest"]
+                if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+                    continue
+                if db.execute(
+                    "SELECT 1 FROM events WHERE json_extract(envelope,'$.payload_ref')=? LIMIT 1",
+                    (digest,),
+                ).fetchone() is None:
+                    path = self.objects.path / digest
+                    if path.is_file() and not path.is_symlink():
+                        path.unlink()
+                        counts["objects"] += 1
+        return counts
 
     def purge_evidence(self) -> dict[str, int]:
         if self._lock is not None:
@@ -902,8 +965,9 @@ class Store:
     ) -> Event:
         if not self._should_record(event, payload):
             return self._sanitize_event(event, payload)[0]
-        clean = self._prepare(event, payload)
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clean = self._prepare(event, payload)
             self._trail(db, clean)
             if clean.kind == "capture.payload":
                 target = self._evidence_target(clean)
@@ -1078,6 +1142,18 @@ class Store:
             raise ValueError("Session import exceeds the 10000-event limit")
         if any(event.trail_id != batch.trail_id for event, _ in batch.events):
             raise ValueError("Imported events must belong to their session Trail")
+        days = self.retention_days()
+        if days and batch.status != "active" and batch.last_activity < now() - timedelta(days=days):
+            with self.connection() as db:
+                retained_trail = db.execute(
+                    "SELECT 1 FROM trails WHERE trail_id=? AND "
+                    "(status='active' OR last_activity>=?)",
+                    (str(batch.trail_id), (now() - timedelta(days=days)).isoformat()),
+                ).fetchone()
+                if retained_trail is None:
+                    if checkpoint is not None:
+                        self._checkpoint(db, checkpoint)
+                    return 0
         if not self.audit_trails_enabled or self.audit_resume_after is not None:
             retained = [
                 (event, payload) for event, payload in batch.events
@@ -1147,6 +1223,7 @@ class Store:
             raise ValueError("Imported events must belong to their session Trail")
         inserted = 0
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             ids = [str(event.event_id) for event, _ in batch.events]
             existing: list[sqlite3.Row] = []
             for offset in range(0, len(ids), 500):
@@ -1455,8 +1532,9 @@ class Store:
     def begin(self, event: Event, payload: JsonValue) -> None:
         if not self._should_record(event, payload):
             return
-        clean = self._prepare(event, payload)
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clean = self._prepare(event, payload)
             self._trail(db, clean)
             self._insert(db, clean)
             db.execute(
@@ -1475,19 +1553,20 @@ class Store:
         if not self.audit_trails_enabled:
             self._finish_threat_request(events, relations, status)
             return
-        clean = [self._prepare(event, payload) for event, payload in events]
-        if not clean:
+        if not events:
             raise ValueError("Finishing a request requires a terminal event")
-        trail = str(clean[0].trail_id)
-        if any(str(event.trail_id) != trail for event in clean):
+        trail = str(events[0][0].trail_id)
+        if any(str(event.trail_id) != trail for event, _ in events):
             raise ValueError("Terminal events must belong to the same Trail")
-        stamp = clean[0].timestamp.isoformat()
+        stamp = events[0][0].timestamp.isoformat()
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT active_count FROM trails WHERE trail_id=?", (trail,)
             ).fetchone()
             if row is None or row["active_count"] < 1:
                 raise ValueError("Cannot finish a request that is not active")
+            clean = [self._prepare(event, payload) for event, payload in events]
             for event in clean:
                 self._insert(db, event)
             self._relationships(db, relations)
@@ -1514,12 +1593,13 @@ class Store:
         trail = events[0][0].trail_id
         if any(event.trail_id != trail for event, _ in events):
             raise ValueError("Terminal events must belong to the same Trail")
-        retained = [
-            self._prepare(event, payload) for event, payload in events
-            if self._should_record(event, payload)
-        ]
         stamp = events[0][0].timestamp.isoformat()
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            retained = [
+                self._prepare(event, payload) for event, payload in events
+                if self._should_record(event, payload)
+            ]
             recorded_request = any(
                 db.execute(
                     "SELECT 1 FROM events WHERE event_id=? AND kind='model.request'",
