@@ -146,9 +146,9 @@ macOS/Linux. Without tray dependencies, the app still opens the dashboard; insta
 `sitrails[tray]` to add the icon. Login startup stays opt-in and unchanged.
 
 In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
-tray; **Quit tray** leaves recording running. Active proxy calls block full
+tray. Active proxy calls block full
 shutdown until you retry after they finish. A failed shutdown leaves the tray
-available with a failure status. Neither action deletes evidence or disables
+available with a failure status. Quitting does not delete evidence or disable
 login startup.
 
 For an existing package installation, run `sitrails install-launcher`. From a

@@ -74,8 +74,7 @@ guarantee of safety or complete capture coverage.
 Choose **Open alerts** from the tray menu to review and acknowledge findings.
 The icon returns to green once no open alerts remain; other open findings keep
 their severity color. Resolved and suppressed alerts do not affect the color.
-**Quit tray** closes only the icon, not the recorder. **Quit Sitrails** cleanly
-stops the recorder and tray without deleting evidence. If model requests are
+**Quit Sitrails** cleanly stops the recorder and tray without deleting evidence. If model requests are
 active or shutdown fails, the tray stays open so you can retry. Quitting does
 not change your login-startup preferences.
 

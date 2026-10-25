@@ -94,7 +94,7 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
 
 
 @pytest.mark.parametrize("quit_mode", [
-    "tray", "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
+    "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
 ])
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform, tmp_path):
@@ -204,22 +204,22 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
             assert self.icon.getpixel((32, 10)) == (220, 38, 38, 255)
             self.menu.items[0].action()
             self.menu.items[1].action()
-            if quit_mode == "tray":
+            assert [item.text for item in self.menu.items if item is not Menu.SEPARATOR] == [
+                "Open alerts", "Open Sitrails", "Quit Sitrails",
+            ]
+            self.menu.items[3].action()
+            if quit_mode in {"busy-then-retry", "timeout-then-retry"}:
+                drain_ui()
+                assert not self.stopped
+                assert "quit failed" in self.title
                 self.menu.items[3].action()
-            else:
-                self.menu.items[4].action()
-                if quit_mode in {"busy-then-retry", "timeout-then-retry"}:
-                    drain_ui()
-                    assert not self.stopped
-                    assert "quit failed" in self.title
-                    self.menu.items[4].action()
 
         def stop(self):
             self.stopped = True
 
     backend = SimpleNamespace(
         Icon=Icon, Menu=Menu,
-        MenuItem=lambda text, action, **kwargs: SimpleNamespace(action=action),
+        MenuItem=lambda text, action, **kwargs: SimpleNamespace(text=text, action=action),
     )
     monkeypatch.setitem(sys.modules, "pystray", backend)
     monkeypatch.setattr("sitrails.tray.webbrowser.open", opened.append)
@@ -235,9 +235,7 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
         assert any(identity != main_thread for identity in dispatched_from)
     assert opened == ["http://127.0.0.1:8765/#alerts", "http://127.0.0.1:8765"]
     assert icons[0].stopped
-    assert len(shutdown_requests) == (
-        0 if quit_mode == "tray" else 2 if quit_mode.endswith("retry") else 1
-    )
+    assert len(shutdown_requests) == (2 if quit_mode.endswith("retry") else 1)
     assert not any(thread.name == "sitrails-tray" for thread in threading.enumerate())
 
 

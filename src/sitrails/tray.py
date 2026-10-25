@@ -145,7 +145,6 @@ def _run_tray(base: str) -> None:
             pystray.MenuItem("Open alerts", open_alerts, default=True),
             pystray.MenuItem("Open Sitrails", open_app),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit tray", quit_tray),
             pystray.MenuItem("Quit Sitrails", quit_sitrails),
         ),
     )
