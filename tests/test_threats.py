@@ -764,13 +764,19 @@ def test_session_secret_reveal_browser(settings, request, width):
                 page.on("request", lambda request: reveals.append(request.url)
                         if request.url.endswith("/reveal") else None)
                 page.goto(base + "/#alerts")
-                page.locator(".alert-details summary").click()
                 captured = page.locator(".alert-captured-secret")
                 reveal = captured.get_by_role("button", name="Reveal captured secret", exact=True)
                 expect(reveal).to_be_enabled()
                 expect(reveal).to_have_text("[REDACTED]")
-                expect(captured).to_contain_text("$.messages[0].content")
-                expect(captured).to_contain_text("Deploy staging Authorization: [REDACTED]")
+                assert captured.evaluate(
+                    "element => element.nextElementSibling.matches('details.alert-details')"
+                )
+                expect(captured).to_be_visible()
+                expect(page.locator(".alert-details")).not_to_have_attribute("open", "")
+                page.locator(".alert-details summary").click()
+                metadata = page.locator(".alert-secret-metadata")
+                expect(metadata).to_contain_text("$.messages[0].content")
+                expect(metadata).to_contain_text("Deploy staging Authorization: [REDACTED]")
                 expect(page.locator(".alert-payload")).to_contain_text('"capture": "threat_only"')
                 expect(page.locator("body")).not_to_contain_text(secret)
                 assert not reveals
@@ -800,7 +806,7 @@ def test_session_secret_reveal_browser(settings, request, width):
                 page.locator(".alert-details summary").click()
                 expect(reveal).to_be_disabled()
                 expect(captured).to_contain_text(
-                    "Original value unavailable in this recorder session"
+                    "recorder restarted or session cache expired"
                 )
                 assert not failures
             finally:
@@ -837,7 +843,7 @@ def test_secret_context_alert_browser(settings, request, width):
                 summary = page.locator(".alert-summary")
                 expect(summary).to_have_text(
                     "Secret pattern detected in model context. "
-                    "Review the captured secret in Alert details."
+                    "Review the captured secret below."
                 )
                 expect(summary).not_to_contain_text("SHA-256")
                 assert summary.evaluate(
@@ -857,13 +863,14 @@ def test_secret_context_alert_browser(settings, request, width):
                 captured = page.locator(".alert-captured-secret")
                 expect(captured).to_contain_text("Captured secret")
                 expect(captured).to_contain_text("sk-s...[REDACTED]...6789")
-                expect(captured.get_by_label("SHA-256", exact=True)).to_have_value(
+                metadata = page.locator(".alert-secret-metadata")
+                expect(metadata.get_by_label("SHA-256", exact=True)).to_have_value(
                     hashlib.sha256(secret.encode()).hexdigest()
                 )
-                assert captured.evaluate(
+                assert metadata.evaluate(
                     "element => element.previousElementSibling.textContent.startsWith('Evidence')"
                 )
-                assert captured.evaluate(
+                assert metadata.evaluate(
                     "element => element.nextElementSibling.textContent === "
                     "'Sanitized recorded payload'"
                 )

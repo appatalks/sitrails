@@ -48,10 +48,13 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     const button = node("button", identifier.mask, "alert-detail-value alert-secret-toggle");
     button.type = "button";
     button.disabled = identifier.reveal_available !== true;
-    button.title = button.disabled ? "Original value unavailable in this recorder session" : "Reveal captured secret";
+    const unavailable = identifier.reveal_id
+      ? "Original value unavailable: recorder restarted or session cache expired."
+      : "Original value unavailable: no session original was retained.";
+    button.title = button.disabled ? unavailable : "Reveal captured secret";
     button.setAttribute("aria-label", "Reveal captured secret");
     button.setAttribute("aria-pressed", "false");
-    const status = node("p", button.disabled ? "Original value unavailable in this recorder session." : "", "alert-secret-status");
+    const status = node("p", button.disabled ? unavailable : "", "alert-secret-status");
     status.setAttribute("role", "status");
     let generation = 0;
     let timeout;
@@ -90,6 +93,33 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     row.append(button);
     parent.append(row, status);
   }
+  function secretIdentifiers(descriptor, event) {
+    const identifiers = descriptor.context_identifiers ?? event?.attributes?.context_identifiers;
+    return Array.isArray(identifiers) ? identifiers.filter((item) =>
+      item && typeof item.provider === "string" && typeof item.mask === "string"
+    ).slice(0, 16) : [];
+  }
+  async function loadSecretPreview(alert, container) {
+    container.replaceChildren(node("p", "Loading secret identifiers..."));
+    try {
+      const descriptor = await api(`/api/events/${alert.event_id}/payload`);
+      container.replaceChildren(node("h4", "Captured secret"));
+      const retained = secretIdentifiers(descriptor);
+      if (!retained.length) {
+        container.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
+      }
+      for (const identifier of retained) {
+        detailField(container, "Likely provider", identifier.provider);
+        secretField(container, alert, identifier);
+      }
+    } catch {
+      container.replaceChildren(node("p", "Secret identifiers unavailable."));
+      const retry = node("button", "Retry loading identifiers", "button secondary");
+      retry.type = "button";
+      retry.addEventListener("click", () => loadSecretPreview(alert, container));
+      container.append(retry);
+    }
+  }
   async function loadEvidence(alert, container) {
     container.replaceChildren(node("p", "Loading recorded evidence..."));
     try {
@@ -104,18 +134,14 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       detailField(container, "Actor", event.actor.name);
       detailField(container, "Evidence", event.evidence.type);
       if (alert.rule_id === "secret-in-context") {
-        const captured = node("section", undefined, "alert-captured-secret");
-        captured.append(node("h4", "Captured secret"));
-        const identifiers = descriptor.context_identifiers ?? event.attributes?.context_identifiers;
-        const retained = Array.isArray(identifiers) ? identifiers.filter((item) =>
-          item && typeof item.provider === "string" && typeof item.mask === "string"
-        ).slice(0, 16) : [];
+        const captured = node("section", undefined, "alert-secret-metadata");
+        captured.append(node("h4", "Secret context"));
+        const retained = secretIdentifiers(descriptor, event);
         if (!retained.length) {
           captured.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
         }
         for (const identifier of retained) {
           detailField(captured, "Likely provider", identifier.provider);
-          secretField(captured, alert, identifier);
           if (typeof identifier.location === "string") detailField(captured, "Field", identifier.location);
           if (typeof identifier.context === "string") detailField(captured, "Context", identifier.context);
           if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
@@ -176,7 +202,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const heading = node("header");
         heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
         const summaries = {
-          "secret-in-context": "Secret pattern detected in model context. Review the captured secret in Alert details.",
+          "secret-in-context": "Secret pattern detected in model context. Review the captured secret below.",
           "secret-in-output": "Secret pattern detected in recorded model or tool output. Review the linked evidence.",
           "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
@@ -185,6 +211,11 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const summary = summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
         item.append(heading, node("p", summary.length > 160 ? `${summary.slice(0, 157)}...` : summary, "alert-summary"));
         item.append(node("p", `${formatTimestamp(alert.timestamp)} / ${alert.source} / ${alert.confidence} confidence / ${alert.status}`, "alert-meta"));
+        if (alert.rule_id === "secret-in-context") {
+          const preview = node("section", undefined, "alert-captured-secret");
+          item.append(preview);
+          loadSecretPreview(alert, preview);
+        }
         const identity = node("details", undefined, "alert-details");
         identity.open = previous?.item.querySelector("details").open || false;
         identity.append(node("summary", "Alert details"));
@@ -198,7 +229,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const recorded = node("div", undefined, "alert-recorded-evidence");
         let loaded = false;
         identity.addEventListener("toggle", () => {
-          if (!identity.open) maskSecrets(recorded);
+          if (!identity.open) maskSecrets(item);
           if (identity.open && !loaded) {loaded = true; loadEvidence(alert, recorded);}
         });
         const collapse = node("button", "Collapse details", "button secondary");
