@@ -562,13 +562,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "4":
+            if context_version is None or context_version["value"] != "5":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','4') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','5') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -594,7 +594,10 @@ class Store:
                         **target.attributes,
                         "context_identifiers": event.attributes["context_identifiers"],
                     }})
-                findings = detect_context_secrets(context_target, event.redactions)
+                redactions = Counter(context_target.redactions)
+                if event.event_id != context_target.event_id:
+                    redactions.update(event.redactions)
+                findings = detect_context_secrets(context_target, dict(redactions))
                 matches = []
                 if target.kind in {
                     "tool.declared", "tool.started", "tool.reported", "tool.completed"
@@ -631,12 +634,21 @@ class Store:
                          finding.title, finding.explanation, matched_target.timestamp.isoformat(),
                          matched_target.source.type),
                     )
-                    if finding.rule_id == "secret-in-context" and context_target.attributes.get(
-                        "context_identifiers"
-                    ):
+                    if finding.rule_id in {"secret-in-context", "secret-in-output"}:
+                        confidence_guard = (
+                            " AND CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 "
+                            "ELSE 1 END <= ?" if event.kind == "capture.payload" else ""
+                        )
+                        parameters: list[str | int] = [
+                            finding.severity, finding.confidence, finding.explanation, alert_id,
+                        ]
+                        if confidence_guard:
+                            parameters.append({"low": 1, "medium": 2, "high": 3}[
+                                finding.confidence
+                            ])
                         db.execute(
-                            "UPDATE threat_alerts SET explanation=? WHERE alert_id=?",
-                            (finding.explanation, alert_id),
+                            "UPDATE threat_alerts SET severity=?,confidence=?,explanation=? "
+                            "WHERE alert_id=?" + confidence_guard, parameters,
                         )
             if rows:
                 db.execute(
@@ -709,6 +721,11 @@ class Store:
             if value:
                 conditions.append(f"{field}=?")
                 values.append(value)
+        if options.min_confidence:
+            conditions.append(
+                "CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END >= ?"
+            )
+            values.append({"low": 1, "medium": 2, "high": 3}[options.min_confidence])
         for operator, bound in ((">=", lower), ("<", upper)):
             if bound is not None:
                 conditions.append(f"timestamp{operator}?")

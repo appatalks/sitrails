@@ -173,6 +173,7 @@ class UserPreferences(StrictModel):
 
 class AlertQuery(StrictModel):
     severity: Literal["", "medium", "high"] = ""
+    min_confidence: Literal["", "low", "medium", "high"] = "medium"
     category: Literal["", "sensitive_access", "exfiltration", "execution"] = ""
     status: Literal["", "open", "acknowledged", "resolved", "suppressed"] = ""
     source: str = Field(default="", max_length=100)

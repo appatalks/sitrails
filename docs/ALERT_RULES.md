@@ -25,9 +25,50 @@ evidence for review. Coverage counts describe retained evidence, not all activit
 inspected in this mode. New rules cannot rescan discarded benign history, and
 source/payload privacy restrictions still apply.
 
+## Confidence and Alert Noise
+
+Secret findings distinguish masking from credential evidence. Redaction remains
+conservative: ordinary authorization-related prose and short or obvious placeholder
+values can still be masked without producing a finding or a retained secret identifier.
+For example, a request for a basic curl command is not credential evidence.
+
+| Secret evidence | Confidence | Severity | Default visibility |
+| --- | --- | --- | --- |
+| Recognized API/access-key format, private-key block, or JWT shape | High | High | Included |
+| Credential-like authorization syntax or an explicit sensitive field/assignment | Medium | Medium | Included |
+| Historical broad authorization count without a qualified receipt | Low | Medium | Excluded; available with all confidence levels |
+| Newly captured ambiguous authorization prose or obvious placeholder | No credential finding | None | Masked without an alert |
+
+These are heuristic evidence tiers, not measured probabilities or proof that a
+credential is valid. Synthetic keys and realistic documentation examples can
+still match. The built-in rule library shows the maximum secret-rule severity;
+individual findings use their evidence tier. Other rules retain their own severity
+and confidence rather than inheriting this secret-specific mapping.
+
+In Alerts, **Minimum confidence** defaults to **Medium and higher**. Select
+**High only** to focus the list, or **All confidence levels** to include uncertain
+historical findings. Severity remains a separate filter. Filters do not disable
+capture or detection, modify review status, or change the tray threshold.
+
+The API uses the same default: `/api/alerts?min_confidence=high` selects high
+confidence; `min_confidence=low` or an empty `min_confidence` includes every tier.
+Tray polling excludes low-confidence findings and still uses the highest severity
+among open medium/high-confidence alerts. A green icon is not proof of safety.
+
+On upgrade, a bounded rescan reclassifies historical secret findings in place,
+preserving their IDs, review decisions, and Trail-scoped suppressions. Broad-only
+authorization history is marked low confidence, not declared harmless or deleted.
+Immutable evidence is not rewritten, and discarded context cannot be reconstructed.
+Multiple observations can still generate separate findings: matching redaction counts
+or identical threat-only receipt payloads do not prove they contained the same secret.
+
+With threat-only retention, the evidence panel states when the full payload was
+not retained. Only the available receipts and masked identifiers can be reviewed;
+there may be insufficient evidence to determine whether a match was a real credential.
+
 ## Secret patterns in context
 
-The built-in **Secret pattern in model context** rule creates a **High** severity
+The built-in **Secret pattern in model context** rule creates a **High** or **Medium** severity
 finding in **Sensitive access** when recognized credential formats were redacted
 from a recorded model request, user message, or EVA user input. This includes
 system instructions, conversation history, and other content supplied in a
@@ -36,7 +77,10 @@ captured model request, including supported structured credential fields.
 Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS permanent
 and temporary access key IDs, GitLab personal tokens, selected Stripe secret and
 restricted keys, npm tokens, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
-and Bearer/Basic authorization strings. Contextual detection also covers Azure
+and qualified Bearer/Basic authorization strings. Basic values must decode as
+password-bearing credentials; Bearer values must be sufficiently long and token-like,
+excluding common placeholder prefixes. Broad authorization masking alone is not
+enough for a new alert. Contextual detection also covers Azure
 Storage `AccountKey` and Service Bus/Event Hubs-style `SharedAccessKey` assignments,
 explicit `AZURE_KEY`/`AZURE_*_KEY` variables (including prefixes such as `VITE_`),
 `Ocp-Apim-Subscription-Key` headers, `api-key`
@@ -97,7 +141,7 @@ recorded tool arguments.
 
 ## Secret patterns in recorded output
 
-The built-in **Secret pattern in recorded output** rule creates a **High** severity
+The built-in **Secret pattern in recorded output** rule creates a **High** or **Medium** severity
 finding when recognized credential formats were redacted from a model response,
 assistant message, EVA assistant turn, or reported tool completion. A tool
 completion can include echoed input as well as results; the finding identifies
@@ -159,7 +203,7 @@ server inventory, definition-to-call linking, or a definition-drift detector.
 2. Set a time window if you want to limit findings to a particular period.
    For example, select **24h** for recent activity. Time filtering uses the
    supporting event's timestamp, not the time the scanner discovered it.
-3. Choose any combination of **Severity**, **Category**, **Status**, and **Source**.
+3. Choose any combination of **Severity**, **Minimum confidence**, **Category**, **Status**, and **Source**.
    All selected filters must match. These are display filters, not saved rules.
 4. Select **Open evidence** on a finding to inspect its supporting Trail and event.
 

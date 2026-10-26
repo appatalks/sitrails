@@ -80,6 +80,25 @@ def test_tray_tracks_acknowledgement_and_remaining_alerts(settings):
                 assert alert_status(client).color == expected
 
 
+def test_tray_ignores_low_confidence_legacy_secret_findings(settings):
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        event = Event(
+            trail_id=uuid4(), source=Source(type="test", name="Test", instance="local"),
+            actor=Actor(type="agent", name="Test"), kind="user.message",
+            subject="Legacy redacted input", redactions={"authorization": 1},
+        )
+        app.state.store.append(event, {"content": "[REDACTED]"})
+        with httpx.Client(base_url=base, trust_env=False) as client:
+            assert alert_status(client).color == "green"
+            report = client.get("/api/alerts", params={"min_confidence": ""}).json()
+            assert report["total"] == 1
+            assert report["items"][0]["confidence"] == "low"
+            app.state.store.append(event.model_copy(update={
+                "event_id": uuid4(), "redactions": {},
+            }), {"content": "Bearer synthetic-medium-123456789"})
+            assert alert_status(client).color == "yellow"
+
+
 def test_cli_tray_uses_configured_port(settings, monkeypatch):
     import sys
 

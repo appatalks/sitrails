@@ -155,6 +155,10 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         container.append(node("p", "No payload available in the recorded evidence.")); return;
       }
       const payload = await api(`/api/objects/${descriptor.payload_ref}`);
+      if (payload?.capture === "threat_only") {
+        container.append(node("p", "Full payload was not retained (threat-only mode). Only redaction receipts and available masked identifiers remain."));
+        return;
+      }
       const text = JSON.stringify(payload, null, 2);
       container.append(node("pre", text.slice(0, 65536), "alert-payload"));
       if (text.length > 65536) container.append(node("p", "Preview limited to 65,536 characters. Open evidence for the full inspector."));
@@ -177,7 +181,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     $("alerts-error").hidden = true;
     try {
       const params = new URLSearchParams({...windowParams(), limit: String(pageSize), offset: String(offset)});
-      for (const key of ["severity", "category", "status", "source"]) params.set(key, $(`alerts-${key}`).value);
+      for (const key of ["severity", "min_confidence", "category", "status", "source"]) params.set(key, $(`alerts-${key}`).value);
       const [report] = await Promise.all([api(`/api/alerts?${params}`), ruleManager.refresh()]);
       if (current !== generation) return;
       if (offset && offset >= report.total) {offset = 0; return refresh();}
@@ -208,7 +212,9 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
           "download-and-execute": "Recorded download piped to a shell or saved file passed to a shell. Execution is not confirmed.",
         };
-        const summary = summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
+        const summary = alert.confidence === "low" && ["secret-in-context", "secret-in-output"].includes(alert.rule_id)
+          ? "Legacy authorization-pattern match; credential evidence is insufficient."
+          : summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
         item.append(heading, node("p", summary.length > 160 ? `${summary.slice(0, 157)}...` : summary, "alert-summary"));
         item.append(node("p", `${formatTimestamp(alert.timestamp)} / ${alert.source} / ${alert.confidence} confidence / ${alert.status}`, "alert-meta"));
         if (["secret-in-context", "secret-in-output"].includes(alert.rule_id)) {
@@ -293,7 +299,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       if (current === generation) showError(failure);
     }
   }
-  for (const key of ["severity", "category", "status", "source"]) $(`alerts-${key}`).addEventListener("change", () => refresh(true));
+  for (const key of ["severity", "min_confidence", "category", "status", "source"]) $(`alerts-${key}`).addEventListener("change", () => refresh(true));
   $("alerts-refresh").addEventListener("click", () => refresh());
   $("alerts-previous").addEventListener("click", () => {offset = Math.max(0, offset - pageSize); refresh();});
   $("alerts-next").addEventListener("click", () => {offset += pageSize; refresh();});
