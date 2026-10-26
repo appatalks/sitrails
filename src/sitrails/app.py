@@ -568,6 +568,17 @@ def create_app(
     async def import_alert_rules(request: Request) -> dict[str, JsonValue]:
         return await save_rules(request)
 
+    @app.put("/api/alert-rule-ignores")
+    async def edit_alert_ignores(request: Request) -> dict[str, JsonValue]:
+        bundle = await read_rule_bundle(request)
+        try:
+            await anyio.to_thread.run_sync(partial(
+                store.save_alert_rules, bundle, replace_ignores=True,
+            ))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return await anyio.to_thread.run_sync(store.alert_rules)
+
     @app.put("/api/alert-rules/{rule_id}")
     async def edit_alert_rule(rule_id: str, request: Request) -> dict[str, JsonValue]:
         return await save_rules(request, rule_id)

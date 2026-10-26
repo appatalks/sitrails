@@ -216,7 +216,16 @@ def sanitize(
             raw, count = pattern.subn(replace_match, raw)
             counts[category] += count
         for category, pattern in CONTEXTUAL_PATTERNS:
-            def replace_assignment(match: re.Match[str], match_category: str = category) -> str:
+            def replace_assignment(
+                match: re.Match[str], match_category: str = category, source: str = raw,
+            ) -> str:
+                if (
+                    match_category == "secret_assignment"
+                    and location.rsplit(".", 1)[-1] in {"command", "cmd"}
+                    and match.group("prefix").startswith(match.group("name") + "=")
+                    and re.search(r"=[ \t]+$", match.group("prefix"))
+                ):
+                    return match.group()
                 assigned = match.group("value")
                 if assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
                     assigned = assigned[1:-1]
@@ -226,7 +235,16 @@ def sanitize(
                 if match_category == "secret_assignment":
                     name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
                     name = name.lower().replace("-", "_").replace(".", "_")
-                    if credential_category(name) is not None:
+                    fingerprint = (
+                        name == "token"
+                        and re.search(
+                            r"(?<![\w.-])gh\.auth\.fingerprint\s*=\s*[\"']?$",
+                            source[:match.start()], re.I,
+                        ) is not None
+                        and re.fullmatch(r"[0-9a-fA-F]{8,128}", assigned.rstrip("\"'`.)]"))
+                        is not None
+                    )
+                    if credential_category(name) is not None and not fingerprint:
                         counts["verified_secret_assignment"] += 1
                         identify_match(match_category, assigned, location)
                 else:

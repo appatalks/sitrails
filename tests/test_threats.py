@@ -22,6 +22,245 @@ def custom_rule(**changes):
     }
 
 
+def ignore_rule(**changes):
+    return {
+        "id": "ignore-empty-gh-token", "name": "GitHub CLI with cleared token",
+        "rule_id": "secret-in-output", "enabled": True,
+        "conditions": [{"field": "command", "operator": "command_prefix",
+                "values": ["GITHUB_TOKEN=", "gh"]}],
+        **changes,
+    }
+
+
+def test_alert_ignore_list_definition_round_trip():
+    bundle = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule()]})
+    assert bundle.model_dump(mode="json")["ignores"] == [ignore_rule()]
+
+
+def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
+    store = Store(tmp_path / "data")
+    command = "GITHUB_TOKEN= gh pr view 13"
+    event = store.append(tool_event("tool.completed"), {"arguments": {"command": command}})
+    assert store.objects.get(event.payload_ref)["arguments"]["command"] == command
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+
+
+@pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
+def test_github_auth_fingerprint_is_not_credential_evidence(tmp_path, kind):
+    from sitrails.redaction import sanitize
+
+    text = '"gh.auth.fingerprint="token:' + "a1" * 32 + '"'
+    sanitized = sanitize({"content": text}, identify=True)
+    assert "a1" * 32 not in json.dumps(sanitized.value)
+    assert not sanitized.identifiers
+    store = Store(tmp_path / "data")
+    store.audit_trails_enabled = False
+    store.append(tool_event(kind), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    assert store.trails()["total"] == 0
+
+
+def test_github_auth_fingerprint_does_not_hide_neighboring_credentials(tmp_path):
+    store = Store(tmp_path / "data")
+    text = 'gh.auth.fingerprint="token:' + "a1" * 32 + '" password=synthetic-real-value'
+    store.append(tool_event("tool.completed"), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("length,expected", [(7, 1), (8, 0), (128, 0), (129, 1)])
+def test_github_auth_fingerprint_length_boundaries(tmp_path, length, expected):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("tool.completed"), {
+        "content": 'gh.auth.fingerprint="token:' + "a" * length + '"',
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "token:" + "a1" * 32,
+    'other.gh.auth.fingerprint="token:' + "a1" * 32 + '"',
+    'gh.auth.fingerprint="token:synthetic-sensitive-value"',
+    'gh.auth.fingerprint="token:ghp_syntheticActualCredential123456789"',
+])
+def test_fingerprint_exception_does_not_exempt_other_credential_values(tmp_path, text):
+    store = Store(tmp_path / "data")
+    event = store.append(tool_event("tool.completed"), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert text not in json.dumps(store.objects.get(event.payload_ref))
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_ignore_list_scopes_builtin_findings_and_preserves_redaction(tmp_path, retain_audit):
+    store = Store(tmp_path / "data")
+    store.audit_trails_enabled = retain_audit
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [ignore_rule()],
+    }))
+    secret = "ghp_syntheticIgnoredOutput123456789"
+    event = store.append(tool_event("tool.completed"), {
+        "arguments": {"command": "GITHUB_TOKEN= gh pr view 13"}, "result": secret,
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    if retain_audit:
+        assert secret not in json.dumps(store.objects.get(event.payload_ref))
+    else:
+        assert store.trails()["total"] == 0
+        assert event.payload_ref is None
+    commands = ("gh pr view 13", "GITHUB_TOKEN= gh-wrapper pr view 13",
+                    "GITHUB_TOKEN=synthetic-token gh pr view 13",
+                    "GITHUB_TOKEN= gh pr view 13; printf fixture",
+                    "github_token= gh pr view 13", "GITHUB_TOKEN= GH pr view 13",
+                    "GITHUB_TOKEN= gh pr view 13\nprintf fixture",
+                    "GITHUB_TOKEN= gh pr view $(printf fixture)")
+    for command in commands:
+        store.append(tool_event("tool.completed"), {
+            "arguments": {"command": command}, "result": secret,
+        })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == len(commands)
+
+
+def test_ignore_list_matches_only_its_custom_rule(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [custom_rule(conditions=[{"field": "command", "values": ["gh"]}])],
+        "ignores": [ignore_rule(rule_id="custom-network-tool")],
+    }))
+    store.append(tool_event("tool.completed"), {
+        "arguments": {"command": "GITHUB_TOKEN= gh pr view 13"},
+        "result": "ghp_syntheticStillSensitive123456789",
+    })
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert {item["rule_id"] for item in report["items"]} == {"secret-in-output"}
+
+
+def test_ignore_list_preserves_history_and_can_be_disabled(tmp_path):
+    store = Store(tmp_path / "data")
+    rule = custom_rule(conditions=[{"field": "command", "values": ["gh"]}])
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [rule]}))
+    payload = {"arguments": {"command": "GITHUB_TOKEN= gh pr view 13"}}
+    store.append(tool_event(), payload)
+    store.scan_threats()
+    original = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(original["alert_id"]), "resolved")
+    entry = ignore_rule(rule_id=rule["id"])
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}))
+    store.append(tool_event(), payload)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert store.threat_alerts(AlertQuery(status="resolved"))["items"][0] == {
+        **original, "status": "resolved",
+    }
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [{**entry, "enabled": False}],
+    }), replace_ignores=True)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 2
+
+
+async def test_ignore_list_api_persistence_validation_and_export(client):
+    http, app = client
+    bundle = {"rules": [], "ignores": [ignore_rule()]}
+    response = await http.put("/api/alert-rule-ignores", json=bundle)
+    assert response.status_code == 200
+    assert response.json()["ignores"] == bundle["ignores"]
+    assert Store(app.state.store.home).alert_rules()["ignores"] == bundle["ignores"]
+    await http.post("/api/alert-rules", json={"rules": [custom_rule()]})
+    assert (await http.get("/api/alert-rules")).json()["ignores"] == bundle["ignores"]
+    for invalid in (ignore_rule(rule_id="missing-rule"), ignore_rule(name="password=synthetic")):
+        assert (await http.put("/api/alert-rule-ignores", json={
+            "rules": [], "ignores": [invalid],
+        })).status_code == 409
+    assert (await http.put("/api/alert-rule-ignores", json={
+        "rules": [], "ignores": [ignore_rule(), ignore_rule()],
+    })).status_code == 422
+    assert (await http.put("/api/alert-rule-ignores", content=b"x" * 131073)).status_code == 413
+    assert (await http.put("/api/alert-rule-ignores", json=bundle,
+                          headers={"origin": "https://example.invalid"})).status_code == 403
+    cleared = await http.put("/api/alert-rule-ignores", json={"rules": [], "ignores": []})
+    assert cleared.status_code == 200
+    assert (await http.get("/api/alert-rules")).json()["ignores"] == []
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_alert_ignore_editor_browser(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from dataclasses import replace
+
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                failures = []
+                page.on("pageerror", lambda error: failures.append(str(error)))
+                page.goto(base + "/#alerts")
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                page.get_by_role("button", name="New ignore entry", exact=True).click()
+                page.locator("#ignore-id").fill("ignore-test-gh")
+                page.locator("#ignore-name").fill("Cleared GitHub CLI token")
+                page.locator("#ignore-rule").select_option("secret-in-output")
+                page.locator("#ignore-conditions [data-key=values]").fill("GITHUB_TOKEN=\ngh")
+                page.locator("#ignore-save").click()
+                expect(page.locator("#ignore-editor-dialog")).not_to_be_visible()
+                entry = page.locator('[data-ignore-id="ignore-test-gh"]')
+                expect(entry).to_contain_text("starts with tokens: GITHUB_TOKEN=, gh")
+                assert app.state.store.alert_rules()["ignores"][0]["enabled"] is True
+                page.get_by_role("button", name="Edit ignore Cleared GitHub CLI token").click()
+                page.locator("#ignore-name").fill("Scoped CLI exception")
+                page.locator("#ignore-save").click()
+                expect(entry).to_contain_text("Scoped CLI exception")
+                entry.get_by_role("checkbox").uncheck()
+                expect(entry).to_contain_text("Disabled")
+                with page.expect_download() as download:
+                    page.locator("#rules-export").click()
+                exported = json.loads(open(download.value.path()).read())
+                assert exported["ignores"][0]["enabled"] is False
+                page.get_by_role("button", name="Delete ignore Scoped CLI exception").click()
+                expect(entry).to_have_count(0)
+                page.locator("#rules-import").click()
+                page.locator("#rule-import-file").set_input_files({
+                    "name": "ignores.json", "mimeType": "application/json",
+                    "buffer": json.dumps(exported).encode(),
+                })
+                page.locator("#rule-import-confirm").click()
+                expect(entry).to_contain_text("Scoped CLI exception")
+                expect(entry.get_by_role("checkbox")).not_to_be_checked()
+                entry.get_by_role("checkbox").check()
+                expect(entry).to_contain_text("Enabled")
+                page.reload()
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                expect(entry).to_contain_text("Scoped CLI exception")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.get_by_role("button", name="Edit ignore Scoped CLI exception").click()
+                expect(page.locator("#ignore-editor-dialog")).to_be_visible()
+                assert page.locator("#ignore-editor-dialog").evaluate(
+                    "element => element.getBoundingClientRect().left >= 0 && "
+                    "element.getBoundingClientRect().right <= innerWidth"
+                )
+                screenshot = settings.home.parent / f"alert-ignores-{width}.png"
+                page.screenshot(path=str(screenshot), full_page=True)
+                print(f"Screenshot: {screenshot}")
+                assert not failures
+            finally:
+                browser.close()
+
+
 def test_custom_rule_matching_and_validation():
     from pydantic import ValidationError
 
