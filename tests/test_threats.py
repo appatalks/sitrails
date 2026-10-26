@@ -46,6 +46,36 @@ def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
 
 
+@pytest.mark.parametrize("kind", ["tool.completed", "assistant.message"])
+@pytest.mark.parametrize("text", [
+    "This matches `GITHUB_TOKEN= gh <arguments>` using exact leading shell tokens.",
+    "The `GITHUB_TOKEN= gh ...` false-positive fix applies automatically.",
+])
+def test_quoted_empty_github_token_example_is_not_credential_evidence(tmp_path, kind, text):
+    from sitrails.redaction import sanitize
+
+    sanitized = sanitize({"result": text}, identify=True)
+    assert "[REDACTED]" in sanitized.value["result"]
+    assert not sanitized.identifiers
+    store = Store(tmp_path / "data")
+    store.append(tool_event(kind), {"result": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+
+
+@pytest.mark.parametrize("text", [
+    "Example `GITHUB_TOKEN=synthetic-populated-token gh pr view 13`.",
+    "Example `GITHUB_TOKEN= gh-wrapper pr view 13`.",
+    "GITHUB_TOKEN= gh",
+    "Example `GITHUB_TOKEN= gh pr view 13` password=synthetic-neighbor-value",
+])
+def test_quoted_github_token_example_preserves_other_credential_detection(tmp_path, text):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("tool.completed"), {"result": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
+
+
 @pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
 def test_github_auth_fingerprint_is_not_credential_evidence(tmp_path, kind):
     from sitrails.redaction import sanitize
@@ -256,6 +286,13 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 screenshot = settings.home.parent / f"alert-ignores-{width}.png"
                 page.screenshot(path=str(screenshot), full_page=True)
                 print(f"Screenshot: {screenshot}")
+                page.locator("#ignore-editor-cancel").click()
+                page.set_viewport_size({"width": width, "height": 300})
+                expect(page.locator("#alert-rules-panel")).to_be_visible()
+                assert page.locator("#alert-rules-panel").evaluate(
+                    "element => element.getBoundingClientRect().height >= 240"
+                )
+                expect(page.locator("#rules-list .rule-item")).to_have_count(5)
                 assert not failures
             finally:
                 browser.close()

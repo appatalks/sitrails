@@ -325,6 +325,10 @@ not a global exemption for `gh`. A populated token assignment, `gh-wrapper`,
 different capitalization, or a chained command does not match. The original
 false positive from treating `gh` as the value of an empty shell assignment is
 also fixed; that specific benign command does not require an ignore entry.
+Inline backtick-quoted examples such as `GITHUB_TOKEN= gh <arguments>` in
+documentation or recorded messages stay masked but do not classify `gh` as a
+credential. This exception does not cover populated token assignments, other
+executables, or neighboring credentials, and does not remove historical alerts.
 
 The marker `gh.auth.fingerprint="token:` followed by an 8-128 character hex
 fingerprint is also classified as fingerprint metadata rather than a credential

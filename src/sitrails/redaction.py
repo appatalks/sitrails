@@ -244,7 +244,16 @@ def sanitize(
                         and re.fullmatch(r"[0-9a-fA-F]{8,128}", assigned.rstrip("\"'`.)]"))
                         is not None
                     )
-                    if credential_category(name) is not None and not fingerprint:
+                    shell_example = (
+                        match.group("name") == "GITHUB_TOKEN"
+                        and re.fullmatch(r"GITHUB_TOKEN=[ \t]+", match.group("prefix"))
+                        is not None
+                        and match.group("value") == "gh"
+                        and source[:match.start()].endswith("`")
+                        and "`" in source[match.end():].split("\n", 1)[0]
+                    )
+                    if (credential_category(name) is not None
+                            and not fingerprint and not shell_example):
                         counts["verified_secret_assignment"] += 1
                         identify_match(match_category, assigned, location)
                 else:

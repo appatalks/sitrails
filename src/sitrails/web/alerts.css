@@ -78,6 +78,10 @@ html[data-theme=dark] .alert-detail-fields, html[data-theme=dark] .alert-recorde
 .alert-actions .button { white-space: normal; text-align: left; }
 .alerts-empty { padding: 24px 0; color: var(--muted); }
 .alerts-pagination { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 0; font-size: 11px; }
+@media (max-height: 600px) {
+  #alerts-section { overflow: auto; }
+  .alerts-layout { flex-shrink: 0; min-height: 240px; }
+}
 @media (max-width: 760px) {
   .alerts-layout { display: block; overflow: hidden; }
   #alerts-findings, #alert-rules-panel { height: 100%; }
