@@ -38,7 +38,8 @@ and temporary access key IDs, GitLab personal tokens, selected Stripe secret and
 restricted keys, npm tokens, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
 and Bearer/Basic authorization strings. Contextual detection also covers Azure
 Storage `AccountKey` and Service Bus/Event Hubs-style `SharedAccessKey` assignments,
-explicit `AZURE_*_KEY` variables, `Ocp-Apim-Subscription-Key` headers, `api-key`
+explicit `AZURE_KEY`/`AZURE_*_KEY` variables (including prefixes such as `VITE_`),
+`Ocp-Apim-Subscription-Key` headers, `api-key`
 assignments, and URL/query `sig` parameters used by SAS tokens. Signature parameters
 are not verified as Azure-issued. Structured credential fields and generic secret
 assignments create findings when nonempty credential values are observed, even
@@ -49,6 +50,12 @@ Assistant-output events, omitted reasoning, empty or already-redacted credential
 values, and sensitive field names alone do not trigger this rule. A bare opaque
 Azure access key without a recognized field or assignment can still be missed.
 It does not detect every arbitrary password or unknown token format.
+Credential receipts require a credential-bearing field or assignment name.
+Metadata such as `token_type`, `authorization_endpoint`, `max_tokens`, and
+tokenizer declarations can still be conservatively masked without creating
+credential receipts or secret alerts. Azure key-vault names/endpoints and
+`SharedAccessKeyName` are not treated as keys. Actual recognized credential
+formats remain detectable regardless of the enclosing field name.
 Model-request history is still context even when it contains a
 previous assistant response or tool result.
 
@@ -80,8 +87,10 @@ rescan cannot invent missing redaction receipts. Review local retention and purg
 older evidence where appropriate; updating does not sanitize historical objects.
 
 Existing evidence is queued once for a bounded rescan. Historical events can
-only be flagged if the necessary redaction counts were retained. Metadata-only
-capture, omitted bodies, or sources without those counts can leave gaps; zero
+only be flagged if the necessary redaction counts were retained. Legacy
+`secret_assignment` counts alone cannot establish that a
+nonempty credential was observed; new assignments use a separate verified receipt.
+Metadata-only capture, omitted bodies, or sources without those counts can leave gaps; zero
 findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.

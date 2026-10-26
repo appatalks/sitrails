@@ -76,7 +76,7 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
         "azure_shared_key": "Azure shared access key field",
         "azure_api_key": "Azure service key field",
         "sas_signature": "SAS signature parameter",
-        "secret_assignment": "secret assignment",
+        "verified_secret_assignment": "secret assignment",
         "credential_field": "sensitive credential value",
     }
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]

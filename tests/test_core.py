@@ -172,10 +172,83 @@ def test_contextual_secret_boundaries_do_not_claim_detection(value):
 
 
 def test_structured_secret_identifier_context_is_bounded():
-    clean = sanitize({"password_" + "fixture" * 100: "synthetic-long-field-secret"}, identify=True)
+    clean = sanitize({"fixture" * 100 + "_password": "synthetic-long-field-secret"}, identify=True)
     assert len(clean.identifiers) == 1
     assert len(clean.identifiers[0]["context"]) <= 240
     assert "synthetic-long-field-secret" not in json.dumps(clean.identifiers)
+
+
+@pytest.mark.parametrize("field", [
+    "AZURE_KEY", "VITE_AZURE_MAPS_KEY", "REACT_APP_AZURE_SPEECH_KEY", "AZURE_STORAGE_KEY",
+])
+def test_review_azure_assignment_and_field_parity(field):
+    secret = "SyntheticAzureReviewCredential0123456789"
+    for payload in (f"{field}={secret}", {field: secret}):
+        clean = sanitize(payload, identify=True)
+        assert secret not in json.dumps(clean.value)
+        assert clean.counts["azure_api_key"] == 1
+        assert len(clean.identifiers) == 1
+
+
+@pytest.mark.parametrize("field", [
+    "AZURE_KEY_VAULT_NAME", "AZURE_KEY_VAULT_ENDPOINT", "SharedAccessKeyName",
+    "account_key_name", "azure_storage_key_name",
+])
+def test_review_azure_metadata_is_not_a_key(field):
+    value = "https://fixture.invalid" if "ENDPOINT" in field else "fixture-name"
+    payload = {field: value}
+    clean = sanitize(payload, identify=True)
+    assert clean.value == payload
+    assert not clean.counts
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda value: value,
+    lambda value: {"nested": value},
+    lambda value: [value],
+    lambda value: json.dumps({"nested": value}),
+])
+def test_review_sensitive_field_masks_all_identifier_context(wrap):
+    prefix = "OpaqueSensitivePrefix012345"
+    secret = "SyntheticSignature0123456789"
+    clean = sanitize({"password": wrap(prefix + "?sig=" + secret)}, identify=True)
+    assert clean.value == {"password": "[REDACTED]"}
+    assert clean.identifiers
+    assert prefix not in json.dumps(clean.identifiers)
+    assert secret not in json.dumps(clean.identifiers)
+    assert all(item["context"] == "password: [REDACTED]" for item in clean.identifiers)
+
+
+@pytest.mark.parametrize("suffix", ["#download", ")", ").", "&sv=2023-11-03"])
+def test_review_sas_signature_boundaries_and_reveal(suffix):
+    import hashlib
+
+    secret = "SyntheticSignature0123456789%3D"
+    values = []
+    original = "https://fixture.blob.core.windows.net/c?sig=" + secret + suffix
+    clean = sanitize(original, identify=True, on_secret=lambda key, value: values.append(value))
+    assert clean.value == original.replace(secret, "[REDACTED]")
+    assert values == [secret]
+    assert clean.identifiers[0]["fingerprint"] == hashlib.sha256(secret.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("original", [
+    'api-key="   "', "password='\t '", "token=[REDACTED])", "token=[REDACTED].",
+    "AccountKey=[REDACTED]),", "AZURE_KEY=[REDACTED]`",
+])
+def test_review_assignment_placeholders_preserve_punctuation(original):
+    clean = sanitize(original, identify=True)
+    assert clean.value == original
+    assert not clean.counts
+    assert not clean.identifiers
+
+
+def test_review_format_assignment_has_one_identifier():
+    secret = "ghp_syntheticReviewCredential0123456789"
+    clean = sanitize(f"token={secret})", identify=True)
+    assert clean.value == "token=[REDACTED])"
+    assert len(clean.identifiers) == 1
 
 
 def test_live_redaction_can_preserve_engine_reported_reasoning():

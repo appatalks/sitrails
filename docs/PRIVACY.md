@@ -90,7 +90,9 @@ fingerprints use the exact captured spelling, including percent encoding.
 Newly captured identifiers include a sanitized
 field path and a sanitized context excerpt of at most 240 characters, including
 when routine audit retention is off. Up to 16 distinct identifiers are retained
-per captured event.
+per captured event. Identifiers collected recursively under a sensitive field
+use that field's masked context and location instead of excerpts or nested paths
+from its value.
 These identifiers are sensitive, secret-derived metadata, exposed through linked
 alert/event evidence and included in event exports or configured S3 forwarding.
 They do not establish the provider, account/project owner, or credential validity.

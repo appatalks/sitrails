@@ -127,7 +127,8 @@ SYNTHETIC_AUTH = "Bearer evaluationOnlySynthetic0000000000"
     ),
     pytest.param(
         "model.request", {"text": "password=opaque-evaluation-value"},
-        {"text": "password=[REDACTED]"}, {"secret_assignment": 1}, {"secret-in-context"},
+        {"text": "password=[REDACTED]"},
+        {"secret_assignment": 1, "verified_secret_assignment": 1}, {"secret-in-context"},
         id="secret-assignment-redacted-with-receipt",
     ),
     pytest.param(

@@ -981,6 +981,75 @@ def test_contextual_secret_observability(tmp_path, kind, template, provider):
     assert hashlib.sha256(secret.encode()).hexdigest() in json.dumps(descriptor)
 
 
+@pytest.mark.parametrize("payload", [
+    {"token_type": "Bearer"}, {"authorization_endpoint": "https://auth.invalid"},
+    {"max_tokens": "2048"}, {"token_count": "12"},
+    {"api_key": "[REDACTED])"},
+    "max_tokens=2048", "token_count: 12", 'tokenizer = AutoTokenizer.from_pretrained("gpt2")',
+])
+def test_review_metadata_does_not_generate_secret_alerts(tmp_path, payload):
+    from sitrails.redaction import sanitize
+
+    sanitized = sanitize(payload, identify=True)
+    assert not sanitized.identifiers
+    assert not detect_context_secrets(tool_event("user.message"), sanitized.counts)
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event("user.message"), {"content": payload})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.trails()["total"] == 0
+
+
+@pytest.mark.parametrize("payload", [
+    "password=[REDACTED]", 'password=""', "max_tokens=2048",
+])
+def test_review_legacy_assignment_receipt_is_not_credential_evidence(tmp_path, payload):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message", redactions={"secret_assignment": 1}),
+                 {"content": payload})
+    with store.connection() as db:
+        db.execute("INSERT INTO preferences VALUES ('secret-context-scan-version','3') "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        db.execute("UPDATE threat_scan SET last_seq=(SELECT max(seq) FROM events),checked=1")
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.threat_alerts(AlertQuery())["coverage"]["checked"] == 1
+
+
+@pytest.mark.parametrize("kind", ["user.message", "model.response"])
+def test_review_sensitive_fragments_never_reach_stored_metadata(tmp_path, kind):
+    store = Store(tmp_path / "data")
+    prefix = "OpaqueSensitivePrefix012345"
+    secret = "SyntheticSignature0123456789"
+    event = store.append(tool_event(kind), {"password": [{"nested": prefix + "?sig=" + secret}]})
+    store.scan_threats()
+    descriptor = store.event_payload(event.event_id)
+    serialized = json.dumps({
+        "event": store.event(event.event_id),
+        "descriptor": descriptor,
+        "payload": store.objects.get(event.payload_ref),
+        "alerts": store.threat_alerts(AlertQuery()),
+        "forwarding": store.forwarding_batch(0),
+    }, default=str)
+    assert prefix not in serialized
+    assert secret not in serialized
+    assert descriptor["context_identifiers"][0]["context"] == "password: [REDACTED]"
+
+
+@pytest.mark.parametrize("suffix", ["#download", ")", ")."])
+def test_review_stored_sas_fingerprint_and_reveal_exclude_suffix(tmp_path, suffix):
+    store = Store(tmp_path / "data")
+    secret = "SyntheticSignature0123456789%3D"
+    event = store.append(tool_event("user.message"), {
+        "content": "https://fixture.blob.core.windows.net/c?sig=" + secret + suffix,
+    })
+    identifier = store.event_payload(event.event_id)["context_identifiers"][0]
+    assert identifier["fingerprint"] == hashlib.sha256(secret.encode()).hexdigest()
+    assert store.reveal_secret(event.event_id, UUID(identifier["reveal_id"])) == secret
+    assert suffix in json.dumps(store.objects.get(event.payload_ref))
+
+
 def test_secret_receipt_upgrade_rescans_once_without_resetting_review(tmp_path):
     store = Store(tmp_path / "data")
     store.append(tool_event("user.message"), {"content": "Bearer synthetic-reviewed"})
