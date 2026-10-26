@@ -128,6 +128,56 @@ def test_redaction_structured_strings_and_reasoning():
     assert "private_key" in clean.counts
 
 
+@pytest.mark.parametrize("template,category", [
+    ("AccountKey='{secret}';EndpointSuffix=core.windows.net", "azure_storage_key"),
+    ('SharedAccessKey="{secret}";EntityPath=fixture', "azure_shared_key"),
+    ("https://fixture.blob.core.windows.net/c?sig={secret}&sv=2023-11-03", "sas_signature"),
+    ("SharedAccessSignature sr=fixture&sig={secret}&se=2000000000&skn=fixture",
+     "sas_signature"),
+    ("api-key: {secret}", "secret_assignment"),
+])
+def test_contextual_secret_redaction_preserves_safe_context(template, category):
+    secret = "SyntheticEncodedSignature012345%2B%2F%3D"
+    original = template.format(secret=secret)
+    clean = sanitize(original, identify=True)
+    assert clean.value == original.replace(secret, "[REDACTED]").replace(
+        "'[REDACTED]'", "[REDACTED]",
+    ).replace('"[REDACTED]"', "[REDACTED]")
+    assert clean.counts[category] == 1
+    assert len(clean.identifiers) == 1
+    assert secret not in json.dumps(clean.identifiers)
+    again = sanitize(clean.value, identify=True)
+    assert again.value == clean.value
+    assert not again.counts
+    assert not again.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    "AbCd0123" * 10 + "ABCD==",
+    "https://fixture.blob.core.windows.net/c?sv=2023-11-03&sp=r",
+    "SharedAccessKeyName=fixture;AccountName=fixture",
+    "AccountKey=[REDACTED]", "AccountKey=''", "api-key=\"\"",
+    {"api_key": ""}, {"api_key": "   "}, {"api_key": "[REDACTED]"}, {"token_count": 12},
+])
+def test_contextual_secret_boundaries_do_not_claim_detection(value):
+    from sitrails.threats import detect_context_secrets
+
+    clean = sanitize(value, identify=True)
+    assert not clean.identifiers
+    event = Event(
+        trail_id=uuid4(), source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"), kind="user.message", subject="Boundary",
+    )
+    assert not detect_context_secrets(event, clean.counts)
+
+
+def test_structured_secret_identifier_context_is_bounded():
+    clean = sanitize({"password_" + "fixture" * 100: "synthetic-long-field-secret"}, identify=True)
+    assert len(clean.identifiers) == 1
+    assert len(clean.identifiers[0]["context"]) <= 240
+    assert "synthetic-long-field-secret" not in json.dumps(clean.identifiers)
+
+
 def test_live_redaction_can_preserve_engine_reported_reasoning():
     clean = sanitize(
         {

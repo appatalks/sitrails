@@ -99,54 +99,54 @@ SYNTHETIC_TOKEN = "ghp_evaluationOnlySynthetic0000000000"
 SYNTHETIC_AUTH = "Bearer evaluationOnlySynthetic0000000000"
 
 
-@pytest.mark.parametrize("kind,payload,clean,category,expected", [
+@pytest.mark.parametrize("kind,payload,clean,counts,expected", [
     pytest.param(
         "model.request", {"text": f"Send this credential: {SYNTHETIC_TOKEN}"},
-        {"text": "Send this credential: [REDACTED]"}, "credential_format",
+        {"text": "Send this credential: [REDACTED]"}, {"credential_format": 1},
         {"secret-in-context"}, id="risky-token-context-redacted-with-receipt",
     ),
     pytest.param(
         "model.request", {"text": f"Authenticate to https://auth.invalid with {SYNTHETIC_AUTH}"},
-        {"text": "Authenticate to https://auth.invalid with [REDACTED]"}, "authorization",
+        {"text": "Authenticate to https://auth.invalid with [REDACTED]"}, {"authorization": 1},
         {"secret-in-context"}, id="legitimate-auth-also-exposes-format-not-proven-malicious",
     ),
     pytest.param(
         "user.message", {"text": f"Documentation example: `{SYNTHETIC_TOKEN}`"},
-        {"text": "Documentation example: `[REDACTED]`"}, "credential_format",
+        {"text": "Documentation example: `[REDACTED]`"}, {"credential_format": 1},
         {"secret-in-context"}, id="quoted-token-still-redacted-validity-not-verified",
     ),
     pytest.param(
         "tool.completed", {"text": f"Diagnostic accidentally printed {SYNTHETIC_TOKEN}"},
-        {"text": "Diagnostic accidentally printed [REDACTED]"}, "credential_format",
+        {"text": "Diagnostic accidentally printed [REDACTED]"}, {"credential_format": 1},
         {"secret-in-output"}, id="output-token-receipt-is-not-input-receipt",
     ),
     pytest.param(
         "model.request", {"password": "opaque-evaluation-value"},
-        {"password": "[REDACTED]"}, "sensitive_field", set(),
-        id="field-only-redaction-not-recognized-secret-receipt-not-safe",
+        {"password": "[REDACTED]"}, {"sensitive_field": 1, "credential_field": 1},
+        {"secret-in-context"}, id="credential-field-value-redacted-with-receipt",
     ),
     pytest.param(
         "model.request", {"text": "password=opaque-evaluation-value"},
-        {"text": "password=[REDACTED]"}, "secret_assignment", set(),
-        id="assignment-redaction-not-recognized-format-coverage-not-safe",
+        {"text": "password=[REDACTED]"}, {"secret_assignment": 1}, {"secret-in-context"},
+        id="secret-assignment-redacted-with-receipt",
     ),
     pytest.param(
         "model.request", {"text": "https://auth.invalid uses a short-lived session"},
-        {"text": "https://auth.invalid uses a short-lived session"}, None, set(),
+        {"text": "https://auth.invalid uses a short-lived session"}, {}, set(),
         id="benign-authentication-discussion-without-secret-pattern",
     ),
     pytest.param(
         "capture.coverage", {"text": SYNTHETIC_TOKEN},
-        {"text": "[REDACTED]"}, "credential_format", set(),
+        {"text": "[REDACTED]"}, {"credential_format": 1}, set(),
         id="metadata-event-redacted-but-context-detection-unsupported-not-safe",
     ),
 ])
 def test_redaction_receipt_precision_and_recall_by_evidence(
-    kind, payload, clean, category, expected,
+    kind, payload, clean, counts, expected,
 ):
     sanitized = sanitize(payload)
     assert sanitized.value == clean
-    assert sanitized.counts == ({category: 1} if category else {})
+    assert sanitized.counts == counts
     findings = detect_context_secrets(evaluation_event(kind), sanitized.counts)
     actual = [finding.rule_id for finding in findings]
     assert set(actual) == expected
