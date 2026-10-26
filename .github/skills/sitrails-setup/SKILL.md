@@ -36,23 +36,22 @@ Read the official installer before executing it:
 
 https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh
 
-For approved content capture, the installer installs `uv` if necessary and
-starts Sitrails with `--otel` and default body capture. It follows `main`,
-does not configure VS Code, and runs in the foreground.
+The installer installs `uv` if necessary and Sitrails with tray and S3 support.
+It follows `main`, installs a desktop launcher, and does not start the recorder
+or tray, configure VS Code, enable forwarding, or change login-startup settings.
+Read its current contents and obtain approval before running it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
+```
+
 Current ordinary launches enable the local OTLP receiver by default too.
 `--no-otel` or `SITRAILS_OTEL_ENABLED=false` disables it; `--otel` explicitly
 overrides the environment opt-out and also supports releases up to v0.3.2.
 Do not override a deliberate opt-out without confirming the user's choice.
 
-For metadata-only capture, do not use the installer's automatic start. Install
-`uv` if needed using its official installer, then install Sitrails without
-starting it:
-
-```sh
-uv tool install --force https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz
-```
-
-Launch a new process with the selected policy:
+The same installation works for either privacy policy. For an observable setup
+session, launch a foreground process with the selected policy only after consent:
 
 ```sh
 sitrails start --otel
@@ -64,6 +63,8 @@ If the executables are not on `PATH`, locate them through the installer or
 `uv tool dir --bin`; the Sitrails installer uses `$HOME/.local/bin`.
 Keep the server in a visible terminal or an attached background task. Do not
 silently detach it or install a persistent service.
+An existing recorder must be checked for its active privacy policy; launching
+another command does not change the policy of an already-running recorder.
 
 ## 3. Configure the selected editors
 

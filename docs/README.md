@@ -6,8 +6,9 @@
 
 | I want to... | Read |
 | --- | --- |
+| Understand the benefits, fit, and visibility gaps | [Benefits and coverage gaps](BENEFITS_AND_GAPS.md) |
 | Install Sitrails and connect my AI tools | [Setup and capture](TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture) |
-| Set up Copilot with my VS Code assistant | [Assisted setup](TECHNICAL_GUIDE.md#set-up-with-your-vs-code-assistant) |
+| Set up Copilot manually or with my VS Code assistant | [VS Code setup and verification](VSCODE_SETUP.md) |
 | Review threats or create alert rules | [Alert rules](ALERT_RULES.md) |
 | Inspect recorded AI activity | [Trails and inspection](TECHNICAL_GUIDE.md#trails-and-inspection) |
 | Monitor models, tokens, and estimated costs | [Monitoring](TECHNICAL_GUIDE.md#monitoring) |
@@ -20,8 +21,8 @@
 - [Privacy and recording disclosure](PRIVACY.md): captured data, redaction,
   reviewer identifiers, and optional exports.
 - [Security model](SECURITY.md): local boundaries, credentials, and limitations.
-- [Capture coverage](TECHNICAL_GUIDE.md#coverage-not-a-universal-capture-claim):
-  what each source records and what it cannot establish.
+- [Benefits and coverage gaps](BENEFITS_AND_GAPS.md): supported surfaces,
+  missing visibility, and checks before recommending Sitrails.
 
 ## Technical Reference
 
