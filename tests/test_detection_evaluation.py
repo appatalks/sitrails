@@ -107,7 +107,8 @@ SYNTHETIC_AUTH = "Bearer evaluationOnlySynthetic0000000000"
     ),
     pytest.param(
         "model.request", {"text": f"Authenticate to https://auth.invalid with {SYNTHETIC_AUTH}"},
-        {"text": "Authenticate to https://auth.invalid with [REDACTED]"}, {"authorization": 1},
+        {"text": "Authenticate to https://auth.invalid with [REDACTED]"},
+        {"authorization": 1, "verified_authorization": 1},
         {"secret-in-context"}, id="legitimate-auth-also-exposes-format-not-proven-malicious",
     ),
     pytest.param(

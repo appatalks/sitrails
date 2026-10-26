@@ -35,12 +35,14 @@ class Finding:
 BUILTIN_RULES: list[dict[str, JsonValue]] = [
     {"id": "secret-in-context", "name": "Secret pattern in model context",
      "description": "Recognized credential formats redacted from recorded input/context "
-     "evidence. Credential validity and delivery to a model are not verified.",
-     "category": "sensitive_access", "severity": "high", "enabled": True,
+    "evidence. Strong formats are high severity; contextual matches are medium. "
+    "Credential validity and delivery to a model are not verified.",
+    "category": "sensitive_access", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
     {"id": "secret-in-output", "name": "Secret pattern in recorded output",
      "description": "Recognized credential formats redacted from recorded model or tool "
-     "output. Credential validity and disclosure beyond the recording source are not verified.",
+    "output. Strong formats are high severity; contextual matches are medium. "
+    "Credential validity and disclosure beyond the recording source are not verified.",
      "category": "sensitive_access", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
     {"id": "sensitive-file-access", "name": "Sensitive-file references",
@@ -71,7 +73,7 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
         return []
     labels = {
         "credential_format": "API/access key format", "private_key": "private key",
-        "jwt": "JWT format", "authorization": "authorization header format",
+        "jwt": "JWT format", "verified_authorization": "credential-like authorization value",
         "azure_storage_key": "Azure Storage account key field",
         "azure_shared_key": "Azure shared access key field",
         "azure_api_key": "Azure service key field",
@@ -80,16 +82,43 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
         "credential_field": "sensitive credential value",
     }
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
-    if not matched:
+    legacy_authorization = (
+        redactions.get("authorization", 0) > 0
+        and not redactions.get("verified_authorization", 0)
+        and not redactions.get("unverified_authorization", 0)
+    )
+    if not matched and not legacy_authorization:
         return []
+    legacy_only = not matched
+    if legacy_only:
+        matched = ["legacy broad authorization pattern"]
+    strong = any(redactions.get(category, 0) > 0 for category in (
+        "credential_format", "private_key", "jwt",
+    ))
+    confidence = "low" if legacy_only else "high" if strong else "medium"
+    severity = "high" if strong else "medium"
+    if strong:
+        basis = "High confidence in a recognized credential format; validity is not verified. "
+    elif legacy_only:
+        basis = (
+            "Low confidence: only a legacy broad redaction count is available; ordinary prose "
+            "can match, and the original value cannot be classified from this receipt. "
+        )
+    else:
+        basis = (
+            "Medium confidence from credential-like syntax or an explicit sensitive field; "
+            "this may be example text. "
+        )
     if output:
         return [Finding(
-            "secret-in-output", "sensitive_access", "high", "Secret pattern in recorded output",
+            "secret-in-output", "sensitive_access", severity, "Secret pattern in recorded output",
             "Recognized secret patterns were redacted from recorded model or tool output: "
             + ", ".join(matched) + ". Full secret values are not included in this alert. "
+            + basis +
             "Inspect the linked source and event to investigate potential exposure. "
             "Credential validity, malicious intent, and disclosure beyond the recording "
             "source are not verified.",
+            confidence=confidence,
         )]
     identity = []
     identifiers = event.attributes.get("context_identifiers", [])
@@ -106,13 +135,14 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
                     detail += f"; SHA-256: {fingerprint}"
                 identity.append(detail + ".")
     return [Finding(
-        "secret-in-context", "sensitive_access", "high", "Secret pattern in model context",
+        "secret-in-context", "sensitive_access", severity, "Secret pattern in model context",
         "Recognized secret patterns were redacted from recorded input/context evidence: "
         + ", ".join(matched) + ". Full secret values are not included in this alert. "
-        + " ".join(identity) + (" " if identity else "")
+        + basis + " ".join(identity) + (" " if identity else "")
         + "Use the linked source and Trail to locate the owning account/project; "
         "provider labels and fingerprints do not verify ownership. "
         "Credential validity, malicious intent, and delivery to a model are not verified.",
+        confidence=confidence,
     )]
 
 

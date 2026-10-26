@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -25,6 +27,7 @@ CREDENTIAL_FIELD = re.compile(
 AZURE_KEY_FIELD = re.compile(r"(?:^|_)azure(?:_[a-z0-9]+)*_key$", re.I)
 REASONING = {"reasoning", "reasoning_content", "chain_of_thought", "thinking", "analysis"}
 SAFE_METRICS = {"time_to_first_token_ms"}
+AUTHORIZATION = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+", re.I)
 PATTERNS = [
     (
         "reasoning_omitted",
@@ -53,7 +56,7 @@ PATTERNS = [
         ),
     ),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
-    ("authorization", re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+", re.I)),
+    ("authorization", AUTHORIZATION),
 ]
 ASSIGNMENT = re.compile(
     r"(?<![\w.-])(?P<prefix>(?P<name>[\w.-]*(?:password|passwd|secret|token|api[_-]?key|"
@@ -102,6 +105,33 @@ def parse_json(raw: bytes | str) -> JsonValue:
         raise ValueError("Non-finite JSON numbers are not supported")
 
     return JSON.validate_python(json.loads(raw, parse_constant=reject_constant))
+
+
+def credential_authorization(matched: str) -> bool:
+    scheme, value = matched.split(None, 1)
+    if scheme.casefold() == "basic":
+        try:
+            decoded = base64.b64decode(value.rstrip("."), validate=True)
+        except (ValueError, binascii.Error):
+            return False
+        username, separator, password = decoded.partition(b":")
+        if not separator:
+            return False
+        if password:
+            return True
+        try:
+            key = username.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+        return any(pattern.fullmatch(key) for category, pattern in PATTERNS
+                   if category == "credential_format")
+    if re.match(r"(?:your|example|placeholder|redacted|insert|replace)(?:[_-]|$)", value, re.I):
+        return False
+    return len(value) >= 16 and (
+        bool(re.search(r"[0-9]", value))
+        or bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value))
+        or len(value) >= 24 and value.isalpha()
+    )
 
 
 @dataclass(frozen=True)
@@ -175,7 +205,12 @@ def sanitize(
             if category == "reasoning_omitted" and not omit_reasoning:
                 continue
             def replace_match(match: re.Match[str], match_category: str = category) -> str:
-                identify_match(match_category, match.group(), location)
+                if match_category != "authorization" or credential_authorization(match.group()):
+                    if match_category == "authorization":
+                        counts["verified_authorization"] += 1
+                    identify_match(match_category, match.group(), location)
+                else:
+                    counts["unverified_authorization"] += 1
                 return MARKER
 
             raw, count = pattern.subn(replace_match, raw)
@@ -224,9 +259,21 @@ def sanitize(
                     sanitized_child = walk(child, depth + 1, child_location)
                     if (category and isinstance(child, str) and child.strip()
                             and not REDACTED_VALUE.fullmatch(child)):
-                        if sanitized_child == child:
-                            identify_match(category, child, child_location)
-                        counts[category] += 1
+                        authorization_matches = list(AUTHORIZATION.finditer(child))
+                        ambiguous_authorization = (
+                            category == "credential_field"
+                            and (normalized == "authorization"
+                                 or normalized.endswith("_authorization"))
+                            and (bool(authorization_matches) or bool(re.match(
+                                r"^\s*(?:Bearer|Basic)(?:\s|$)", child, re.I,
+                            )))
+                            and not any(credential_authorization(match.group())
+                                        for match in authorization_matches)
+                        )
+                        if not ambiguous_authorization:
+                            if sanitized_child == child:
+                                identify_match(category, child, child_location)
+                            counts[category] += 1
                     for identifier in identifiers[first_identifier:]:
                         identifier["context"] = f"{clean_key}: {MARKER}"[:240]
                         identifier["location"] = child_location

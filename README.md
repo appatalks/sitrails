@@ -72,14 +72,17 @@ For other installations, install optional tray support with
 (or `uv sync --extra tray` for a source checkout). Run `sitrails launch` in your
 graphical desktop session to start the recorder, tray, and dashboard together.
 
-The icon polls every five seconds: **green** means no open alerts, **yellow** means
-medium-severity alerts, and **red** means high-severity alerts. **Gray** means the
+The icon polls every five seconds and considers open alerts with medium or higher
+confidence: **green** means none meet that threshold, **yellow** means medium-severity
+alerts, and **red** means high-severity alerts. **Gray** means the
 recorder is unreachable or its alert response could not be read. Green is not a
 guarantee of safety or complete capture coverage.
 
 Choose **Open alerts** from the tray menu to review and acknowledge findings.
-The icon returns to green once no open alerts remain; other open findings keep
-their severity color. Resolved and suppressed alerts do not affect the color.
+The icon returns to green once no open alerts meet its confidence threshold;
+other qualifying findings keep their severity color. Low-confidence history is
+available in Alerts with **All confidence levels** selected. Resolved and suppressed
+alerts do not affect the color. See [confidence and alert noise](docs/ALERT_RULES.md#confidence-and-alert-noise).
 **Quit Sitrails** cleanly stops the recorder and tray without deleting evidence. If model requests are
 active or shutdown fails, the tray stays open so you can retry. Quitting does
 not change your login-startup preferences.
