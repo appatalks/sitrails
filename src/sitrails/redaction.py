@@ -12,11 +12,17 @@ from pydantic import JsonValue, TypeAdapter
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 MARKER = "[REDACTED]"
+REDACTED_VALUE = re.compile(r"\[REDACTED\][\s)\]}.,:;!?`>]*")
 SENSITIVE = re.compile(
     r"(?:^|_)(?:authorization|password|passwd|secret|api_?key|access_?token|"
     r"refresh_?token|id_?token|token|cookie|set_cookie|credential|private_?key)(?:$|_)",
     re.I,
 )
+CREDENTIAL_FIELD = re.compile(
+    r"(?:^|_)(?:authorization|password|passwd|secret|api_?key|access_?token|"
+    r"refresh_?token|id_?token|token|cookie|set_cookie|credential|private_?key)$", re.I,
+)
+AZURE_KEY_FIELD = re.compile(r"(?:^|_)azure(?:_[a-z0-9]+)*_key$", re.I)
 REASONING = {"reasoning", "reasoning_content", "chain_of_thought", "thinking", "analysis"}
 SAFE_METRICS = {"time_to_first_token_ms"}
 PATTERNS = [
@@ -50,11 +56,45 @@ PATTERNS = [
     ("authorization", re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+", re.I)),
 ]
 ASSIGNMENT = re.compile(
-    r"(?P<prefix>\b[\w.-]*(?:password|passwd|secret|token|api_?key|"
-    r"authorization|cookie|private_?key)[\w.-]*[ \t]*[:=][ \t]*)"
+    r"(?<![\w.-])(?P<prefix>(?P<name>[\w.-]*(?:password|passwd|secret|token|api[_-]?key|"
+    r"authorization|cookie|private_?key)[\w.-]*)[ \t]*[:=][ \t]*)"
     r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)",
     re.I,
 )
+CONTEXTUAL_PATTERNS = [
+    ("azure_storage_key", re.compile(
+        r"(?P<prefix>(?<![^\W_])account[_-]?key[ \t]*[:=][ \t]*)"
+        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+    )),
+    ("azure_shared_key", re.compile(
+        r"(?P<prefix>(?<![^\W_])shared[_-]?access[_-]?key[ \t]*[:=][ \t]*)"
+        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+    )),
+    ("azure_api_key", re.compile(
+        r"(?P<prefix>(?<![^\W_])(?:AZURE(?:_[a-z0-9]+)*_KEY|Ocp-Apim-Subscription-Key)"
+        r"[ \t]*[:=][ \t]*)"
+        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+    )),
+    ("sas_signature", re.compile(
+        r"(?P<prefix>[?&]sig=)(?P<value>(?:[A-Za-z0-9+/=_-]|%[A-Fa-f0-9]{2})+)", re.I,
+    )),
+    ("secret_assignment", ASSIGNMENT),
+]
+FIELD_CATEGORIES = {
+    "account_key": "azure_storage_key", "accountkey": "azure_storage_key",
+    "shared_access_key": "azure_shared_key", "sharedaccesskey": "azure_shared_key",
+}
+
+
+def credential_category(normalized: str) -> str | None:
+    for field_name, category in FIELD_CATEGORIES.items():
+        if normalized == field_name or normalized.endswith("_" + field_name):
+            return category
+    if AZURE_KEY_FIELD.search(normalized) or normalized.endswith("subscription_key"):
+        return "azure_api_key"
+    if CREDENTIAL_FIELD.search(normalized):
+        return "credential_field"
+    return None
 
 
 def parse_json(raw: bytes | str) -> JsonValue:
@@ -89,6 +129,11 @@ def sanitize(
             "private_key": "Private key", "jwt": "JWT (issuer not verified)",
             "authorization": "HTTP authorization (provider unknown)",
             "secret_assignment": "Secret assignment (provider unknown)",
+            "credential_field": "Sensitive field (provider unknown)",
+            "azure_storage_key": "Azure Storage account key (contextual match)",
+            "azure_shared_key": "Azure shared access key (contextual match)",
+            "azure_api_key": "Azure service key (contextual match)",
+            "sas_signature": "SAS signature (provider not verified)",
         }.get(category, "API key (provider unknown)")
         if category == "credential_format":
             for prefix, label in (
@@ -135,15 +180,25 @@ def sanitize(
 
             raw, count = pattern.subn(replace_match, raw)
             counts[category] += count
-        def replace_assignment(match: re.Match[str]) -> str:
-            assigned = match.group("value")
-            if assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
-                assigned = assigned[1:-1]
-            identify_match("secret_assignment", assigned, location)
-            return match.group("prefix") + MARKER
+        for category, pattern in CONTEXTUAL_PATTERNS:
+            def replace_assignment(match: re.Match[str], match_category: str = category) -> str:
+                assigned = match.group("value")
+                if assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
+                    assigned = assigned[1:-1]
+                if not assigned.strip() or REDACTED_VALUE.fullmatch(assigned):
+                    return match.group()
+                counts[match_category] += 1
+                if match_category == "secret_assignment":
+                    name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
+                    name = name.lower().replace("-", "_").replace(".", "_")
+                    if credential_category(name) is not None:
+                        counts["verified_secret_assignment"] += 1
+                        identify_match(match_category, assigned, location)
+                else:
+                    identify_match(match_category, assigned, location)
+                return match.group("prefix") + MARKER
 
-        raw, count = ASSIGNMENT.subn(replace_assignment, raw)
-        counts["secret_assignment"] += count
+            raw = pattern.sub(replace_assignment, raw)
         marker = raw.find(MARKER)
         excerpt = raw[max(0, marker - 80):max(0, marker - 80) + 240]
         for identifier in identifiers[first_identifier:]:
@@ -163,8 +218,18 @@ def sanitize(
                 clean_key = text(key)
                 metric = normalized in SAFE_METRICS and isinstance(child, (int, float))
                 child_location = f"{location}.{clean_key}"[:512]
-                if SENSITIVE.search(normalized) and not metric:
-                    walk(child, depth + 1, child_location)
+                category = credential_category(normalized)
+                if (SENSITIVE.search(normalized) or category is not None) and not metric:
+                    first_identifier = len(identifiers)
+                    sanitized_child = walk(child, depth + 1, child_location)
+                    if (category and isinstance(child, str) and child.strip()
+                            and not REDACTED_VALUE.fullmatch(child)):
+                        if sanitized_child == child:
+                            identify_match(category, child, child_location)
+                        counts[category] += 1
+                    for identifier in identifiers[first_identifier:]:
+                        identifier["context"] = f"{clean_key}: {MARKER}"[:240]
+                        identifier["location"] = child_location
                     result[clean_key] = MARKER
                     counts["sensitive_field"] += 1
                 else:

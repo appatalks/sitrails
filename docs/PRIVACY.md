@@ -61,7 +61,10 @@ ingestion; this is logical deletion, not a secure disk erasure guarantee.
 The filter removes sensitive structured fields (passwords, keys, credentials,
 tokens, authorization, cookies), PEM private keys, known API/token formats,
 JWTs, authorization text, and common secret assignments including `.env`
-style text. Nested JSON inside tool-argument strings is parsed and sanitized.
+style text. Contextual Azure account/shared-access key assignments, explicit
+Azure service-key fields, and SAS-style query signatures are also sanitized.
+Unlabelled opaque access keys can still be missed. Nested JSON inside
+tool-argument strings is parsed and sanitized.
 Hidden or unexposed reasoning is not captured. Copilot's serialized native
 `thinking` parts and SDK `think` tool outputs are omitted by default; the
 separate **Capture visible Copilot reasoning** setting opts into preserving
@@ -74,23 +77,28 @@ filtered unless included as an explicitly opted-in provider-reported part.
 This is best-effort and may remove legitimate literal-tag content. Category
 counts are retained without original secrets or paths.
 
-Context-secret alerts additionally retain bounded reviewer-identification metadata
-for newly captured context: a format-based provider/type hint, the first four and
+Context and output secret alerts additionally retain bounded reviewer-identification metadata
+for newly captured evidence: a format-based or contextual provider/type hint, the first four and
 last four characters of recognized API-key formats of at least 16 characters,
 and a SHA-256 comparison fingerprint of sufficiently long recognized values.
 Payload bodies remain fully redacted. JWT contents, private-key material,
 Basic-auth values, and short values have no visible-character previews;
-Basic-auth and short values have no fingerprint. Secret assignments can also
-receive identification metadata. Newly captured identifiers include a sanitized
+Basic-auth and short values have no fingerprint. Secret assignments and observed
+structured credential values can also receive identification metadata; contextual
+Azure keys and SAS signatures have no visible-character previews. Signature
+fingerprints use the exact captured spelling, including percent encoding.
+Newly captured identifiers include a sanitized
 field path and a sanitized context excerpt of at most 240 characters, including
 when routine audit retention is off. Up to 16 distinct identifiers are retained
-per captured event.
+per captured event. Identifiers collected recursively under a sensitive field
+use that field's masked context and location instead of excerpts or nested paths
+from its value.
 These identifiers are sensitive, secret-derived metadata, exposed through linked
 alert/event evidence and included in event exports or configured S3 forwarding.
 They do not establish the provider, account/project owner, or credential validity.
 Existing fully redacted data cannot reconstruct missing identifiers.
 
-For newly captured context, the recorder additionally keeps up to 256 original
+For newly captured context and output, the recorder additionally keeps up to 256 original
 secret matches of at most 4 KiB each in process memory for explicit click-to-reveal
 in Alert details. Older entries are evicted; stopping the recorder clears this
 cache. Only opaque reveal identifiers, never these original values, are written

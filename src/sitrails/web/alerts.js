@@ -133,7 +133,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       detailField(container, "Activity", event.kind);
       detailField(container, "Actor", event.actor.name);
       detailField(container, "Evidence", event.evidence.type);
-      if (alert.rule_id === "secret-in-context") {
+      if (["secret-in-context", "secret-in-output"].includes(alert.rule_id)) {
         const captured = node("section", undefined, "alert-secret-metadata");
         captured.append(node("h4", "Secret context"));
         const retained = secretIdentifiers(descriptor, event);
@@ -211,7 +211,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const summary = summaries[alert.rule_id] || alert.explanation.replace(/\s+/g, " ").trim();
         item.append(heading, node("p", summary.length > 160 ? `${summary.slice(0, 157)}...` : summary, "alert-summary"));
         item.append(node("p", `${formatTimestamp(alert.timestamp)} / ${alert.source} / ${alert.confidence} confidence / ${alert.status}`, "alert-meta"));
-        if (alert.rule_id === "secret-in-context") {
+        if (["secret-in-context", "secret-in-output"].includes(alert.rule_id)) {
           const preview = node("section", undefined, "alert-captured-secret");
           item.append(preview);
           loadSecretPreview(alert, preview);

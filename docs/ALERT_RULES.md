@@ -36,21 +36,41 @@ captured model request, including supported structured credential fields.
 Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS permanent
 and temporary access key IDs, GitLab personal tokens, selected Stripe secret and
 restricted keys, npm tokens, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
-and Bearer/Basic authorization strings. Detection uses redaction category counts;
+and Bearer/Basic authorization strings. Contextual detection also covers Azure
+Storage `AccountKey` and Service Bus/Event Hubs-style `SharedAccessKey` assignments,
+explicit `AZURE_KEY`/`AZURE_*_KEY` variables (including prefixes such as `VITE_`),
+`Ocp-Apim-Subscription-Key` headers, `api-key`
+assignments, and URL/query `sig` parameters used by SAS tokens. Signature parameters
+are not verified as Azure-issued. Structured credential fields and generic secret
+assignments create findings when nonempty credential values are observed, even
+without a provider-specific key format. Detection uses redaction category counts;
 the finding never includes the full credential value. It does not validate credentials
 or establish that a model received them. Synthetic examples can also match.
-Assistant-output events, omitted reasoning, and sensitive field names alone do
-not trigger this rule. It does not detect every arbitrary password or unknown
-token format. Model-request history is still context even when it contains a
+Assistant-output events, omitted reasoning, empty or already-redacted credential
+values, and sensitive field names alone do not trigger this rule. A bare opaque
+Azure access key without a recognized field or assignment can still be missed.
+It does not detect every arbitrary password or unknown token format.
+Credential receipts require a credential-bearing field or assignment name.
+Metadata such as `token_type`, `authorization_endpoint`, `max_tokens`, and
+tokenizer declarations can still be conservatively masked without creating
+credential receipts or secret alerts. Azure key-vault names/endpoints and
+`SharedAccessKeyName` are not treated as keys. Actual recognized credential
+formats remain detectable regardless of the enclosing field name.
+Model-request history is still context even when it contains a
 previous assistant response or tool result.
 
-For newly captured context, the alert includes a likely provider/type and a
+For newly captured context and output, the alert includes a likely provider/type and a
 SHA-256 comparison fingerprint for sufficiently long recognized values. API-key
 formats of at least 16 characters also show the first four and last four characters,
 for example `ghp_...[REDACTED]...3456`. Captured payloads still use full redaction.
 JWT contents, private-key material, Basic-auth values, and short values do not
 receive visible character previews. Basic-auth and short values have no fingerprint.
 Up to 16 distinct identifiers are retained per captured event.
+
+Contextual keys, SAS signatures, and generic credential values remain fully masked
+in identifier previews. Their fingerprints cover the exact matched value,
+including percent encoding in a signature; no URL decoding or validity check is
+performed.
 
 These identifiers help a reviewer compare keys in the relevant provider's
 console or internal inventory; a fingerprint is SHA-256 of the matched value,
@@ -67,8 +87,10 @@ rescan cannot invent missing redaction receipts. Review local retention and purg
 older evidence where appropriate; updating does not sanitize historical objects.
 
 Existing evidence is queued once for a bounded rescan. Historical events can
-only be flagged if the necessary redaction counts were retained. Metadata-only
-capture, omitted bodies, or sources without those counts can leave gaps; zero
+only be flagged if the necessary redaction counts were retained. Legacy
+`secret_assignment` counts alone cannot establish that a
+nonempty credential was observed; new assignments use a separate verified receipt.
+Metadata-only capture, omitted bodies, or sources without those counts can leave gaps; zero
 findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.
@@ -81,10 +103,11 @@ assistant message, EVA assistant turn, or reported tool completion. A tool
 completion can include echoed input as well as results; the finding identifies
 the recorded event, not a verified origin or destination of the secret.
 
-This rule uses redaction counts, not full secret values, and does not add masked
-identifiers to output events. It does not validate credentials, establish malicious
-intent, or prove disclosure beyond the recording source. Ordinary sensitive field
-names, omitted reasoning, and arbitrary unrecognized passwords do not trigger it.
+This rule uses the same credential redaction receipts and masked identifier details
+as the context rule. It does not validate credentials, establish malicious
+intent, or prove disclosure beyond the recording source. Sensitive field names
+without observed credential values, omitted reasoning, and arbitrary unlabelled
+passwords do not trigger it.
 Late supported payload enrichments link to the original event. Threat-only mode
 retains reduced evidence for these findings too.
 

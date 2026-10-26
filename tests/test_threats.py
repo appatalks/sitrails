@@ -266,6 +266,12 @@ async def test_threat_only_otel_retains_secret_findings_not_routine_spans(settin
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
         ) as http:
             benign = deepcopy(trace_request())
+            tool_attributes = benign["resourceSpans"][0]["scopeSpans"][0]["spans"][2]["attributes"]
+            for item in tool_attributes:
+                if item["key"] == "gen_ai.tool.call.arguments":
+                    arguments = json.loads(item["value"]["stringValue"])
+                    arguments.pop("password")
+                    item["value"]["stringValue"] = json.dumps(arguments)
             attributes = benign["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
             for item in attributes:
                 if item["key"] == "gen_ai.input.messages":
@@ -276,8 +282,10 @@ async def test_threat_only_otel_retains_secret_findings_not_routine_spans(settin
             response = await http.post("/v1/traces", json=trace_request(trace_id="e" * 32))
             assert response.status_code == 200
             report = (await http.get("/api/alerts")).json()
-            assert report["total"] == 1
-            assert report["items"][0]["rule_id"] == "secret-in-context"
+            assert report["total"] == 2
+            assert {item["rule_id"] for item in report["items"]} == {
+                "secret-in-context", "secret-in-output",
+            }
             for payload in store.objects.path.iterdir():
                 assert "Routine OTLP" not in payload.read_text()
                 assert "Visible answer" not in payload.read_text()
@@ -814,7 +822,8 @@ def test_session_secret_reveal_browser(settings, request, width):
 
 
 @pytest.mark.parametrize("width", [1440, 390])
-def test_secret_context_alert_browser(settings, request, width):
+@pytest.mark.parametrize("kind", ["model.request", "model.response"])
+def test_secret_context_alert_browser(settings, request, width, kind):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from dataclasses import replace
@@ -826,7 +835,7 @@ def test_secret_context_alert_browser(settings, request, width):
 
     store = Store(settings.home)
     secret = "sk-syntheticBrowserContext123456789"
-    store.append(tool_event("model.request"), {"messages": [
+    store.append(tool_event(kind), {"messages": [
         {"role": "system", "content": "Large recorded context " + "x" * 70000},
         {"role": "system", "content": "Synthetic context: " + secret},
     ]})
@@ -838,12 +847,16 @@ def test_secret_context_alert_browser(settings, request, width):
                 page.goto(base + "/#alerts")
                 expect(page.locator(".alert-item")).to_have_count(1)
                 expect(page.locator(".alert-item")).to_contain_text(
-                    "Secret pattern in model context"
+                    "Secret pattern in model context" if kind == "model.request"
+                    else "Secret pattern in recorded output"
                 )
                 summary = page.locator(".alert-summary")
                 expect(summary).to_have_text(
                     "Secret pattern detected in model context. "
                     "Review the captured secret below."
+                    if kind == "model.request" else
+                    "Secret pattern detected in recorded model or tool output. "
+                    "Review the linked evidence."
                 )
                 expect(summary).not_to_contain_text("SHA-256")
                 assert summary.evaluate(
@@ -852,14 +865,13 @@ def test_secret_context_alert_browser(settings, request, width):
                 )
                 expect(page.locator(".alert-explanation")).not_to_be_visible()
                 expect(page.locator(".alert-item")).to_contain_text("API/access key format")
-                expect(page.locator(".alert-item")).to_contain_text("sk-s...[REDACTED]...6789")
-                expect(page.locator(".alert-item")).to_contain_text("SHA-256:")
                 expect(page.locator("body")).not_to_contain_text(secret)
                 page.locator("#alerts-severity").select_option("high")
                 expect(page.locator(".alert-item")).to_have_count(1)
                 page.locator(".alert-details summary").click()
                 expect(page.locator(".alert-explanation")).to_be_visible()
-                expect(page.locator(".alert-explanation")).to_contain_text("SHA-256:")
+                if kind == "model.request":
+                    expect(page.locator(".alert-explanation")).to_contain_text("SHA-256:")
                 captured = page.locator(".alert-captured-secret")
                 expect(captured).to_contain_text("Captured secret")
                 expect(captured).to_contain_text("sk-s...[REDACTED]...6789")
@@ -932,6 +944,133 @@ def test_context_secret_formats_inside_masked_fields(tmp_path, field, secret):
     assert recorded.redactions["sensitive_field"] == 1
     assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
     assert secret not in json.dumps(report)
+
+
+@pytest.mark.parametrize("kind", ["user.message", "model.response", "tool.completed"])
+@pytest.mark.parametrize("template,provider", [
+    ("DefaultEndpointsProtocol=https;AccountName=fixture;AccountKey={secret};"
+     "EndpointSuffix=core.windows.net", "Azure Storage account key"),
+    ("Endpoint=sb://fixture.servicebus.windows.net/;SharedAccessKeyName=fixture;"
+     "SharedAccessKey={secret}", "Azure shared access key"),
+    ("https://fixture.blob.core.windows.net/container?sv=2023-11-03&sp=r&sig={secret}",
+     "SAS signature"),
+    ("AZURE_OPENAI_API_KEY={secret}", "Azure service key"),
+    ("AZURE_STORAGE_KEY={secret}", "Azure service key"),
+    ("Ocp-Apim-Subscription-Key: {secret}", "Azure service key"),
+    ("api-key: {secret}", "Secret assignment"),
+    ({"api_key": "{secret}"}, "Sensitive field"),
+    ({"AccountKey": "{secret}"}, "Azure Storage account key"),
+    ({"SharedAccessKey": "{secret}"}, "Azure shared access key"),
+    ({"AZURE_STORAGE_KEY": "{secret}"}, "Azure service key"),
+    ({"Ocp-Apim-Subscription-Key": "{secret}"}, "Azure service key"),
+])
+def test_contextual_secret_observability(tmp_path, kind, template, provider):
+    secret = "SyntheticAzureCredential0123456789+/=="
+    payload = ({key: value.format(secret=secret) for key, value in template.items()}
+               if isinstance(template, dict) else template.format(secret=secret))
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event(kind), {"content": payload})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    descriptor = store.event_payload(recorded.event_id)
+    assert provider in json.dumps(descriptor["context_identifiers"])
+    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(recorded.model_dump(mode="json"))
+    assert secret not in json.dumps(report)
+    assert hashlib.sha256(secret.encode()).hexdigest() in json.dumps(descriptor)
+
+
+@pytest.mark.parametrize("payload", [
+    {"token_type": "Bearer"}, {"authorization_endpoint": "https://auth.invalid"},
+    {"max_tokens": "2048"}, {"token_count": "12"},
+    {"api_key": "[REDACTED])"},
+    "max_tokens=2048", "token_count: 12", 'tokenizer = AutoTokenizer.from_pretrained("gpt2")',
+])
+def test_review_metadata_does_not_generate_secret_alerts(tmp_path, payload):
+    from sitrails.redaction import sanitize
+
+    sanitized = sanitize(payload, identify=True)
+    assert not sanitized.identifiers
+    assert not detect_context_secrets(tool_event("user.message"), sanitized.counts)
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event("user.message"), {"content": payload})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.trails()["total"] == 0
+
+
+@pytest.mark.parametrize("payload", [
+    "password=[REDACTED]", 'password=""', "max_tokens=2048",
+])
+def test_review_legacy_assignment_receipt_is_not_credential_evidence(tmp_path, payload):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message", redactions={"secret_assignment": 1}),
+                 {"content": payload})
+    with store.connection() as db:
+        db.execute("INSERT INTO preferences VALUES ('secret-context-scan-version','3') "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        db.execute("UPDATE threat_scan SET last_seq=(SELECT max(seq) FROM events),checked=1")
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.threat_alerts(AlertQuery())["coverage"]["checked"] == 1
+
+
+@pytest.mark.parametrize("kind", ["user.message", "model.response"])
+def test_review_sensitive_fragments_never_reach_stored_metadata(tmp_path, kind):
+    store = Store(tmp_path / "data")
+    prefix = "OpaqueSensitivePrefix012345"
+    secret = "SyntheticSignature0123456789"
+    event = store.append(tool_event(kind), {"password": [{"nested": prefix + "?sig=" + secret}]})
+    store.scan_threats()
+    descriptor = store.event_payload(event.event_id)
+    serialized = json.dumps({
+        "event": store.event(event.event_id),
+        "descriptor": descriptor,
+        "payload": store.objects.get(event.payload_ref),
+        "alerts": store.threat_alerts(AlertQuery()),
+        "forwarding": store.forwarding_batch(0),
+    }, default=str)
+    assert prefix not in serialized
+    assert secret not in serialized
+    assert descriptor["context_identifiers"][0]["context"] == "password: [REDACTED]"
+
+
+@pytest.mark.parametrize("suffix", ["#download", ")", ")."])
+def test_review_stored_sas_fingerprint_and_reveal_exclude_suffix(tmp_path, suffix):
+    store = Store(tmp_path / "data")
+    secret = "SyntheticSignature0123456789%3D"
+    event = store.append(tool_event("user.message"), {
+        "content": "https://fixture.blob.core.windows.net/c?sig=" + secret + suffix,
+    })
+    identifier = store.event_payload(event.event_id)["context_identifiers"][0]
+    assert identifier["fingerprint"] == hashlib.sha256(secret.encode()).hexdigest()
+    assert store.reveal_secret(event.event_id, UUID(identifier["reveal_id"])) == secret
+    assert suffix in json.dumps(store.objects.get(event.payload_ref))
+
+
+def test_secret_receipt_upgrade_rescans_once_without_resetting_review(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "Bearer synthetic-reviewed"})
+    store.scan_threats()
+    reviewed = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(reviewed["alert_id"]), "resolved")
+    event = store.append(tool_event("user.message"), {"content": "password=synthetic-history"})
+    with store.connection() as db:
+        db.execute("UPDATE preferences SET value='3' WHERE key='secret-context-scan-version'")
+        db.execute("UPDATE threat_scan SET last_seq=(SELECT max(seq) FROM events),checked=2")
+    store.scan_threats(limit=1)
+    assert store.threat_alerts(AlertQuery())["coverage"]["pending"] == 1
+    store.scan_threats(limit=1)
+    report = store.threat_alerts(AlertQuery(status="open"))
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(event.event_id)
+    assert store.threat_alerts(AlertQuery(status="resolved"))["items"][0]["alert_id"] == (
+        reviewed["alert_id"]
+    )
+    Store(store.home).scan_threats(limit=1)
+    assert store.threat_alerts(AlertQuery())["coverage"]["checked"] == 2
 
 
 @pytest.mark.parametrize("arguments,expected", [

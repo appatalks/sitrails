@@ -562,13 +562,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "3":
+            if context_version is None or context_version["value"] != "4":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','3') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','4') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -830,6 +830,7 @@ class Store:
                 payload, omit_reasoning=not preserve_reasoning,
                 identify=clean.kind in {
                     "model.request", "user.message", "eva.turn.user", "capture.payload",
+                    "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
                 },
                 on_secret=self._remember_secret if retain_secrets else None,
             )
