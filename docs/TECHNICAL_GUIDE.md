@@ -5,6 +5,10 @@
 Installation, capture coverage, navigation, monitoring, configuration, privacy,
 and developer guidance for Sitrails.
 
+New readers: start with [benefits and coverage gaps](BENEFITS_AND_GAPS.md) and
+[VS Code setup and verification](VSCODE_SETUP.md). This reference retains
+advanced configuration and source-specific details.
+
 ## Contents
 
 - [Getting started](#quick-start-passive-copilot-capture)
@@ -197,21 +201,17 @@ original source; Sitrails retains already imported evidence.
 
 ### Set up with your VS Code assistant
 
-Paste this prompt into Copilot Chat in **Agent mode**, or another VS Code
-assistant with terminal and settings-file access:
-
-```text
-Read and follow https://raw.githubusercontent.com/appatalks/sitrails/main/.github/skills/sitrails-setup/SKILL.md to install Sitrails and configure local Copilot OpenTelemetry.
-```
-
-The [setup skill](../.github/skills/sitrails-setup/SKILL.md) covers consent,
-installation, preserving settings, reloading VS Code, and live verification.
-With this repository open in a skills-enabled VS Code workspace, you can also
-invoke `/sitrails-setup`. The URL prompt works without installing the skill
-locally. Manual setup is documented in the
-[Copilot Chat exporter guide](#capture-built-in-copilot-chat-through-opentelemetry).
+Use the [assisted setup prompt](VSCODE_SETUP.md#assisted-setup), or invoke
+`/sitrails-setup` with this repository open in a skills-enabled workspace.
+The guide covers consent, installation, preserving JSONC settings, both editor
+pipelines, and verification. The [setup skill](../.github/skills/sitrails-setup/SKILL.md)
+requires permission for settings and lifecycle changes; it must not infer
+capture success from configuration alone.
 
 ### Coverage, not a universal-capture claim
+
+For product fit and visibility beyond these supported sources, read
+[benefits and coverage gaps](BENEFITS_AND_GAPS.md).
 
 | Source | Automatic capture | Important boundary |
 |---|---|---|
@@ -238,66 +238,17 @@ request pairing. The GUI shows payload policy, source health, omissions, and
 ### Capture built-in Copilot Chat through OpenTelemetry
 
 Sitrails can receive VS Code's supported Copilot Chat telemetry without
-rerouting the model endpoint. Start the local receiver:
+rerouting the model endpoint. Follow [VS Code setup](VSCODE_SETUP.md) for
+installation, extension-host and native Agent Host settings, privacy choices,
+restart requirements, troubleshooting, and actual-receipt verification.
 
-```sh
-sitrails start
-```
+The local OTLP/HTTP receiver is enabled by default. `--no-otel` or
+`SITRAILS_OTEL_ENABLED=false` disables it; explicit `--otel` overrides that
+environment opt-out. For releases up to v0.3.2, explicitly enable `--otel`.
 
-The local OTLP/HTTP receiver is enabled by default. Disable it with
-`--no-otel` or `SITRAILS_OTEL_ENABLED=false`; `--otel` explicitly enables it
-even when that environment variable is false. CLI switches take precedence.
-For releases up to v0.3.2, explicitly use `sitrails start --otel`.
-
-For assisted setup, paste the [suggested VS Code setup prompt](#set-up-with-your-vs-code-assistant)
-into your assistant. For manual setup, open the Command Palette and choose
-**Preferences: Open User Settings (JSON)**, then merge these keys into the
-existing settings object without replacing unrelated preferences:
-
-```json
-{
-  "github.copilot.chat.otel.enabled": true,
-  "github.copilot.chat.otel.exporterType": "otlp-http",
-  "github.copilot.chat.otel.otlpEndpoint": "http://127.0.0.1:8000",
-  "github.copilot.chat.otel.captureContent": true
-}
-```
-
-Save the settings and run **Developer: Reload Window**. Configure and reload
-**Stable VS Code and Insiders separately** if you use both. Once the window
-reloads, complete a short Copilot Chat turn and open Sitrails at
-**http://127.0.0.1:8000**. The installer does not edit VS Code settings or reload
-editor windows.
-
-Native **Agent Host** sessions use a separate exporter from the extension-host
-Copilot Chat pipeline above. If only auxiliary models appear in OTLP while
-the selected model appears only in saved sessions, configure the Agent Host
-exporter too:
-
-```json
-{
-  "chat.agentHost.otel.enabled": true,
-  "chat.agentHost.otel.exporterType": "otlp-http",
-  "chat.agentHost.otel.otlpEndpoint": "http://127.0.0.1:8000",
-  "chat.agentHost.otel.captureContent": false
-}
-```
-
-Metadata-only export is sufficient to test token coverage. Enable Agent Host
-content capture only with explicit consent. Its configuration is bound at
-process startup; use **Restart Local Agent Host** when available, after finishing
-active agent work, or restart the editor. A window reload may leave an existing
-shared runtime alive. Verify the selected model's received usage, not merely
-an increase in auxiliary-model counters. See the
+Upstream exporter references:
 [Agent Host OTel pipeline](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/OTEL.md)
 and [extension-host exporter guide](https://github.com/microsoft/vscode/blob/main/extensions/copilot/docs/monitoring/agent_monitoring.md).
-
-To verify delivery, compare the `otel.traces.received_spans` and
-`otel.metrics.received_points` counters at `/api/status` before and after the
-test turn, allowing time for exporter flushes. Trace receipt verifies OTLP
-delivery; saved-session activity alone does not. A received trace does not
-guarantee that every content field is present. Keep the Sitrails process running
-while capturing.
 
 The receiver accepts local OTLP/HTTP JSON or protobuf at `/v1/traces` and
 `/v1/metrics`. With content capture enabled in VS Code and payload capture

@@ -56,7 +56,8 @@ the running recorder and tray.
 
 Open **http://127.0.0.1:8000**, keep the recorder running, and continue using
 your AI tools. For assisted setup and optional Copilot content export, follow
-the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
+the [VS Code setup guide](docs/VSCODE_SETUP.md). Review
+[benefits and coverage gaps](docs/BENEFITS_AND_GAPS.md) before relying on capture.
 
 ### Desktop tray
 
@@ -120,6 +121,6 @@ Redaction is best-effort; recorded evidence can still be sensitive.
 
 ## Documentation
 
-[Setup and usage](docs/TECHNICAL_GUIDE.md) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
+[Benefits and gaps](docs/BENEFITS_AND_GAPS.md) · [VS Code setup](docs/VSCODE_SETUP.md) · [Technical reference](docs/TECHNICAL_GUIDE.md) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
 
 [Report an issue](https://github.com/appatalks/sitrails/issues) · [Contribute](docs/DEVELOPMENT.md) · [MIT license](LICENSE)
