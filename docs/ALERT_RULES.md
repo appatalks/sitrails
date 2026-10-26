@@ -78,8 +78,12 @@ Supported patterns are API/access-key formats (OpenAI-style, GitHub, AWS permane
 and temporary access key IDs, GitLab personal tokens, selected Stripe secret and
 restricted keys, npm tokens, Slack, and Google API keys), private-key blocks, JWT-shaped strings,
 and qualified Bearer/Basic authorization strings. Basic values must decode as
-password-bearing credentials; Bearer values must be sufficiently long and token-like,
-excluding common placeholder prefixes. Broad authorization masking alone is not
+password-bearing credentials or a recognized API/access-key username with an empty
+password; trailing sentence periods do not prevent qualification. Bearer values
+must be sufficiently long and token-like; punctuation alone does not qualify
+compound prose words. Common placeholder prefixes, scheme-only values, templates,
+and scheme-prefixed redaction markers do not create credential-field receipts.
+Broad authorization masking alone is not
 enough for a new alert. Contextual detection also covers Azure
 Storage `AccountKey` and Service Bus/Event Hubs-style `SharedAccessKey` assignments,
 explicit `AZURE_KEY`/`AZURE_*_KEY` variables (including prefixes such as `VITE_`),

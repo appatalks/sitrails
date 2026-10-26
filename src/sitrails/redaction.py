@@ -111,15 +111,26 @@ def credential_authorization(matched: str) -> bool:
     scheme, value = matched.split(None, 1)
     if scheme.casefold() == "basic":
         try:
-            decoded = base64.b64decode(value, validate=True)
+            decoded = base64.b64decode(value.rstrip("."), validate=True)
         except (ValueError, binascii.Error):
             return False
-        _, separator, password = decoded.partition(b":")
-        return bool(separator and password)
+        username, separator, password = decoded.partition(b":")
+        if not separator:
+            return False
+        if password:
+            return True
+        try:
+            key = username.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+        return any(pattern.fullmatch(key) for category, pattern in PATTERNS
+                   if category == "credential_format")
     if re.match(r"(?:your|example|placeholder|redacted|insert|replace)(?:[_-]|$)", value, re.I):
         return False
     return len(value) >= 16 and (
-        len(value) >= 24 or bool(re.search(r"[0-9+/_.=-]", value))
+        bool(re.search(r"[0-9]", value))
+        or bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value))
+        or len(value) >= 24 and value.isalpha()
     )
 
 
@@ -253,7 +264,9 @@ def sanitize(
                             category == "credential_field"
                             and (normalized == "authorization"
                                  or normalized.endswith("_authorization"))
-                            and bool(authorization_matches)
+                            and (bool(authorization_matches) or bool(re.match(
+                                r"^\s*(?:Bearer|Basic)(?:\s|$)", child, re.I,
+                            )))
                             and not any(credential_authorization(match.group())
                                         for match in authorization_matches)
                         )

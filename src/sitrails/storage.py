@@ -636,16 +636,13 @@ class Store:
                     )
                     if finding.rule_id in {"secret-in-context", "secret-in-output"}:
                         confidence_guard = (
-                            " AND CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 "
-                            "ELSE 1 END <= ?" if event.kind == "capture.payload" else ""
+                            " AND (CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 "
+                            "ELSE 1 END <= ? OR (severity='high' AND confidence='medium'))"
                         )
                         parameters: list[str | int] = [
                             finding.severity, finding.confidence, finding.explanation, alert_id,
+                            {"low": 1, "medium": 2, "high": 3}[finding.confidence],
                         ]
-                        if confidence_guard:
-                            parameters.append({"low": 1, "medium": 2, "high": 3}[
-                                finding.confidence
-                            ])
                         db.execute(
                             "UPDATE threat_alerts SET severity=?,confidence=?,explanation=? "
                             "WHERE alert_id=?" + confidence_guard, parameters,

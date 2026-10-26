@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from uuid import UUID, uuid4
@@ -413,7 +414,9 @@ def test_output_secrets_redacted_retained_and_enriched(tmp_path, retain_audit):
 
 def test_output_secret_historical_rescan_preserves_review(tmp_path):
     store = Store(tmp_path / "data")
-    event = store.append(tool_event("assistant.message"), {"content": "Bearer synthetic-secret"})
+    event = store.append(tool_event("assistant.message"), {
+        "content": "Bearer synthetic-secret-123456789",
+    })
     store.scan_threats()
     alert = store.threat_alerts(AlertQuery())["items"][0]
     store.review_alert(UUID(alert["alert_id"]), "resolved")
@@ -692,7 +695,7 @@ def test_context_secret_rule_rescans_existing_redacted_events_once(tmp_path):
     "github_pat_syntheticContextSecret1234", "AKIA0000000000000000",
     "xoxb-synthetic-context-1234", "AIza" + "SYNTHETIC" * 4,
     "eyJzeW50aGV0aWMiOiJ0ZXN0In0.eyJub3RfcmVhbCI6dHJ1ZX0.c3ludGhldGlj",
-    "Bearer synthetic-context-not-a-real-credential",
+    "Bearer synthetic-context-not-a-real-credential-123456789",
     "-----BEGIN PRIVATE KEY-----\nsynthetic-not-a-real-key\n-----END PRIVATE KEY-----",
 ])
 def test_real_context_patterns_are_alerted_only_after_redaction(tmp_path, secret):
@@ -988,7 +991,7 @@ def test_secret_context_alert_browser(settings, request, width, kind):
 
 @pytest.mark.parametrize("field,secret", [
     ("api_key", "sk-syntheticStructuredContext123456789"),
-    ("authorization", "Bearer synthetic-context-not-a-real-credential"),
+    ("authorization", "Bearer synthetic-context-not-a-real-credential-123456789"),
 ])
 def test_context_secret_formats_inside_masked_fields(tmp_path, field, secret):
     store = Store(tmp_path / "data")
@@ -1064,8 +1067,14 @@ def test_review_metadata_does_not_generate_secret_alerts(tmp_path, payload):
     "HTTP Basic authorization is supported.",
     "Use Bearer token authentication.",
     "Authorization: Bearer YOUR_TOKEN_HERE",
+    "Bearer tokens/credentials",
+    "Bearer authorization-header",
+    "Bearer access-token-lifetime",
 ])
 def test_authorization_prose_is_redacted_without_alerts(tmp_path, kind, text):
+    from sitrails.redaction import sanitize
+
+    assert not sanitize({"content": text}, identify=True).identifiers
     store = Store(tmp_path / "data")
     store.audit_trails_enabled = False
     recorded = store.append(tool_event(kind), {"content": text})
@@ -1077,8 +1086,13 @@ def test_authorization_prose_is_redacted_without_alerts(tmp_path, kind, text):
 
 @pytest.mark.parametrize("text", [
     "Basic authorization", "Bearer YOUR_TOKEN_HERE", "Bearer token",
+    "Bearer <token>", "Bearer ${TOKEN}", "Bearer [REDACTED]", "Bearer",
+    "Basic <credentials>", "Basic ${CREDENTIALS}", "Basic [REDACTED]", "Basic",
 ])
 def test_authorization_placeholder_fields_do_not_alert(tmp_path, text):
+    from sitrails.redaction import sanitize
+
+    assert not sanitize({"authorization": text}, identify=True).identifiers
     store = Store(tmp_path / "data")
     event = store.append(tool_event("model.request"), {"authorization": text})
     store.scan_threats()
@@ -1090,9 +1104,13 @@ def test_authorization_placeholder_fields_do_not_alert(tmp_path, text):
     "Bearer synthetic-authorization-123456789",
     "Basic c3ludGhldGljOnRlc3Qtb25seS1wYXNzd29yZA==",
     "Basic OnN5bnRoZXRpYy1vbmx5LXRva2Vu",
+    "Basic c3ludGhldGljOnRlc3Qtb25seS1wYXNzd29yZA==.",
+    "Basic " + base64.b64encode(b"ghp_syntheticBasicUsername123456789:").decode(),
 ])
-def test_credential_authorization_has_medium_confidence(tmp_path, text):
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_credential_authorization_has_medium_confidence(tmp_path, text, retain_audit):
     store = Store(tmp_path / "data")
+    store.audit_trails_enabled = retain_audit
     event = store.append(tool_event("model.request"), {"content": text})
     store.scan_threats()
     alert = store.threat_alerts(AlertQuery())["items"][0]
@@ -1127,14 +1145,24 @@ def test_weaker_enrichment_preserves_strong_secret_confidence(tmp_path, initial_
     assert report["items"][0]["severity"] == "high"
     with store.connection() as db:
         db.execute("UPDATE preferences SET value='4' WHERE key='secret-context-scan-version'")
-    store.scan_threats()
-    assert store.threat_alerts(AlertQuery(min_confidence="high"))["total"] == 1
+    for _ in range(3):
+        store.scan_threats(limit=1)
+        report = store.threat_alerts(AlertQuery(min_confidence="high", status="acknowledged"))
+        assert report["total"] == 1
+        assert report["items"][0]["alert_id"] == alert["alert_id"]
 
 
-def test_legacy_authorization_rescan_preserves_review_and_evidence(tmp_path):
+@pytest.mark.parametrize("enriched_only", [False, True])
+def test_legacy_authorization_rescan_preserves_review_and_evidence(tmp_path, enriched_only):
     store = Store(tmp_path / "data")
-    event = store.append(tool_event("user.message", redactions={"authorization": 1}),
-                         {"content": "[REDACTED]"})
+    event = store.append(tool_event("user.message", redactions=(
+        {} if enriched_only else {"authorization": 1}
+    )), {"content": "[REDACTED]"})
+    if enriched_only:
+        store.append(event.model_copy(update={
+            "event_id": uuid4(), "kind": "capture.payload", "redactions": {"authorization": 1},
+            "attributes": {"enriches_event_id": str(event.event_id)},
+        }), {"content": "[REDACTED]"})
     original = store.event(event.event_id)
     store.scan_threats()
     alert = store.threat_alerts(AlertQuery(min_confidence=""))["items"][0]
@@ -1225,7 +1253,7 @@ def test_review_stored_sas_fingerprint_and_reveal_exclude_suffix(tmp_path, suffi
 
 def test_secret_receipt_upgrade_rescans_once_without_resetting_review(tmp_path):
     store = Store(tmp_path / "data")
-    store.append(tool_event("user.message"), {"content": "Bearer synthetic-reviewed"})
+    store.append(tool_event("user.message"), {"content": "Bearer synthetic-reviewed-123456789"})
     store.scan_threats()
     reviewed = store.threat_alerts(AlertQuery())["items"][0]
     store.review_alert(UUID(reviewed["alert_id"]), "resolved")
