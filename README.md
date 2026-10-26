@@ -60,9 +60,11 @@ the [setup guide](docs/TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture).
 
 ### Desktop tray
 
-The one-command installer includes tray dependencies on macOS and Linux, but does
-not start anything or change login-startup preferences. Opening the app launcher
-starts the tray when a graphical session and a menu-capable backend are available.
+The one-command installer includes tray and S3 forwarding dependencies on macOS
+and Linux, so reinstalling preserves support for saved forwarding settings. It
+does not enable forwarding, start anything, or change login-startup preferences.
+Opening the app launcher starts the tray when a graphical session and a
+menu-capable backend are available.
 
 For other installations, install optional tray support with
 `uv tool install --upgrade 'sitrails[tray]'`

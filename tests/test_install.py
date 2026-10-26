@@ -40,8 +40,9 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
             '  if [ "$(uname -s)" = Linux ]; then\n'
             f'    {shlex.quote(sys.executable)} -c '
             + shlex.quote(
-                "from pathlib import Path; from sitrails.config import Settings; "
+                "import sys; from pathlib import Path; from sitrails.config import Settings; "
                 "from sitrails.launcher import install_launcher; "
+                "sys.platform = 'linux'; "
                 "print(install_launcher(Settings(home=Path.home() / '.sitrails')))"
             ) + '\n  fi\n'
             'fi\nprintf "%s\\n" "$*"\n'
@@ -75,7 +76,7 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
     assert "Either starts the recorder and tray in the background" in result.stdout
     assert "start --otel" not in result.stdout
     assert "another terminal" not in result.stdout
-    assert "sitrails[tray] @ https://github.com/appatalks/sitrails/" in result.stdout
+    assert "sitrails[tray,s3] @ https://github.com/appatalks/sitrails/" in result.stdout
     assert "--extra" not in result.stdout
     launcher = data_home / "applications" / "sitrails.desktop"
     if launcher_fails:
