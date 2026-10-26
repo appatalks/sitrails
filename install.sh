@@ -48,7 +48,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   done
 fi
 UV_TOOL_BIN_DIR="$bin_dir" "$uv_bin" tool install "${tool_options[@]}" \
-  'sitrails[tray] @ https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz'
+  'sitrails[tray,s3] @ https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz'
 
 if [[ -n "$linux_python" ]]; then
   tool_dir="$("$uv_bin" tool dir)"
