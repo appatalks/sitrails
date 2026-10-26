@@ -252,6 +252,10 @@ def sanitize(
                         and source[:match.start()].endswith("`")
                         and "`" in source[match.end():].split("\n", 1)[0]
                     )
+                    if fingerprint:
+                        counts["github_auth_fingerprint"] += 1
+                    if shell_example:
+                        counts["github_cli_example"] += 1
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example):
                         counts["verified_secret_assignment"] += 1

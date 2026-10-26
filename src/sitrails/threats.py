@@ -20,6 +20,21 @@ SENSITIVE = re.compile(
 )
 SAMPLE = re.compile(r"\.env\.(?:example|sample|template|dist)(?=$|[\s'\";|&])", re.IGNORECASE)
 
+SECRET_PATTERNS = {
+    "github_cli_example": "GitHub CLI empty-token example",
+    "github_auth_fingerprint": "GitHub authentication fingerprint",
+}
+DEFAULT_ALERT_IGNORES = [
+    AlertIgnore.model_validate({
+        "id": f"ignore-{pattern.replace('_', '-')}-{direction}",
+        "name": f"{name} ({direction})",
+        "rule_id": f"secret-in-{direction}",
+        "conditions": [{"field": "secret_pattern", "values": [pattern]}],
+    })
+    for pattern, name in SECRET_PATTERNS.items()
+    for direction in ("context", "output")
+]
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -65,7 +80,10 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
 ]
 
 
-def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Finding]:
+def detect_context_secrets(
+    event: Event, redactions: dict[str, int], ignores: list[AlertIgnore] | None = None,
+    payload: JsonValue = None,
+) -> list[Finding]:
     output = event.kind in {
         "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
     }
@@ -82,6 +100,20 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
         "credential_field": "sensitive credential value",
     }
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
+    rule_id = "secret-in-output" if output else "secret-in-context"
+    for pattern, name in SECRET_PATTERNS.items():
+        if not redactions.get(pattern, 0):
+            continue
+        fields = condition_fields(event, payload) or {"command": "", "path": "", "tool": ""}
+        fields["secret_pattern"] = pattern
+        excluded = any(
+            item.enabled and item.rule_id == rule_id
+            and any(condition.field == "secret_pattern" for condition in item.conditions)
+            and conditions_match(fields, item.conditions)
+            for item in ignores or []
+        )
+        if not excluded:
+            matched.append(name)
     legacy_authorization = (
         redactions.get("authorization", 0) > 0
         and not redactions.get("verified_authorization", 0)
@@ -185,7 +217,7 @@ def conditions_match(fields: dict[str, str], conditions: list[RuleCondition]) ->
             if tokens[:len(condition.values)] != condition.values:
                 return False
             continue
-        matches = (value.casefold() in fields[condition.field].casefold()
+        matches = (value.casefold() in fields.get(condition.field, "").casefold()
                for value in condition.values)
         if not (all(matches) if condition.operator == "contains_all" else any(matches)):
             return False
@@ -197,7 +229,9 @@ def ignored_rules(event: Event, payload: JsonValue, ignores: list[AlertIgnore]) 
     if fields is None:
         return set()
     return {item.rule_id for item in ignores
-            if item.enabled and conditions_match(fields, item.conditions)}
+            if item.enabled
+            and not any(condition.field == "secret_pattern" for condition in item.conditions)
+            and conditions_match(fields, item.conditions)}
 
 
 def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:

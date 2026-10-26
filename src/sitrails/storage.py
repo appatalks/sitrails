@@ -48,6 +48,7 @@ from sitrails.threat_sequences import (
 )
 from sitrails.threats import (
     BUILTIN_RULES,
+    DEFAULT_ALERT_IGNORES,
     RULE_VERSION,
     Finding,
     detect,
@@ -226,6 +227,7 @@ class Store:
         self.objects = ObjectStore(home / "objects")
         self._lock: BinaryIO | None = None
         self.migrate()
+        self._seed_alert_ignores()
         epoch = self.preferences("capture-epoch")
         self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
         preferences = self.preferences()
@@ -517,6 +519,29 @@ class Store:
         row = db.execute("SELECT value FROM preferences WHERE key='alert-rules'").fetchone()
         return AlertRuleBundle.model_validate_json(row[0]).ignores if row else []
 
+    def _seed_alert_ignores(self) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM preferences WHERE key='default-alert-ignores-v1'"
+            ).fetchone():
+                return
+            rules = self._alert_rules(db)
+            ignores = self._alert_ignores(db)
+            identifiers = {item.id for item in ignores}
+            for entry in DEFAULT_ALERT_IGNORES:
+                if entry.id in identifiers or len(ignores) >= 100:
+                    continue
+                candidate = AlertRuleBundle(rules=rules, ignores=[*ignores, entry])
+                if len(canonical(candidate.model_dump(mode="json"))) <= 131072:
+                    ignores.append(entry)
+            encoded = AlertRuleBundle(rules=rules, ignores=ignores).model_dump_json()
+            db.execute(
+                "INSERT INTO preferences VALUES ('alert-rules',?) ON CONFLICT(key) "
+                "DO UPDATE SET value=excluded.value", (encoded,),
+            )
+            db.execute("INSERT INTO preferences VALUES ('default-alert-ignores-v1','1')")
+
     def alert_rules(self) -> dict[str, JsonValue]:
         with self.connection() as db:
             custom = self._alert_rules(db)
@@ -589,13 +614,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "5":
+            if context_version is None or context_version["value"] != "6":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','5') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','6') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -625,7 +650,7 @@ class Store:
                 redactions = Counter(context_target.redactions)
                 if event.event_id != context_target.event_id:
                     redactions.update(event.redactions)
-                findings = detect_context_secrets(context_target, dict(redactions))
+                findings = []
                 matches = []
                 payload: JsonValue = None
                 if target.kind in {
@@ -648,6 +673,9 @@ class Store:
                             matches = self._sequence_findings(
                                 db, target, payload, recovered=event.kind == "capture.payload",
                             )
+                findings += detect_context_secrets(
+                    context_target, dict(redactions), ignores, payload,
+                )
                 matches.extend((target, finding) for finding in findings)
                 for matched_target, finding in matches:
                     matched_payload = payload if matched_target.event_id == target.event_id else (
@@ -930,9 +958,11 @@ class Store:
         clean, body = self._sanitize_event(event, payload)
         target = self._evidence_target(clean)
         with self.connection() as db:
-            excluded = ignored_rules(target, body, self._alert_ignores(db))
+            ignores = self._alert_ignores(db)
+            excluded = ignored_rules(target, body, ignores)
             findings = (
-                detect_context_secrets(target, clean.redactions) + detect(target, body)
+                detect_context_secrets(target, clean.redactions, ignores, body)
+                + detect(target, body)
                 + detect_custom(target, body, self._alert_rules(db))
             )
         if any(finding.rule_id not in excluded for finding in findings):

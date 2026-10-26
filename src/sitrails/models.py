@@ -188,7 +188,7 @@ class AlertReview(StrictModel):
 
 
 class RuleCondition(StrictModel):
-    field: Literal["command", "path", "tool"]
+    field: Literal["command", "path", "tool", "secret_pattern"]
     operator: Literal["contains_any", "contains_all", "command_prefix"] = "contains_any"
     values: list[str] = Field(min_length=1, max_length=20)
 
@@ -203,6 +203,12 @@ class RuleCondition(StrictModel):
     def command_prefix_field(self) -> RuleCondition:
         if self.operator == "command_prefix" and self.field != "command":
             raise ValueError("Command prefix matching requires the command field")
+        if self.field == "secret_pattern" and (
+            self.operator != "contains_any"
+            or any(value not in {"github_cli_example", "github_auth_fingerprint"}
+                   for value in self.values)
+        ):
+            raise ValueError("Select supported secret patterns using contains_any")
         return self
 
 
@@ -214,6 +220,13 @@ class AlertRule(StrictModel):
     severity: Literal["medium", "high"] = "medium"
     enabled: bool = Field(default=True, strict=True)
     conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+
+    @field_validator("conditions")
+    @classmethod
+    def tool_conditions(cls, conditions: list[RuleCondition]) -> list[RuleCondition]:
+        if any(condition.field == "secret_pattern" for condition in conditions):
+            raise ValueError("Secret-pattern conditions are only supported by ignore entries")
+        return conditions
 
     @field_validator("name", "description")
     @classmethod

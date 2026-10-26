@@ -37,6 +37,95 @@ def test_alert_ignore_list_definition_round_trip():
     assert bundle.model_dump(mode="json")["ignores"] == [ignore_rule()]
 
 
+@pytest.mark.parametrize("kind,direction", [
+    ("user.message", "context"), ("tool.completed", "output"),
+])
+@pytest.mark.parametrize("pattern,text", [
+    ("github-cli-example", "Example `GITHUB_TOKEN= gh pr view 13`."),
+    ("github-auth-fingerprint", 'gh.auth.fingerprint="token:' + "a1" * 32 + '"'),
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_default_pattern_ignores_are_editable_and_fragment_scoped(
+    tmp_path, kind, direction, pattern, text, retain_audit,
+):
+    store = Store(tmp_path / "data")
+    store.audit_trails_enabled = retain_audit
+    entries = store.alert_rules()["ignores"]
+    assert len(entries) == 4
+    event = store.append(tool_event(kind), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    if retain_audit:
+        assert text not in json.dumps(store.objects.get(event.payload_ref))
+    else:
+        assert event.payload_ref is None
+    store.append(tool_event(kind), {"content": text + " password=synthetic-neighbor"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    target_id = f"ignore-{pattern}-{direction}"
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [
+            {**entry, "enabled": False} if entry["id"] == target_id else entry
+            for entry in entries
+        ],
+    }), replace_ignores=True)
+    store.append(tool_event(kind), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == (3 if retain_audit else 2)
+    with store.connection() as db:
+        assert text not in " ".join(row[0] for row in db.execute("SELECT envelope FROM events"))
+
+
+def test_default_pattern_ignores_deleted_once_stay_deleted_after_restart(tmp_path):
+    home = tmp_path / "data"
+    store = Store(home)
+    store.save_alert_rules(AlertRuleBundle(rules=[], ignores=[]), replace_ignores=True)
+    reopened = Store(home)
+    assert reopened.alert_rules()["ignores"] == []
+    reopened.append(tool_event("assistant.message"), {
+        "content": 'gh.auth.fingerprint="token:' + "a1" * 32 + '"',
+    })
+    reopened.scan_threats()
+    assert reopened.threat_alerts(AlertQuery())["total"] == 1
+
+
+def test_default_pattern_upgrade_preserves_existing_library(tmp_path):
+    home = tmp_path / "data"
+    store = Store(home)
+    disabled = {**store.alert_rules()["ignores"][0], "enabled": False}
+    bundle = AlertRuleBundle.model_validate({
+        "rules": [custom_rule()], "ignores": [ignore_rule(), disabled],
+    })
+    with store.connection() as db:
+        db.execute("DELETE FROM preferences WHERE key='default-alert-ignores-v1'")
+        db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'",
+                   (bundle.model_dump_json(),))
+    reopened = Store(home)
+    report = reopened.alert_rules()
+    assert len(report["ignores"]) == 5
+    assert disabled in report["ignores"]
+    assert ignore_rule() in report["ignores"]
+    assert any(rule["id"] == "custom-network-tool" for rule in report["rules"])
+
+
+@pytest.mark.parametrize("condition", [
+    {"field": "secret_pattern", "values": ["unknown-pattern"]},
+    {"field": "secret_pattern", "operator": "contains_all", "values": ["github_cli_example"]},
+])
+def test_pattern_ignore_rejects_unsupported_conditions(condition):
+    with pytest.raises(ValueError):
+        AlertRuleBundle.model_validate({
+            "rules": [], "ignores": [ignore_rule(conditions=[condition])],
+        })
+
+
+def test_custom_detection_rule_rejects_secret_pattern_conditions():
+    with pytest.raises(ValueError):
+        AlertRuleBundle.model_validate({"rules": [custom_rule(conditions=[{
+            "field": "secret_pattern", "values": ["github_cli_example"],
+        }])]})
+
+
 def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
     store = Store(tmp_path / "data")
     command = "GITHUB_TOKEN= gh pr view 13"
@@ -240,6 +329,19 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 page.goto(base + "/#alerts")
                 if width < 760:
                     page.locator("#alerts-view-rules").click()
+                ignore_panel = page.locator("#ignore-list-panel")
+                expect(page.locator("#ignores-count")).to_have_text("4 active / 4 total")
+                ignore_panel.locator("summary").click()
+                expect(page.locator("#ignores-list")).not_to_be_visible()
+                page.locator("#alerts-refresh").click()
+                expect(ignore_panel).not_to_have_attribute("open", "")
+                ignore_panel.locator("summary").click()
+                expect(page.locator("#ignores-list")).to_be_visible()
+                cli_entry = page.locator(
+                    '[data-ignore-id="ignore-github-cli-example-output"]'
+                )
+                expect(cli_entry.locator("code")).to_have_text("`GITHUB_TOKEN= gh`")
+                expect(cli_entry).to_contain_text("Only inside backtick-quoted examples")
                 page.get_by_role("button", name="New ignore entry", exact=True).click()
                 page.locator("#ignore-id").fill("ignore-test-gh")
                 page.locator("#ignore-name").fill("Cleared GitHub CLI token")
@@ -249,7 +351,8 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 expect(page.locator("#ignore-editor-dialog")).not_to_be_visible()
                 entry = page.locator('[data-ignore-id="ignore-test-gh"]')
                 expect(entry).to_contain_text("starts with tokens: GITHUB_TOKEN=, gh")
-                assert app.state.store.alert_rules()["ignores"][0]["enabled"] is True
+                assert next(item for item in app.state.store.alert_rules()["ignores"]
+                            if item["id"] == "ignore-test-gh")["enabled"] is True
                 page.get_by_role("button", name="Edit ignore Cleared GitHub CLI token").click()
                 page.locator("#ignore-name").fill("Scoped CLI exception")
                 page.locator("#ignore-save").click()
@@ -259,13 +362,16 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 with page.expect_download() as download:
                     page.locator("#rules-export").click()
                 exported = json.loads(open(download.value.path()).read())
-                assert exported["ignores"][0]["enabled"] is False
+                assert next(item for item in exported["ignores"]
+                            if item["id"] == "ignore-test-gh")["enabled"] is False
                 page.get_by_role("button", name="Delete ignore Scoped CLI exception").click()
                 expect(entry).to_have_count(0)
                 page.locator("#rules-import").click()
                 page.locator("#rule-import-file").set_input_files({
                     "name": "ignores.json", "mimeType": "application/json",
-                    "buffer": json.dumps(exported).encode(),
+                    "buffer": json.dumps({**exported, "ignores": [
+                        item for item in exported["ignores"] if item["id"] == "ignore-test-gh"
+                    ]}).encode(),
                 })
                 page.locator("#rule-import-confirm").click()
                 expect(entry).to_contain_text("Scoped CLI exception")
@@ -277,6 +383,38 @@ def test_alert_ignore_editor_browser(settings, request, width):
                     page.locator("#alerts-view-rules").click()
                 expect(entry).to_contain_text("Scoped CLI exception")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                default_id = "ignore-github-auth-fingerprint-output"
+                default_entry = page.locator(f'[data-ignore-id="{default_id}"]')
+                expect(default_entry.locator("code")).to_have_text(
+                    'gh.auth.fingerprint="token:a1b2c3d4"'
+                )
+                default_entry.get_by_role("checkbox").uncheck()
+                expect(default_entry).to_contain_text("Disabled")
+                default_entry.get_by_role("button", name="Edit ignore").click()
+                expect(page.locator('#ignore-conditions [data-key="field"]')).to_have_value(
+                    "secret_pattern"
+                )
+                assert page.locator('#ignore-conditions [data-key="patterns"]').evaluate(
+                    "element => element.getBoundingClientRect().width >= 200"
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.screenshot(path=str(
+                    settings.home.parent / f"alert-default-patterns-{width}.png"
+                ), full_page=True)
+                page.locator('#ignore-conditions [data-key="patterns"]').select_option(
+                    "github_cli_example"
+                )
+                expect(page.locator("#ignore-conditions code")).to_have_text("`GITHUB_TOKEN= gh`")
+                page.locator("#ignore-name").fill("Edited default exception")
+                page.locator("#ignore-save").click()
+                expect(default_entry).to_contain_text("GitHub CLI empty-token example")
+                default_entry.get_by_role("button", name="Delete ignore").click()
+                expect(default_entry).to_have_count(0)
+                page.reload()
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                expect(page.locator("#ignores-list .rule-item")).to_have_count(4)
+                expect(default_entry).to_have_count(0)
                 page.get_by_role("button", name="Edit ignore Scoped CLI exception").click()
                 expect(page.locator("#ignore-editor-dialog")).to_be_visible()
                 assert page.locator("#ignore-editor-dialog").evaluate(
