@@ -1,6 +1,8 @@
 export function createRuleManager({api, node, onChanged}) {
   const $ = (id) => document.getElementById(id);
   let rules = [];
+  let ignores = [];
+  let editingIgnore = null;
   let signature = "";
   let editing = null;
   let pendingImport = null;
@@ -19,13 +21,20 @@ export function createRuleManager({api, node, onChanged}) {
     await api(`/api/alert-rules/${rule.id}`, {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify({schema_version: 1, rules: [rule]})});
     await onChanged();
   }
+  async function writeIgnores(next) {
+    await api("/api/alert-rule-ignores", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify({schema_version: 1, rules: [], ignores: next})});
+    await onChanged();
+  }
+  function conditionLabel(condition) {
+    return `${condition.field} ${condition.operator === "command_prefix" ? "starts with tokens" : condition.operator === "contains_all" ? "contains all" : "contains any"}: ${condition.values.join(", ")}`;
+  }
   function cleanRule(rule) {
     const {builtin, version, ...definition} = rule;
     return definition;
   }
   function render() {
     $("rules-count").textContent = `${rules.filter((rule) => rule.enabled).length} active / ${rules.length} total`;
-    $("rules-export").disabled = !rules.some((rule) => !rule.builtin);
+    $("rules-export").disabled = !rules.some((rule) => !rule.builtin) && !ignores.length;
     const list = $("rules-list"); list.replaceChildren();
     for (const rule of rules) {
       const item = node("article", undefined, "rule-item"); item.dataset.ruleId = rule.id;
@@ -34,7 +43,7 @@ export function createRuleManager({api, node, onChanged}) {
       item.append(heading, node("p", rule.description), node("p", `${rule.builtin ? "Built-in" : "Custom"} / ${rule.id}`, "rule-meta"));
       if (rule.conditions) {
         const conditions = node("ul", undefined, "rule-conditions");
-        for (const condition of rule.conditions) conditions.append(node("li", `${condition.field} ${condition.operator === "contains_all" ? "contains all" : "contains any"}: ${condition.values.join(", ")}`));
+        for (const condition of rule.conditions) conditions.append(node("li", conditionLabel(condition)));
         item.append(conditions);
       }
       const actions = node("div", undefined, "rule-actions");
@@ -57,23 +66,46 @@ export function createRuleManager({api, node, onChanged}) {
       }
       item.append(actions); list.append(item);
     }
+    const ignoredList = $("ignores-list"); ignoredList.replaceChildren();
+    for (const entry of ignores) {
+      const item = node("article", undefined, "rule-item"); item.dataset.ignoreId = entry.id;
+      item.append(node("h3", entry.name), node("p", `Ignore / ${entry.rule_id}`, "rule-meta"));
+      const conditions = node("ul", undefined, "rule-conditions");
+      for (const condition of entry.conditions) conditions.append(node("li", conditionLabel(condition)));
+      const actions = node("div", undefined, "rule-actions");
+      const label = node("label");
+      const enabled = node("input"); enabled.type = "checkbox"; enabled.checked = entry.enabled;
+      enabled.setAttribute("aria-label", `Enable ignore ${entry.name}`);
+      enabled.addEventListener("change", async () => {
+        enabled.disabled = true;
+        try {await writeIgnores(ignores.map((item) => item.id === entry.id ? {...item, enabled: enabled.checked} : item));}
+        catch (failure) {enabled.checked = entry.enabled; showError("rules-error", failure);}
+        finally {enabled.disabled = false;}
+      });
+      label.append(enabled, node("span", entry.enabled ? "Enabled" : "Disabled"));
+      actions.append(label, button("\u270e", `Edit ignore ${entry.name}`, () => openIgnoreEditor(entry)));
+      actions.append(button("\u00d7", `Delete ignore ${entry.name}`, () => {
+        writeIgnores(ignores.filter((item) => item.id !== entry.id)).catch((failure) => showError("rules-error", failure));
+      }));
+      item.append(conditions, actions); ignoredList.append(item);
+    }
   }
   async function refresh() {
     try {
       const report = await api("/api/alert-rules");
-      const next = JSON.stringify(report.rules);
-      if (next !== signature) {rules = report.rules; signature = next; render();}
+      const next = JSON.stringify([report.rules, report.ignores || []]);
+      if (next !== signature) {rules = report.rules; ignores = report.ignores || []; signature = next; render();}
       $("rules-error").hidden = true;
     } catch (failure) {showError("rules-error", failure);}
   }
-  function addCondition(condition = {field: "command", operator: "contains_any", values: []}) {
-    const parent = $("rule-conditions");
+  function addCondition(condition = {field: "command", operator: "contains_any", values: []}, prefix = "rule") {
+    const parent = $(`${prefix}-conditions`);
     if (parent.children.length >= 10) return;
     const row = node("fieldset", undefined, "rule-condition");
     row.append(node("legend", "Condition"));
     for (const [key, title, choices] of [
       ["field", "Field", [["command", "Command"], ["path", "File path"], ["tool", "Tool name"]]],
-      ["operator", "Match", [["contains_any", "Contains any"], ["contains_all", "Contains all"]]],
+      ["operator", "Match", [["contains_any", "Contains any"], ["contains_all", "Contains all"], ["command_prefix", "Token prefix"]]],
     ]) {
       const label = node("label", title); const select = node("select"); select.dataset.key = key;
       select.setAttribute("aria-label", title);
@@ -86,10 +118,46 @@ export function createRuleManager({api, node, onChanged}) {
     values.setAttribute("aria-label", "Values (one per line)"); label.append(values); row.append(label);
     row.append(button("\u00d7", "Remove condition", () => {
       if (parent.children.length > 1) row.remove();
-      $("rule-add-condition").disabled = parent.children.length >= 10;
+      $(`${prefix}-add-condition`).disabled = parent.children.length >= 10;
     }));
-    parent.append(row); $("rule-add-condition").disabled = parent.children.length >= 10;
+    parent.append(row); $(`${prefix}-add-condition`).disabled = parent.children.length >= 10;
   }
+  function readConditions(prefix) {
+    const conditions = [...$(`${prefix}-conditions`).children].map((row) => ({
+      field: row.querySelector('[data-key="field"]').value,
+      operator: row.querySelector('[data-key="operator"]').value,
+      values: row.querySelector('[data-key="values"]').value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean),
+    }));
+    if (conditions.some((condition) => !condition.values.length || condition.values.length > 20 || condition.values.some((value) => value.length > 200))) throw new Error("Each condition needs 1-20 values, at most 200 characters each.");
+    if (conditions.some((condition) => condition.operator === "command_prefix" && condition.field !== "command")) throw new Error("Command prefix matching requires the Command field.");
+    return conditions;
+  }
+  function openIgnoreEditor(entry = null) {
+    editingIgnore = entry;
+    $("ignore-editor-form").reset(); $("ignore-editor-error").hidden = true;
+    $("ignore-editor-title").textContent = entry ? "Edit ignore entry" : "New ignore entry";
+    $("ignore-id").value = entry?.id || `ignore-${crypto.randomUUID().slice(0, 8)}`;
+    $("ignore-id").readOnly = Boolean(entry);
+    $("ignore-name").value = entry?.name || "";
+    $("ignore-enabled").checked = entry?.enabled ?? true;
+    $("ignore-rule").replaceChildren(...rules.map((rule) => new Option(rule.name, rule.id)));
+    $("ignore-rule").value = entry?.rule_id || "secret-in-output";
+    $("ignore-conditions").replaceChildren();
+    for (const condition of entry?.conditions || [{field: "command", operator: "command_prefix", values: []}]) addCondition(condition, "ignore");
+    $("ignore-editor-dialog").showModal();
+  }
+  $("ignore-new").addEventListener("click", () => openIgnoreEditor());
+  $("ignore-editor-cancel").addEventListener("click", () => $("ignore-editor-dialog").close());
+  $("ignore-add-condition").addEventListener("click", () => addCondition(undefined, "ignore"));
+  $("ignore-editor-form").addEventListener("submit", async (event) => {
+    event.preventDefault(); $("ignore-save").disabled = true; $("ignore-editor-error").hidden = true;
+    try {
+      const entry = {id: $("ignore-id").value, name: $("ignore-name").value.trim(), rule_id: $("ignore-rule").value, enabled: $("ignore-enabled").checked, conditions: readConditions("ignore")};
+      await writeIgnores([...ignores.filter((item) => item.id !== editingIgnore?.id), entry]);
+      $("ignore-editor-dialog").close();
+    } catch (failure) {showError("ignore-editor-error", failure);}
+    finally {$("ignore-save").disabled = false;}
+  });
   function openEditor(rule = null) {
     editing = rule;
     $("rule-editor-form").reset(); $("rule-editor-error").hidden = true;
@@ -111,12 +179,7 @@ export function createRuleManager({api, node, onChanged}) {
   $("rule-editor-form").addEventListener("submit", async (event) => {
     event.preventDefault(); $("rule-save").disabled = true; $("rule-editor-error").hidden = true;
     try {
-      const conditions = [...$("rule-conditions").children].map((row) => ({
-        field: row.querySelector('[data-key="field"]').value,
-        operator: row.querySelector('[data-key="operator"]').value,
-        values: row.querySelector('[data-key="values"]').value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean),
-      }));
-      if (conditions.some((condition) => !condition.values.length || condition.values.length > 20 || condition.values.some((value) => value.length > 200))) throw new Error("Each condition needs 1-20 values, at most 200 characters each.");
+      const conditions = readConditions("rule");
       const rule = {id: $("rule-id").value, name: $("rule-name").value.trim(), description: $("rule-description").value.trim(), severity: $("rule-severity").value, category: $("rule-category").value, enabled: $("rule-enabled").checked, conditions};
       await api(editing ? `/api/alert-rules/${editing.id}` : "/api/alert-rules", {method: editing ? "PUT" : "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({schema_version: 1, rules: [rule]})});
       $("rule-editor-dialog").close(); await onChanged();
@@ -137,9 +200,10 @@ export function createRuleManager({api, node, onChanged}) {
     try {
       if (file.size > 131072) throw new Error("Rule imports are limited to 128 KiB.");
       const bundle = JSON.parse(await file.text());
-      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || !bundle.rules.length || bundle.rules.length > 100) throw new Error("Expected a version 1 rule bundle with 1-100 rules.");
+      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 100 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100)) || (!bundle.rules.length && !bundle.ignores?.length)) throw new Error("Expected a version 1 bundle with up to 100 rules and 100 ignore entries.");
       $("rule-import-preview").append(node("p", `${bundle.rules.length} rules ready for validation`));
       for (const rule of bundle.rules) $("rule-import-preview").append(node("p", `${rule.name || "Unnamed"} / ${rule.id || "Missing ID"}`));
+      for (const entry of bundle.ignores || []) $("rule-import-preview").append(node("p", `Ignore: ${entry.name || "Unnamed"} / ${entry.rule_id || "Missing rule"}`));
       pendingImport = bundle; $("rule-import-confirm").disabled = false;
     } catch (failure) {showError("rule-import-error", failure);}
   });
@@ -153,7 +217,7 @@ export function createRuleManager({api, node, onChanged}) {
     finally {$("rule-import-confirm").disabled = false;}
   });
   $("rules-export").addEventListener("click", () => {
-    const bundle = {schema_version: 1, rules: rules.filter((rule) => !rule.builtin).map(cleanRule)};
+    const bundle = {schema_version: 1, rules: rules.filter((rule) => !rule.builtin).map(cleanRule), ignores};
     const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], {type: "application/json"}));
     const link = node("a"); link.href = url; link.download = "sitrails-alert-rules.json";
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);

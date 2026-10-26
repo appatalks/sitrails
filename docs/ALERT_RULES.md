@@ -14,6 +14,7 @@ These controls do different jobs:
 | Detection rules | Built-ins inspect context redaction counts or tool arguments; custom rules match tool arguments | No |
 | Review status | Record your decision about a finding | No |
 | Trail-scoped suppression | Mark one rule's findings as suppressed within one Trail | No |
+| Ignore lists | Skip one selected rule for matching supported tool arguments | No; redaction still applies |
 
 An alert is a reason to inspect evidence, not a verdict. Sitrails does not block
 commands or prove that a file was read or an upload succeeded. It only evaluates
@@ -297,8 +298,86 @@ The editor trims spaces at the start and end of each value.
 
 Enter one value per line, without surrounding quotes. A line containing
 `curl,wget` searches for that literal comma-separated text, not either tool.
-`*.env` is a literal substring, not a wildcard. There is no regex, exclusion
-operator, script execution, or nested condition grouping.
+`*.env` is a literal substring, not a wildcard. There is no regex, script
+execution, or nested condition grouping. **Token prefix** is a
+separate case-sensitive operator: enter each shell token on its own line.
+It requires the Command field and rejects compound commands, redirects,
+newlines, backticks, and command substitution rather than interpreting them.
+
+## Ignore lists
+
+Under **Alerts > Rules > Ignore lists**, select **+ New ignore entry**. Give
+the entry a name, select the detection rule to exclude, and define conditions
+using the same fields as detection rules. All conditions must match; separate
+enabled ignore entries are alternatives. Built-in detection definitions remain
+read-only, but an ignore entry can target a built-in or custom rule.
+
+For a narrowly scoped GitHub CLI exception, select **Secret pattern in recorded
+output**, Field **Command**, and Match **Token prefix**. Enter:
+
+```text
+GITHUB_TOKEN=
+gh
+```
+
+This matches `GITHUB_TOKEN= gh <arguments>` using exact leading shell tokens,
+not a global exemption for `gh`. A populated token assignment, `gh-wrapper`,
+different capitalization, or a chained command does not match. The original
+false positive from treating `gh` as the value of an empty shell assignment is
+also fixed; that specific benign command does not require an ignore entry.
+
+The marker `gh.auth.fingerprint="token:` followed by an 8-128 character hex
+fingerprint is also classified as fingerprint metadata rather than a credential
+assignment. Its value stays masked, but does not create a secret identifier or
+alert on its own. This is a fragment-level exception, not an exemption for the
+whole event: adjacent credentials and recognized key formats still alert.
+Unexpected values or a bare `token:` assignment do not get this exception.
+The marker can be entered literally in a **Contains any** command condition when
+you deliberately want a broader command-based ignore; no regex escaping is needed.
+
+An ignore skips **all findings from the selected rule for that matching event**,
+including otherwise genuine matches in its output. Keep entries narrow. It
+does not disable other rules, remove redaction, unmask values, change review
+decisions, or erase old findings. Broad substring ignores can hide unrelated
+activity in the same event; prefer token prefixes for command exceptions.
+
+Ignores require recognized, bounded tool argument fields. Missing or oversized
+arguments, ordinary messages, and unstructured model/tool output alone do not
+qualify for an exception. Conditions inspect sanitized arguments; secrets must
+never be entered in ignore values. Redaction can prevent a condition matching.
+
+Use the checkbox to disable an entry, the pencil to edit it, and the delete
+button to remove it. Saving queues retained evidence for a bounded rescan;
+existing findings remain unchanged. Disabling/removing an ignore can reveal
+previously skipped findings only where the evidence was retained. In threat-only
+mode, benign or fully ignored observations are not retained and cannot be
+reconstructed. Deleting a custom rule also removes entries targeting that rule.
+
+Ignore definitions are saved locally with the rule library, survive restarts
+and evidence purge, and are included in import/export. For example:
+
+```json
+{
+  "schema_version": 1,
+  "rules": [],
+  "ignores": [{
+    "id": "ignore-cleared-gh-token",
+    "name": "GitHub CLI with cleared token",
+    "rule_id": "secret-in-output",
+    "enabled": true,
+    "conditions": [{
+      "field": "command",
+      "operator": "command_prefix",
+      "values": ["GITHUB_TOKEN=", "gh"]
+    }]
+  }]
+}
+```
+
+The API accepts additions in `POST /api/alert-rules` bundles. To replace or clear
+the ignore list without changing detection rules, send a bundle with `rules: []`
+and the complete desired `ignores` array to `PUT /api/alert-rule-ignores`.
+Unknown rule targets, duplicate ignore IDs, and recognized secrets are rejected.
 
 ### Name and classify findings carefully
 
@@ -384,7 +463,7 @@ For stronger coverage, use custom review rules alongside the built-ins.
    validation or an installation.
 4. Select **Import rules** in the dialog to validate and apply the bundle.
 
-Imports add custom rules; they do not replace the existing library. A duplicate
+Imports add custom rules and ignore entries; they do not replace the existing library. A duplicate
 ID or invalid definition rejects the whole bundle, so you do not get a partial
 import. Edit an existing rule through its pencil button rather than reimporting
 the same ID. Use a new ID only when you intend to add a separate rule.
@@ -438,17 +517,17 @@ entry before importing the remaining examples.
 ### Export your library
 
 Select the downward-arrow **Export custom rules** button. The downloaded bundle
-contains your custom definitions, including disabled rules, but not built-ins,
-captured events, review decisions, or suppressions. Export is disabled until you
-have a custom rule. Review definitions for sensitive project information before
+contains your custom definitions and ignore entries, including disabled entries,
+but not built-ins, captured events, review decisions, or suppressions. Export is
+enabled when you have a custom rule or ignore entry. Review definitions for sensitive project information before
 sharing; never put real keys, passwords, or tokens in match values.
 
 ### Limits and IDs
 
 | Item | Limit |
 | --- | --- |
-| Custom library | 100 rules; serialized definitions at most 128 KiB |
-| Import file | 128 KiB; 1-100 rules in the import dialog |
+| Custom library | 100 rules and 100 ignore entries; combined serialized definitions at most 128 KiB |
+| Import file | 128 KiB; up to 100 rules and 100 ignores, with at least one entry |
 | Conditions per rule | 1-10 |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |
@@ -458,6 +537,8 @@ Custom IDs start with `custom-`, followed by 1-64 lowercase letters, digits, or
 hyphens; the first character after the prefix must be a letter or digit. IDs are
 unique and cannot be changed in the editor after creation. Unknown properties,
 unsupported operators, invalid categories, and recognized secrets are rejected.
+Ignore IDs use the same suffix rules with the `ignore-` prefix. Ignore names
+are limited to 120 nonblank characters; condition/value limits are identical.
 
 ## Review and maintain rules
 

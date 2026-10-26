@@ -24,6 +24,7 @@ from pydantic import JsonValue
 
 from sitrails.models import (
     Actor,
+    AlertIgnore,
     AlertQuery,
     AlertRule,
     AlertRuleBundle,
@@ -52,6 +53,7 @@ from sitrails.threats import (
     detect,
     detect_context_secrets,
     detect_custom,
+    ignored_rules,
     rule_version,
     tool_arguments,
 )
@@ -510,21 +512,32 @@ class Store:
         row = db.execute("SELECT value FROM preferences WHERE key='alert-rules'").fetchone()
         return AlertRuleBundle.model_validate_json(row[0]).rules if row else []
 
+    @staticmethod
+    def _alert_ignores(db: sqlite3.Connection) -> list[AlertIgnore]:
+        row = db.execute("SELECT value FROM preferences WHERE key='alert-rules'").fetchone()
+        return AlertRuleBundle.model_validate_json(row[0]).ignores if row else []
+
     def alert_rules(self) -> dict[str, JsonValue]:
         with self.connection() as db:
             custom = self._alert_rules(db)
+            ignores = self._alert_ignores(db)
         rules: list[JsonValue] = [dict(rule) for rule in BUILTIN_RULES]
         rules.extend({**rule.model_dump(mode="json"), "builtin": False,
                       "version": rule_version(rule)} for rule in custom)
-        return {"schema_version": 1, "rules": rules}
+        return {"schema_version": 1, "rules": rules,
+                "ignores": [item.model_dump(mode="json") for item in ignores]}
 
-    def save_alert_rules(self, bundle: AlertRuleBundle, replace_id: str | None = None) -> None:
+    def save_alert_rules(
+        self, bundle: AlertRuleBundle, replace_id: str | None = None,
+        replace_ignores: bool = False,
+    ) -> None:
         document = bundle.model_dump(mode="json")
         if sanitize(document).value != document:
             raise ValueError("Rules must not contain recognized secrets")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = {rule.id: rule for rule in self._alert_rules(db)}
+            ignores = {item.id: item for item in self._alert_ignores(db)}
             if replace_id is not None:
                 if replace_id not in existing:
                     raise KeyError("Custom rule not found")
@@ -533,7 +546,20 @@ class Store:
             elif any(rule.id in existing for rule in bundle.rules):
                 raise ValueError("A rule ID already exists; edit it instead of importing it")
             existing.update({rule.id: rule for rule in bundle.rules})
-            saved = AlertRuleBundle(rules=list(existing.values())).model_dump(mode="json")
+            if replace_ignores:
+                if bundle.rules:
+                    raise ValueError("Ignore-list updates must not change detection rules")
+                ignores = {item.id: item for item in bundle.ignores}
+            else:
+                if any(item.id in ignores for item in bundle.ignores):
+                    raise ValueError("An ignore ID already exists; edit the ignore list instead")
+                ignores.update({item.id: item for item in bundle.ignores})
+            targets = {str(rule["id"]) for rule in BUILTIN_RULES} | existing.keys()
+            if any(item.rule_id not in targets for item in ignores.values()):
+                raise ValueError("Ignore entries must target an existing detection rule")
+            saved = AlertRuleBundle(
+                rules=list(existing.values()), ignores=list(ignores.values()),
+            ).model_dump(mode="json")
             encoded = canonical(saved).decode()
             if len(encoded.encode()) > 131072:
                 raise ValueError("The custom rule library exceeds 128 KiB")
@@ -553,7 +579,8 @@ class Store:
             remaining = [rule for rule in existing if rule.id != rule_id]
             if len(existing) == len(remaining):
                 raise KeyError("Custom rule not found")
-            encoded = AlertRuleBundle(rules=remaining).model_dump_json()
+            ignores = [item for item in self._alert_ignores(db) if item.rule_id != rule_id]
+            encoded = AlertRuleBundle(rules=remaining, ignores=ignores).model_dump_json()
             db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
 
     def scan_threats(self, limit: int = 200) -> None:
@@ -572,6 +599,7 @@ class Store:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
+            ignores = self._alert_ignores(db)
             cursor = db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone()
             rows = db.execute(
                 "SELECT seq,envelope FROM events WHERE seq>? ORDER BY seq LIMIT ?",
@@ -599,6 +627,7 @@ class Store:
                     redactions.update(event.redactions)
                 findings = detect_context_secrets(context_target, dict(redactions))
                 matches = []
+                payload: JsonValue = None
                 if target.kind in {
                     "tool.declared", "tool.started", "tool.reported", "tool.completed"
                 }:
@@ -621,6 +650,11 @@ class Store:
                             )
                 matches.extend((target, finding) for finding in findings)
                 for matched_target, finding in matches:
+                    matched_payload = payload if matched_target.event_id == target.event_id else (
+                        self._threat_payload(db, matched_target)
+                    )
+                    if finding.rule_id in ignored_rules(matched_target, matched_payload, ignores):
+                        continue
                     version = finding.rule_version
                     alert_id = str(uuid5(matched_target.event_id, f"{finding.rule_id}:{version}"))
                     db.execute(
@@ -895,12 +929,14 @@ class Store:
             return True
         clean, body = self._sanitize_event(event, payload)
         target = self._evidence_target(clean)
-        if detect_context_secrets(target, clean.redactions) or detect(target, body):
+        with self.connection() as db:
+            excluded = ignored_rules(target, body, self._alert_ignores(db))
+            findings = (
+                detect_context_secrets(target, clean.redactions) + detect(target, body)
+                + detect_custom(target, body, self._alert_rules(db))
+            )
+        if any(finding.rule_id not in excluded for finding in findings):
             return True
-        if tool_arguments(target, body) is not None:
-            with self.connection() as db:
-                if detect_custom(target, body, self._alert_rules(db)):
-                    return True
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "tool.declared",
             "tool.started", "tool.reported", "tool.completed", "model.response",

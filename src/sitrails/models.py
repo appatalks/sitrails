@@ -189,7 +189,7 @@ class AlertReview(StrictModel):
 
 class RuleCondition(StrictModel):
     field: Literal["command", "path", "tool"]
-    operator: Literal["contains_any", "contains_all"] = "contains_any"
+    operator: Literal["contains_any", "contains_all", "command_prefix"] = "contains_any"
     values: list[str] = Field(min_length=1, max_length=20)
 
     @field_validator("values")
@@ -198,6 +198,12 @@ class RuleCondition(StrictModel):
         if any(not value.strip() or len(value) > 200 for value in values):
             raise ValueError("Each match value must contain 1-200 nonblank characters")
         return values
+
+    @model_validator(mode="after")
+    def command_prefix_field(self) -> RuleCondition:
+        if self.operator == "command_prefix" and self.field != "command":
+            raise ValueError("Command prefix matching requires the command field")
+        return self
 
 
 class AlertRule(StrictModel):
@@ -217,14 +223,32 @@ class AlertRule(StrictModel):
         return value
 
 
+class AlertIgnore(StrictModel):
+    id: str = Field(pattern=r"^ignore-[a-z0-9][a-z0-9-]{0,63}$")
+    name: str = Field(min_length=1, max_length=120)
+    rule_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,70}$")
+    enabled: bool = Field(default=True, strict=True)
+    conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Ignore name must not be blank")
+        return value
+
+
 class AlertRuleBundle(StrictModel):
     schema_version: Literal[1] = 1
     rules: list[AlertRule] = Field(max_length=100)
+    ignores: list[AlertIgnore] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
-    def unique_ids(self) -> AlertRuleBundle:
+    def unique_rule_ids(self) -> AlertRuleBundle:
         if len({rule.id for rule in self.rules}) != len(self.rules):
             raise ValueError("Rule IDs must be unique")
+        if len({item.id for item in self.ignores}) != len(self.ignores):
+            raise ValueError("Ignore IDs must be unique")
         return self
 
 

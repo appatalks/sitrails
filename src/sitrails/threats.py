@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from pydantic import JsonValue
 
-from sitrails.models import AlertRule, Event
+from sitrails.models import AlertIgnore, AlertRule, Event, RuleCondition
 
 RULE_VERSION = 1
 MAX_ARGUMENT_BYTES = 65536
@@ -151,30 +151,64 @@ def rule_version(rule: AlertRule) -> int:
     return int(hashlib.sha256(content).hexdigest()[:12], 16)
 
 
-def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:
+def condition_fields(event: Event, payload: JsonValue) -> dict[str, str] | None:
     arguments = tool_arguments(event, payload)
     if arguments is None:
-        return []
+        return None
     fields = {
         "command": arguments.get("command", arguments.get("cmd", "")),
         "path": arguments.get("filePath", arguments.get("file_path", arguments.get("path", ""))),
         "tool": event.attributes.get("tool", event.actor.name),
     }
-    normalized = {
-        key: value.casefold() if isinstance(value, str) else "" for key, value in fields.items()
+    return {
+        key: value if isinstance(value, str) else "" for key, value in fields.items()
     }
+
+
+def conditions_match(fields: dict[str, str], conditions: list[RuleCondition]) -> bool:
+    for condition in conditions:
+        if condition.operator == "command_prefix":
+            if any(character in fields["command"] for character in "\r\n`") or (
+                "$(" in fields["command"]
+            ):
+                return False
+            lexer = shlex.shlex(fields["command"], posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            try:
+                tokens = list(lexer)
+            except ValueError:
+                return False
+            if any(token and all(character in "();<>|&" for character in token)
+                   for token in tokens):
+                return False
+            if tokens[:len(condition.values)] != condition.values:
+                return False
+            continue
+        matches = (value.casefold() in fields[condition.field].casefold()
+               for value in condition.values)
+        if not (all(matches) if condition.operator == "contains_all" else any(matches)):
+            return False
+    return True
+
+
+def ignored_rules(event: Event, payload: JsonValue, ignores: list[AlertIgnore]) -> set[str]:
+    fields = condition_fields(event, payload)
+    if fields is None:
+        return set()
+    return {item.rule_id for item in ignores
+            if item.enabled and conditions_match(fields, item.conditions)}
+
+
+def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:
+    fields = condition_fields(event, payload)
+    if fields is None:
+        return []
     findings = []
     for rule in rules:
         if not rule.enabled:
             continue
-        matched = True
-        for condition in rule.conditions:
-            text = normalized[condition.field]
-            matches = (value.casefold() in text for value in condition.values)
-            if not (all(matches) if condition.operator == "contains_all" else any(matches)):
-                matched = False
-                break
-        if matched:
+        if conditions_match(fields, rule.conditions):
             findings.append(Finding(
                 rule.id, rule.category, rule.severity, rule.name,
                 rule.description + " Matched configured text conditions in recorded tool "
