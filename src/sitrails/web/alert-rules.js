@@ -97,7 +97,8 @@ export function createRuleManager({api, node, onChanged}) {
     for (const entry of ignores) {
       const item = node("article", undefined, "rule-item"); item.dataset.ignoreId = entry.id;
       const rule = rules.find((candidate) => candidate.id === entry.rule_id);
-      item.append(node("h3", entry.name), node("p", `Ignored finding: ${rule?.name || entry.rule_id}`, "rule-meta"));
+      const scope = {"secret-in-both": "Context and output", "secret-in-context": "Input / model context", "secret-in-output": "Model / tool output"};
+      item.append(node("h3", entry.name), node("p", entry.pattern ? `Applies to: ${scope[entry.rule_id]}` : `Ignored finding: ${rule?.name || entry.rule_id}`, "rule-meta"));
       if (entry.pattern) {
         const definition = node("div", undefined, "ignore-pattern-example");
         definition.append(node("span", "Matched text", "rule-meta"), node("code", entry.pattern.text));
@@ -208,11 +209,9 @@ export function createRuleManager({api, node, onChanged}) {
     const text = $("ignore-kind").value === "text";
     $("ignore-text-fields").hidden = !text; $("ignore-text-fields").disabled = !text;
     $("ignore-tool-fields").hidden = text; $("ignore-tool-fields").disabled = text;
-    $("ignore-rule").replaceChildren(...rules.filter((rule) => !text || ["secret-in-context", "secret-in-output"].includes(rule.id)).map((rule) => new Option(
-      text ? rule.id === "secret-in-context" ? "Input / model context" : "Model / tool output" : rule.name,
-      rule.id,
-    )));
-    $("ignore-rule").value = [...$("ignore-rule").options].some((option) => option.value === selectedRule) ? selectedRule : "secret-in-output";
+    const choices = text ? [["secret-in-both", "Both (context and output)"], ["secret-in-context", "Input / model context"], ["secret-in-output", "Model / tool output"]] : rules.map((rule) => [rule.id, rule.name]);
+    $("ignore-rule").replaceChildren(...choices.map(([value, name]) => new Option(name, value)));
+    $("ignore-rule").value = choices.some(([value]) => value === selectedRule) ? selectedRule : text ? "secret-in-both" : "secret-in-output";
     clearPreview();
   }
   function readIgnoreEntry() {
@@ -237,7 +236,7 @@ export function createRuleManager({api, node, onChanged}) {
     $("ignore-pattern-mode").value = entry?.pattern?.mode || "literal";
     $("ignore-pattern-case").checked = entry?.pattern?.case_sensitive ?? true;
     $("ignore-advanced").open = false;
-    updateIgnoreKind(entry?.rule_id || "secret-in-output");
+    updateIgnoreKind(entry?.rule_id || "secret-in-both");
     $("ignore-conditions").replaceChildren();
     for (const condition of entry?.conditions || [{field: "command", operator: "command_prefix", values: []}]) addCondition(condition, "ignore");
     $("ignore-editor-dialog").showModal();

@@ -253,7 +253,7 @@ class IgnoreTextPattern(StrictModel):
 class AlertIgnore(StrictModel):
     id: str = Field(pattern=r"^ignore-[a-z0-9][a-z0-9-]{0,63}$")
     name: str = Field(min_length=1, max_length=120)
-    rule_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,70}$")
+    rule_id: str = Field(default="secret-in-both", pattern=r"^[a-z][a-z0-9-]{0,70}$")
     enabled: bool = Field(default=True, strict=True)
     conditions: list[RuleCondition] = Field(default_factory=list, max_length=10)
     pattern: IgnoreTextPattern | None = None
@@ -262,13 +262,20 @@ class AlertIgnore(StrictModel):
     def match_definition(self) -> AlertIgnore:
         if self.pattern is None and not self.conditions:
             raise ValueError("An ignore entry needs matched text or tool conditions")
+        if self.rule_id == "secret-in-both" and self.pattern is None:
+            raise ValueError("The combined scope requires a text pattern")
         if self.pattern is not None and (
-            self.rule_id not in {"secret-in-context", "secret-in-output"}
+            self.rule_id not in {"secret-in-context", "secret-in-output", "secret-in-both"}
             or self.conditions
         ):
             raise ValueError("Text patterns need a context/output scope without tool conditions")
         return self
 
+    def applies_to(self, rule_id: str) -> bool:
+        return self.rule_id == rule_id or (
+            self.rule_id == "secret-in-both"
+            and rule_id in {"secret-in-context", "secret-in-output"}
+        )
 
     @field_validator("name")
     @classmethod

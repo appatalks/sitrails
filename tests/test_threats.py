@@ -52,7 +52,7 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
     store = Store(tmp_path / "data")
     store.audit_trails_enabled = retain_audit
     entries = store.alert_rules()["ignores"]
-    assert len(entries) == 4
+    assert len(entries) == 2
     event = store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
@@ -63,7 +63,7 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
     store.append(tool_event(kind), {"content": text + " password=synthetic-neighbor"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    target_id = f"ignore-{pattern}-{direction}"
+    target_id = f"ignore-{pattern}"
     store.save_alert_rules(AlertRuleBundle.model_validate({
         "rules": [], "ignores": [
             {**entry, "enabled": False} if entry["id"] == target_id else entry
@@ -103,7 +103,7 @@ def test_default_pattern_upgrade_preserves_existing_library(tmp_path):
                    (bundle.model_dump_json(),))
     reopened = Store(home)
     report = reopened.alert_rules()
-    assert len(report["ignores"]) == 5
+    assert len(report["ignores"]) == 3
     assert disabled in report["ignores"]
     assert ignore_rule() in report["ignores"]
     assert any(rule["id"] == "custom-network-tool" for rule in report["rules"])
@@ -260,6 +260,65 @@ def test_legacy_pattern_migration_preserves_disabled_and_deleted_entries(tmp_pat
     assert len(entries) == 1 and entries[0]["id"] == "ignore-existing"
     assert entries[0]["enabled"] is False and not entries[0]["conditions"]
     assert entries[0]["pattern"]["text"] == "GITHUB_TOKEN= gh"
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_one_text_pattern_applies_to_context_and_output_by_default(tmp_path, retain_audit):
+    store = Store(tmp_path / "data")
+    store.audit_trails_enabled = retain_audit
+    entry = {"id": "ignore-documentation", "name": "Documentation example",
+             "pattern": {"text": "token: documentation"}}
+    bundle = AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]})
+    assert bundle.ignores[0].rule_id == "secret-in-both"
+    store.save_alert_rules(bundle, replace_ignores=True)
+    for kind in ("user.message", "assistant.message"):
+        store.append(tool_event(kind), {"content": "token: documentation"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    for kind in ("user.message", "assistant.message"):
+        store.append(tool_event(kind), {
+            "content": "token: documentation password=synthetic-neighbor",
+        })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 2
+    disabled = bundle.ignores[0].model_copy(update={"enabled": False})
+    store.save_alert_rules(AlertRuleBundle(rules=[], ignores=[disabled]), replace_ignores=True)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == (4 if retain_audit else 2)
+
+
+@pytest.mark.parametrize("variant", [
+    "unchanged", "disabled", "edited", "different-enabled", "deleted",
+])
+def test_combining_default_patterns_preserves_user_choices(tmp_path, variant):
+    from sitrails.threats import DEFAULT_ALERT_IGNORES
+
+    home = tmp_path / "data"
+    store = Store(home)
+    default = DEFAULT_ALERT_IGNORES[0]
+    pair = [default.model_copy(update={
+        "id": default.id + f"-{direction}", "name": f"{default.name} ({direction})",
+        "rule_id": f"secret-in-{direction}", "enabled": variant != "disabled",
+    }) for direction in ("context", "output")]
+    if variant == "edited":
+        pair[0] = pair[0].model_copy(update={"name": "My renamed entry"})
+    elif variant == "different-enabled":
+        pair[0] = pair[0].model_copy(update={"enabled": False})
+    elif variant == "deleted":
+        pair.pop()
+    with store.connection() as db:
+        db.execute("DELETE FROM preferences WHERE key='combined-alert-patterns-v1'")
+        db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (
+            AlertRuleBundle(rules=[], ignores=pair).model_dump_json(),
+        ))
+    entries = Store(home).alert_rules()["ignores"]
+    if variant in {"unchanged", "disabled"}:
+        assert len(entries) == 1 and entries[0]["id"] == default.id
+        assert entries[0]["rule_id"] == "secret-in-both"
+        assert entries[0]["enabled"] == (variant == "unchanged")
+    else:
+        assert entries == [entry.model_dump(mode="json") for entry in pair]
+    assert Store(home).alert_rules()["ignores"] == entries
 
 
 def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
@@ -466,7 +525,7 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 if width < 760:
                     page.locator("#alerts-view-rules").click()
                 ignore_panel = page.locator("#ignore-list-panel")
-                expect(page.locator("#ignores-count")).to_have_text("4 active / 4 total")
+                expect(page.locator("#ignores-count")).to_have_text("2 active / 2 total")
                 ignore_panel.locator("summary").click()
                 expect(page.locator("#ignores-list")).not_to_be_visible()
                 page.locator("#alerts-refresh").click()
@@ -474,12 +533,13 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 ignore_panel.locator("summary").click()
                 expect(page.locator("#ignores-list")).to_be_visible()
                 cli_entry = page.locator(
-                    '[data-ignore-id="ignore-github-cli-example-output"]'
+                    '[data-ignore-id="ignore-github-cli-example"]'
                 )
                 expect(cli_entry.locator("code")).to_have_text("GITHUB_TOKEN= gh")
                 expect(cli_entry).to_contain_text("Plain text / Case sensitive")
                 page.get_by_role("button", name="New ignore entry", exact=True).click()
                 expect(page.locator("#ignore-kind")).to_have_value("text")
+                expect(page.locator("#ignore-rule")).to_have_value("secret-in-both")
                 expect(page.locator("#ignore-advanced")).not_to_have_attribute("open", "")
                 page.locator("#ignore-name").fill("Documentation example")
                 page.locator("#ignore-pattern-text").fill("token: documentation")
@@ -508,6 +568,7 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 assert saved["pattern"] == {
                     "text": "token: documentation", "mode": "literal", "case_sensitive": False,
                 }
+                assert saved["rule_id"] == "secret-in-both"
                 page.reload()
                 if width < 760:
                     page.locator("#alerts-view-rules").click()
@@ -587,7 +648,7 @@ def test_alert_ignore_editor_browser(settings, request, width):
                     page.locator("#alerts-view-rules").click()
                 expect(entry).to_contain_text("Scoped CLI exception")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-                default_id = "ignore-github-auth-fingerprint-output"
+                default_id = "ignore-github-auth-fingerprint"
                 default_entry = page.locator(f'[data-ignore-id="{default_id}"]')
                 expect(default_entry).to_contain_text("Regular expression / Ignore case")
                 default_entry.get_by_role("checkbox").uncheck()
@@ -611,7 +672,7 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 page.reload()
                 if width < 760:
                     page.locator("#alerts-view-rules").click()
-                expect(page.locator("#ignores-list .rule-item")).to_have_count(4)
+                expect(page.locator("#ignores-list .rule-item")).to_have_count(2)
                 expect(default_entry).to_have_count(0)
                 page.get_by_role("button", name="Edit ignore Scoped CLI exception").click()
                 expect(page.locator("#ignore-editor-dialog")).to_be_visible()
@@ -2241,8 +2302,8 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.on("pageerror", lambda failure: failures.append(str(failure)))
                 page.goto(base)
                 page.locator("#nav-alerts").click()
-                expect(page.locator(".rule-item")).to_have_count(5)
-                expect(page.locator("#rules-export")).to_be_disabled()
+                expect(page.locator("#rules-list .rule-item")).to_have_count(5)
+                expect(page.locator("#rules-export")).to_be_enabled()
                 page.get_by_role("button", name="New rule", exact=True).click()
                 page.locator("#rule-id").fill("custom-download")
                 page.locator("#rule-name").fill("Review downloads")
@@ -2253,7 +2314,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.get_by_role("button", name="Remove condition").last.click()
                 page.locator("#rule-save").click()
                 expect(page.locator("#rule-editor-dialog")).not_to_be_visible()
-                expect(page.locator(".rule-item")).to_have_count(6)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
                 expect(page.locator(".alert-item")).to_contain_text("Review downloads")
                 custom = page.locator('[data-rule-id="custom-download"]')
                 custom.get_by_role("button", name="Edit Review downloads", exact=True).click()
@@ -2285,13 +2346,13 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                     "buffer": json.dumps(imported).encode(),
                 })
                 expect(page.locator("#rule-import-preview")).to_contain_text("custom-imported")
-                expect(page.locator(".rule-item")).to_have_count(6)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
                 page.locator("#rule-import-confirm").click()
-                expect(page.locator(".rule-item")).to_have_count(7)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(7)
                 expect(page.locator("#rules-list img")).to_have_count(0)
                 custom.get_by_role("button", name="Delete Review network downloads").click()
                 page.locator("#rule-delete-confirm").click()
-                expect(page.locator(".rule-item")).to_have_count(6)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
                 expect(page.locator(".alert-item").first).to_be_visible()
                 page.screenshot(path=str(tmp_path / "rules-desktop.png"), full_page=True)
                 page.set_viewport_size({"width": 390, "height": 844})

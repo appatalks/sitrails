@@ -312,8 +312,10 @@ shows enabled entries and the total. Each text entry shows its editable matched
 text, matching mode, case sensitivity, and input/output scope.
 
 Under **Alerts > Rules > Ignore lists**, select **+ New ignore entry**. Give
-the entry a name and keep **Match type: Text pattern**. Choose **Input / model
-context** or **Model / tool output**, then type the exact benign text in
+the entry a name and keep **Match type: Text pattern**. **Apply to** defaults to
+**Both (context and output)**, so one entry covers incoming and returned text.
+Choose **Input / model context** or **Model / tool output** only when a narrower
+scope is needed, then type the exact benign text in
 **Matched text**, for example `GITHUB_TOKEN= gh`. **Plain text** treats every
 character literally; quotes or backticks matter only when you include them.
 Use the **Case sensitive** checkbox to control capitalization. The generated
@@ -333,8 +335,8 @@ Keep patterns narrow; a broad expression can deliberately cover multiple secrets
 Patterns are saved locally as plain text. Never enter real credentials; known
 credential formats are rejected, but that is not a guarantee of harmlessness.
 
-Four editable defaults cover two common false-positive patterns separately for
-input/context and output: **GitHub CLI empty-token example** and **GitHub
+Two editable defaults cover both input/context and output:
+**GitHub CLI empty-token example** and **GitHub
 authentication fingerprint**. They appear in this list, can be renamed, edited,
 disabled, exported, or deleted, and are installed only once. Deleting an entry
 does not recreate it on restart. Existing libraries and disabled entries are
@@ -346,7 +348,10 @@ named classifier. The fingerprint default is an editable expression matching
 apply to individual fragments, including ordinary messages and output without
 tool arguments. Existing single-pattern entries are upgraded in place, retaining
 their names and enabled state. Deleted entries are not restored. Older imported
-condition bundles remain supported as legacy tool-condition entries.
+condition bundles remain supported as legacy tool-condition entries. Matching
+stock context/output pairs are combined into one entry when their names,
+patterns, and enabled states agree. Customized or partially deleted pairs remain
+unchanged so an upgrade does not broaden an existing exception.
 
 For a command-based exception instead, choose **Match type: Tool arguments**,
 select **Secret pattern in recorded output**, Field **Command**, and Match
@@ -417,7 +422,7 @@ and evidence purge, and are included in import/export. For example:
   "ignores": [{
     "id": "ignore-documentation-example",
     "name": "Documentation token example",
-    "rule_id": "secret-in-output",
+    "rule_id": "secret-in-both",
     "enabled": true,
     "conditions": [],
     "pattern": {
@@ -433,6 +438,8 @@ The API accepts additions in `POST /api/alert-rules` bundles. To replace or clea
 the ignore list without changing detection rules, send a bundle with `rules: []`
 and the complete desired `ignores` array to `PUT /api/alert-rule-ignores`.
 Unknown rule targets, duplicate ignore IDs, and recognized secrets are rejected.
+Text patterns default to `rule_id: "secret-in-both"` when omitted; tool-argument
+entries still require a specific detection rule.
 For an unsaved preview, send `{"entry": <ignore entry>, "sample": "example text"}`
 to `POST /api/alert-pattern-preview`. It returns redacted text and signal counts
 without writing evidence. Preview samples are limited to 8,192 characters and

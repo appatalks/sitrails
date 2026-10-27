@@ -230,6 +230,7 @@ class Store:
         self.migrate()
         self._seed_alert_ignores()
         self._upgrade_alert_patterns()
+        self._merge_default_alert_patterns()
         epoch = self.preferences("capture-epoch")
         self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
         preferences = self.preferences()
@@ -564,6 +565,37 @@ class Store:
             db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
             db.execute("INSERT INTO preferences VALUES ('editable-alert-patterns-v1','1')")
 
+    def _merge_default_alert_patterns(self) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM preferences WHERE key='combined-alert-patterns-v1'"
+            ).fetchone():
+                return
+            entries = {entry.id: entry for entry in self._alert_ignores(db)}
+            for default in DEFAULT_ALERT_IGNORES:
+                context = entries.get(default.id + "-context")
+                output = entries.get(default.id + "-output")
+                if default.id in entries or context is None or output is None:
+                    continue
+                if context.enabled != output.enabled:
+                    continue
+                if any(
+                    entry.pattern != default.pattern or entry.conditions
+                    or entry.name != f"{default.name} ({direction})"
+                    or entry.rule_id != f"secret-in-{direction}"
+                    for entry, direction in ((context, "context"), (output, "output"))
+                ):
+                    continue
+                del entries[context.id]
+                del entries[output.id]
+                entries[default.id] = default.model_copy(update={"enabled": context.enabled})
+            encoded = AlertRuleBundle(
+                rules=self._alert_rules(db), ignores=list(entries.values()),
+            ).model_dump_json()
+            db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
+            db.execute("INSERT INTO preferences VALUES ('combined-alert-patterns-v1','1')")
+
     def alert_rules(self) -> dict[str, JsonValue]:
         with self.connection() as db:
             custom = self._alert_rules(db)
@@ -609,7 +641,9 @@ class Store:
                 if any(item.id in ignores for item in bundle.ignores):
                     raise ValueError("An ignore ID already exists; edit the ignore list instead")
                 ignores.update({item.id: item for item in bundle.ignores})
-            targets = {str(rule["id"]) for rule in BUILTIN_RULES} | existing.keys()
+            targets = {str(rule["id"]) for rule in BUILTIN_RULES} | existing.keys() | {
+                "secret-in-both",
+            }
             if any(item.rule_id not in targets for item in ignores.values()):
                 raise ValueError("Ignore entries must target an existing detection rule")
             saved = AlertRuleBundle(
@@ -927,7 +961,7 @@ class Store:
         } else "secret-in-context"
         with self.connection() as db:
             patterns = [entry.pattern for entry in self._alert_ignores(db)
-                        if entry.rule_id == rule_id and entry.pattern is not None]
+                        if entry.applies_to(rule_id) and entry.pattern is not None]
         envelope = sanitize(
             event.model_dump(mode="json", exclude={"redactions"}),
             omit_reasoning=not preserve_reasoning,

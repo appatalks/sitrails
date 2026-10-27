@@ -34,13 +34,12 @@ DEFAULT_TEXT_PATTERNS = {
 }
 DEFAULT_ALERT_IGNORES = [
     AlertIgnore.model_validate({
-        "id": f"ignore-{pattern.replace('_', '-')}-{direction}",
-        "name": f"{name} ({direction})",
-        "rule_id": f"secret-in-{direction}",
+        "id": f"ignore-{pattern.replace('_', '-')}",
+        "name": name,
+        "rule_id": "secret-in-both",
         "pattern": DEFAULT_TEXT_PATTERNS[pattern].model_dump(mode="json"),
     })
     for pattern, name in SECRET_PATTERNS.items()
-    for direction in ("context", "output")
 ]
 
 
@@ -100,7 +99,7 @@ def effective_redactions(
 ) -> dict[str, int]:
     redactions = dict(redactions)
     signatures = {pattern_signature(item.pattern) for item in ignores
-                  if item.enabled and item.rule_id == rule_id and item.pattern is not None}
+                  if item.enabled and item.applies_to(rule_id) and item.pattern is not None}
     for key, count in list(redactions.items()):
         if not key.startswith("literal_ignore."):
             continue
