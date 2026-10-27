@@ -5,12 +5,19 @@ import binascii
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import islice
+from typing import cast
 from uuid import uuid4
 
+import re2
 from pydantic import JsonValue, TypeAdapter
+
+from sitrails.models import IgnoreTextPattern
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 MARKER = "[REDACTED]"
@@ -141,13 +148,73 @@ class Sanitized:
     identifiers: list[dict[str, str]] = field(default_factory=list)
 
 
+def pattern_signature(pattern: IgnoreTextPattern) -> str:
+    return hashlib.sha256(pattern.model_dump_json().encode()).hexdigest()
+
+
+@lru_cache(maxsize=256)
+def _compile_pattern(text: str, mode: str, case_sensitive: bool) -> re.Pattern[str]:
+    options = re2.Options()
+    options.case_sensitive = case_sensitive
+    options.log_errors = False
+    options.max_mem = 2 * 1024 * 1024
+    try:
+        compiled = re2.compile(re.escape(text) if mode == "literal" else text, options=options)
+    except re2.error:
+        raise ValueError("Invalid or unsupported regular expression (RE2 syntax)") from None
+    if compiled.search("") is not None:
+        raise ValueError("A pattern must not match empty text")
+    return cast(re.Pattern[str], compiled)
+
+
+def compile_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+    return _compile_pattern(pattern.text, pattern.mode, pattern.case_sensitive)
+
+
+def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+    compiled = compile_ignore_pattern(pattern)
+    classified = sanitize(pattern.text)
+    if any(classified.counts.get(category, 0) for category in (
+        "credential_format", "private_key", "jwt", "verified_authorization",
+        "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
+    )):
+        raise ValueError("Matched text must not contain recognized credentials")
+    return compiled
+
+
 def sanitize(
     value: JsonValue, *, omit_reasoning: bool = True, identify: bool = False,
     on_secret: Callable[[str, str], None] | None = None,
+    ignore_patterns: list[IgnoreTextPattern] | None = None,
 ) -> Sanitized:
     counts: Counter[str] = Counter()
     identifiers: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    compiled_patterns = {
+        pattern_signature(pattern): compile_ignore_pattern(pattern)
+        for pattern in ignore_patterns or []
+    }
+    span_source: str | None = None
+    pattern_spans: dict[str, list[tuple[int, int]]] = {}
+
+    def record_pattern_matches(category: str, source: str, start: int, end: int) -> None:
+        nonlocal span_source, pattern_spans
+        if not compiled_patterns:
+            return
+        if source != span_source:
+            span_source = source
+            pattern_spans = {
+                signature: [(match.start(), match.end()) for match in islice(
+                    pattern.finditer(source), 256,
+                ) if match.end() > match.start()]
+                for signature, pattern in compiled_patterns.items()
+            }
+        signatures = sorted(signature for signature, spans in pattern_spans.items()
+                            if any(left <= start and end <= right for left, right in spans))
+        if signatures:
+            key = f"literal_ignore.{'+'.join(signatures)}.{category}"
+            if key in counts or sum(key.startswith("literal_ignore.") for key in counts) < 256:
+                counts[key] += 1
 
     def identify_match(category: str, matched: str, location: str) -> None:
         if not identify or category == "reasoning_omitted" or len(identifiers) >= 16:
@@ -201,19 +268,73 @@ def sanitize(
 
     def text(raw: str, location: str = "$") -> str:
         first_identifier = len(identifiers)
+        original = raw
+        edits: list[tuple[int, int]] = []
+        pending: list[tuple[int, int]] = []
+        working_starts: list[int] = []
+        working_ends: list[int] = []
+        deltas: list[int] = []
+
+        def original_position(position: int, *, end: bool = False) -> int:
+            index = bisect_right(working_starts, position) - 1
+            if index < 0:
+                return position
+            if position == working_starts[index]:
+                return edits[index][0]
+            if position < working_ends[index]:
+                return edits[index][1 if end else 0]
+            return position - deltas[index]
+
+        def record_match(category: str, start: int, end: int) -> None:
+            record_pattern_matches(
+                category, original, original_position(start), original_position(end, end=True),
+            )
+
+        def queue_edit(start: int, end: int) -> None:
+            if compiled_patterns:
+                pending.append((original_position(start), original_position(end, end=True)))
+
+        def finish_pass() -> None:
+            nonlocal edits
+            if not pending:
+                return
+            combined = sorted([*edits, *pending])
+            edits = []
+            for start, end in combined:
+                if edits and start < edits[-1][1]:
+                    edits[-1] = (edits[-1][0], max(end, edits[-1][1]))
+                else:
+                    edits.append((start, end))
+            pending.clear()
+            working_starts.clear()
+            working_ends.clear()
+            deltas.clear()
+            delta = 0
+            for start, end in edits:
+                working_starts.append(start + delta)
+                working_ends.append(start + delta + len(MARKER))
+                delta += len(MARKER) - (end - start)
+                deltas.append(delta)
+
         for category, pattern in PATTERNS:
             if category == "reasoning_omitted" and not omit_reasoning:
                 continue
-            def replace_match(match: re.Match[str], match_category: str = category) -> str:
+            def replace_match(
+                match: re.Match[str], match_category: str = category, source: str = raw,
+            ) -> str:
+                record_match(match_category, match.start(), match.end())
                 if match_category != "authorization" or credential_authorization(match.group()):
                     if match_category == "authorization":
                         counts["verified_authorization"] += 1
+                        record_match("verified_authorization", match.start(), match.end())
                     identify_match(match_category, match.group(), location)
                 else:
                     counts["unverified_authorization"] += 1
+                queue_edit(match.start(), match.end())
                 return MARKER
 
             raw, count = pattern.subn(replace_match, raw)
+            finish_pass()
             counts[category] += count
         for category, pattern in CONTEXTUAL_PATTERNS:
             def replace_assignment(
@@ -232,6 +353,10 @@ def sanitize(
                 if not assigned.strip() or REDACTED_VALUE.fullmatch(assigned):
                     return match.group()
                 counts[match_category] += 1
+                matched_end = match.end()
+                while matched_end > match.start() and source[matched_end - 1] in "\"'`.)]":
+                    matched_end -= 1
+                record_match(match_category, match.start(), matched_end)
                 if match_category == "secret_assignment":
                     name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
                     name = name.lower().replace("-", "_").replace(".", "_")
@@ -254,17 +379,22 @@ def sanitize(
                     )
                     if fingerprint:
                         counts["github_auth_fingerprint"] += 1
+                        record_match("github_auth_fingerprint", match.start(), matched_end)
                     if shell_example:
                         counts["github_cli_example"] += 1
+                        record_match("github_cli_example", match.start(), matched_end)
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example):
                         counts["verified_secret_assignment"] += 1
+                        record_match("verified_secret_assignment", match.start(), matched_end)
                         identify_match(match_category, assigned, location)
                 else:
                     identify_match(match_category, assigned, location)
+                queue_edit(match.start("value"), match.end("value"))
                 return match.group("prefix") + MARKER
 
             raw = pattern.sub(replace_assignment, raw)
+            finish_pass()
         marker = raw.find(MARKER)
         excerpt = raw[max(0, marker - 80):max(0, marker - 80) + 240]
         for identifier in identifiers[first_identifier:]:
@@ -305,6 +435,7 @@ def sanitize(
                             if sanitized_child == child:
                                 identify_match(category, child, child_location)
                             counts[category] += 1
+                            record_pattern_matches(category, child, 0, len(child))
                     for identifier in identifiers[first_identifier:]:
                         identifier["context"] = f"{clean_key}: {MARKER}"[:240]
                         identifier["location"] = child_location

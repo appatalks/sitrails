@@ -201,13 +201,24 @@
       <form id="ignore-editor-form">
         <h2 id="ignore-editor-title">New ignore entry</h2><div id="ignore-editor-error" role="alert" hidden></div>
         <div class="rule-editor-fields">
-          <label>Ignore ID<input id="ignore-id" required pattern="ignore-[a-z0-9][a-z0-9-]{0,63}" maxlength="71"></label>
-          <label>Name<input id="ignore-name" required maxlength="120"></label>
-          <label class="rule-wide">Detection rule<select id="ignore-rule" required></select></label>
+          <label class="rule-wide">Name<input id="ignore-name" required maxlength="120"></label>
+          <label>Match type<select id="ignore-kind"><option value="text">Text pattern</option><option value="arguments">Tool arguments</option></select></label>
+          <label>Apply to<select id="ignore-rule" required></select></label>
         </div>
         <label class="rule-enabled-label"><input id="ignore-enabled" type="checkbox" checked> Enabled</label>
-        <h3>All conditions must match</h3><div id="ignore-conditions"></div>
-        <button id="ignore-add-condition" class="button secondary" type="button">+ Add condition</button>
+        <fieldset id="ignore-text-fields" class="ignore-text-fields">
+          <label>Matched text<textarea id="ignore-pattern-text" rows="3" required minlength="3" maxlength="200" spellcheck="false" placeholder="GITHUB_TOKEN= gh"></textarea></label>
+          <div class="ignore-pattern-options"><label>Match<select id="ignore-pattern-mode"><option value="literal">Plain text</option><option value="regex">Regular expression (advanced)</option></select></label><label class="ignore-case"><input id="ignore-pattern-case" type="checkbox" checked> Case sensitive</label></div>
+          <label>Test text (not saved)<textarea id="ignore-test-text" rows="3" maxlength="8192" spellcheck="false"></textarea></label>
+          <button id="ignore-test" class="button secondary" type="button">Test pattern</button>
+          <div id="ignore-test-error" role="alert" hidden></div>
+          <div id="ignore-preview" role="status" aria-live="polite" hidden><p id="ignore-preview-summary"></p><p id="ignore-preview-outcome"></p><pre id="ignore-preview-redacted"></pre></div>
+        </fieldset>
+        <fieldset id="ignore-tool-fields" class="ignore-text-fields" hidden disabled>
+          <h3>All conditions must match</h3><div id="ignore-conditions"></div>
+          <button id="ignore-add-condition" class="button secondary" type="button">+ Add condition</button>
+        </fieldset>
+        <details id="ignore-advanced" class="ignore-advanced"><summary>Advanced</summary><label>Ignore ID<input id="ignore-id" required pattern="ignore-[a-z0-9][a-z0-9-]{0,63}" maxlength="71"></label></details>
         <div class="rule-dialog-actions"><button id="ignore-editor-cancel" class="button secondary" type="button">Cancel</button><button id="ignore-save" class="button" type="submit">Save ignore entry</button></div>
       </form>
     </dialog>

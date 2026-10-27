@@ -12,6 +12,7 @@ license = "MIT"
 authors = [{name = "Sitrails contributors"}]
 dependencies = [
   "fastapi>=0.115,<1",
+  "google-re2>=1.1,<2",
   "httpx>=0.28,<1",
   "ijson>=3.4,<4",
   "opentelemetry-api>=1.45.1,<2",
@@ -59,7 +60,7 @@ files = ["src/sitrails"]
 
 [[tool.mypy.overrides]]
 module = [
-  "ijson", "boto3", "botocore.config", "keyring", "secretstorage",
+  "ijson", "boto3", "botocore.config", "keyring", "secretstorage", "re2",
   "pystray", "PIL", "PIL.*",
   "PyObjCTools", "PyObjCTools.*",
 ]

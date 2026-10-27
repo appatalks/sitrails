@@ -26,6 +26,7 @@ def ignore_rule(**changes):
     return {
         "id": "ignore-empty-gh-token", "name": "GitHub CLI with cleared token",
         "rule_id": "secret-in-output", "enabled": True,
+        "pattern": None,
         "conditions": [{"field": "command", "operator": "command_prefix",
                 "values": ["GITHUB_TOKEN=", "gh"]}],
         **changes,
@@ -126,6 +127,141 @@ def test_custom_detection_rule_rejects_secret_pattern_conditions():
         }])]})
 
 
+@pytest.mark.parametrize("mode,text,ignored", [
+    ("literal", "token: documentation", "token: documentation"),
+    ("regex", r"token: example-[0-9]+", "token: example-123"),
+    ("literal", "token: caf\u00e9", "token: caf\u00e9"),
+])
+def test_text_patterns_cover_individual_redactions_not_neighboring_credentials(mode, text, ignored):
+    from sitrails.models import IgnoreTextPattern
+    from sitrails.redaction import pattern_signature, sanitize
+
+    pattern = IgnoreTextPattern(text=text, mode=mode)
+    entry = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule(
+        conditions=[], pattern=pattern.model_dump(mode="json"),
+    )]}).ignores[0]
+    event = tool_event("tool.completed")
+    clean = sanitize({"content": "\U0001f600 " + ignored}, ignore_patterns=[pattern])
+    assert ignored not in json.dumps(clean.value)
+    assert clean.counts[f"literal_ignore.{pattern_signature(pattern)}.verified_secret_assignment"]
+    assert not detect_context_secrets(event, clean.counts, [entry])
+    disabled = entry.model_copy(update={"enabled": False})
+    assert detect_context_secrets(event, clean.counts, [disabled])
+    mixed = sanitize({"content": ignored + " password=synthetic-neighbor"},
+                     ignore_patterns=[pattern])
+    assert detect_context_secrets(event, mixed.counts, [entry])
+    overlapping = pattern.model_copy(update={"case_sensitive": False})
+    mixed = sanitize({"content": ignored + " password=synthetic-neighbor"},
+                     ignore_patterns=[pattern, overlapping])
+    assert detect_context_secrets(event, mixed.counts, [entry, entry.model_copy(update={
+        "pattern": overlapping,
+    })])
+
+
+async def test_text_pattern_preview_is_bounded_redacted_and_does_not_persist(client):
+    http, app = client
+    before = app.state.store.alert_rules()
+    entry = ignore_rule(conditions=[], pattern={"text": "token: documentation"})
+    sample = "token: documentation password=synthetic-neighbor"
+    response = await http.post("/api/alert-pattern-preview", json={
+        "entry": entry, "sample": sample,
+    })
+    assert response.status_code == 200
+    report = response.json()
+    assert report["match_count"] == 1 and report["ignored_signals"] == 1
+    assert report["remaining_signals"] == 1 and report["would_alert"]
+    assert "documentation" not in report["redacted"]
+    assert "synthetic-neighbor" not in report["redacted"]
+    assert response.headers["cache-control"] == "no-store"
+    assert app.state.store.trails()["total"] == 0
+    assert app.state.store.alert_rules() == before
+    for text in ("[invalid", "a*", r"(token)\1", "ghp_syntheticActualCredential123456789"):
+        invalid = ignore_rule(conditions=[], pattern={"text": text, "mode": "regex"})
+        assert (await http.post("/api/alert-pattern-preview", json={
+            "entry": invalid, "sample": sample,
+        })).status_code == 422
+        assert (await http.put("/api/alert-rule-ignores", json={
+            "rules": [], "ignores": [invalid],
+        })).status_code in {409, 422}
+    assert (await http.post("/api/alert-pattern-preview", content=b"x" * 65537)).status_code == 413
+    assert (await http.post("/api/alert-pattern-preview", json={"entry": entry, "sample": sample},
+                           headers={"origin": "https://example.invalid"})).status_code == 403
+
+
+def test_text_patterns_match_original_text_not_redaction_markers():
+    from sitrails.models import AlertIgnore, IgnoreTextPattern
+    from sitrails.redaction import sanitize
+    from sitrails.threats import effective_redactions
+
+    pattern = IgnoreTextPattern(text="password=[REDACTED] token: documentation")
+    clean = sanitize({
+        "content": "password=ghp_syntheticOriginalSecret123456789 token: documentation",
+    }, ignore_patterns=[pattern])
+    assert not any(key.startswith("literal_ignore.") for key in clean.counts)
+    actual = IgnoreTextPattern(text="token: documentation")
+    clean = sanitize({
+        "content": "password=ghp_syntheticOriginalSecret123456789 token: documentation",
+    }, ignore_patterns=[actual])
+    entry = AlertIgnore.model_validate(ignore_rule(conditions=[], pattern=actual.model_dump()))
+    effective = effective_redactions(clean.counts, [entry], "secret-in-output")
+    assert effective["verified_secret_assignment"] == 0
+    assert effective["credential_format"] == 1
+    assert effective_redactions({"literal_ignore.malformed": 1}, [], "secret-in-output") == {
+        "literal_ignore.malformed": 1,
+    }
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("scope,kind", [
+    ("secret-in-context", "user.message"), ("secret-in-output", "assistant.message"),
+])
+def test_user_text_pattern_capture_scope_edit_and_disable(tmp_path, retain_audit, scope, kind):
+    store = Store(tmp_path / "data")
+    store.audit_trails_enabled = retain_audit
+    entry = ignore_rule(rule_id=scope, conditions=[], pattern={"text": "token: documentation"})
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
+                           replace_ignores=True)
+    first = store.append(tool_event(kind), {"content": "token: documentation"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert bool(first.payload_ref) == retain_audit
+    opposite = "assistant.message" if kind == "user.message" else "user.message"
+    store.append(tool_event(opposite), {"content": "token: documentation"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    changed = {**entry, "pattern": {"text": "token: walkthrough", "case_sensitive": False}}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [changed]}),
+                           replace_ignores=True)
+    store.scan_threats()
+    assert any(item["event_id"] == str(first.event_id)
+               for item in store.threat_alerts(AlertQuery())["items"]) == retain_audit
+    store.append(tool_event(kind), {"content": "TOKEN: Walkthrough"})
+    store.scan_threats()
+    before = store.threat_alerts(AlertQuery())["total"]
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [{**changed, "enabled": False}],
+    }), replace_ignores=True)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == before + int(retain_audit)
+
+
+def test_legacy_pattern_migration_preserves_disabled_and_deleted_entries(tmp_path):
+    home = tmp_path / "data"
+    store = Store(home)
+    legacy = ignore_rule(id="ignore-existing", enabled=False, conditions=[{
+        "field": "secret_pattern", "values": ["github_cli_example"],
+    }])
+    with store.connection() as db:
+        db.execute("DELETE FROM preferences WHERE key='editable-alert-patterns-v1'")
+        db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (
+            AlertRuleBundle.model_validate({"rules": [], "ignores": [legacy]}).model_dump_json(),
+        ))
+    entries = Store(home).alert_rules()["ignores"]
+    assert len(entries) == 1 and entries[0]["id"] == "ignore-existing"
+    assert entries[0]["enabled"] is False and not entries[0]["conditions"]
+    assert entries[0]["pattern"]["text"] == "GITHUB_TOKEN= gh"
+
+
 def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
     store = Store(tmp_path / "data")
     command = "GITHUB_TOKEN= gh pr view 13"
@@ -152,17 +288,17 @@ def test_quoted_empty_github_token_example_is_not_credential_evidence(tmp_path, 
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
 
 
-@pytest.mark.parametrize("text", [
-    "Example `GITHUB_TOKEN=synthetic-populated-token gh pr view 13`.",
-    "Example `GITHUB_TOKEN= gh-wrapper pr view 13`.",
-    "GITHUB_TOKEN= gh",
-    "Example `GITHUB_TOKEN= gh pr view 13` password=synthetic-neighbor-value",
+@pytest.mark.parametrize("text,expected", [
+    ("Example `GITHUB_TOKEN=synthetic-populated-token gh pr view 13`.", 1),
+    ("Example `GITHUB_TOKEN= gh-wrapper pr view 13`.", 1),
+    ("GITHUB_TOKEN= gh", 0),
+    ("Example `GITHUB_TOKEN= gh pr view 13` password=synthetic-neighbor-value", 1),
 ])
-def test_quoted_github_token_example_preserves_other_credential_detection(tmp_path, text):
+def test_quoted_github_token_example_preserves_other_credential_detection(tmp_path, text, expected):
     store = Store(tmp_path / "data")
     store.append(tool_event("tool.completed"), {"result": text})
     store.scan_threats()
-    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == expected
 
 
 @pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
@@ -340,11 +476,79 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 cli_entry = page.locator(
                     '[data-ignore-id="ignore-github-cli-example-output"]'
                 )
-                expect(cli_entry.locator("code")).to_have_text("`GITHUB_TOKEN= gh`")
-                expect(cli_entry).to_contain_text("Only inside backtick-quoted examples")
+                expect(cli_entry.locator("code")).to_have_text("GITHUB_TOKEN= gh")
+                expect(cli_entry).to_contain_text("Plain text / Case sensitive")
                 page.get_by_role("button", name="New ignore entry", exact=True).click()
+                expect(page.locator("#ignore-kind")).to_have_value("text")
+                expect(page.locator("#ignore-advanced")).not_to_have_attribute("open", "")
+                page.locator("#ignore-name").fill("Documentation example")
+                page.locator("#ignore-pattern-text").fill("token: documentation")
+                page.locator("#ignore-test-text").fill(
+                    "TOKEN: Documentation password=synthetic-neighbor"
+                )
+                page.locator("#ignore-test").click()
+                expect(page.locator("#ignore-preview-summary")).to_contain_text("0 text matches")
+                page.locator("#ignore-pattern-case").uncheck()
+                expect(page.locator("#ignore-preview")).not_to_be_visible()
+                page.locator("#ignore-test").click()
+                expect(page.locator("#ignore-preview-summary")).to_have_text(
+                    "1 text match / 1 ignored signal / 1 remaining signal"
+                )
+                expect(page.locator("#ignore-preview-outcome")).to_have_text(
+                    "A secret alert would still be raised."
+                )
+                expect(page.locator("#ignore-preview-redacted")).not_to_contain_text(
+                    "synthetic-neighbor"
+                )
+                assert app.state.store.trails()["total"] == 0
+                page.locator("#ignore-save").click()
+                expect(page.locator("#ignore-editor-dialog")).not_to_be_visible()
+                saved = next(item for item in app.state.store.alert_rules()["ignores"]
+                             if item["name"] == "Documentation example")
+                assert saved["pattern"] == {
+                    "text": "token: documentation", "mode": "literal", "case_sensitive": False,
+                }
+                page.reload()
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                user_entry = page.locator(f'[data-ignore-id="{saved["id"]}"]')
+                user_entry.get_by_role("button", name="Edit ignore").click()
+                expect(page.locator("#ignore-test-text")).to_have_value("")
+                expect(page.locator("#ignore-preview")).not_to_be_visible()
+                page.locator("#ignore-pattern-mode").select_option("regex")
+                page.locator("#ignore-pattern-text").fill("[invalid")
+                page.locator("#ignore-test-text").fill("token: walkthrough-42")
+                page.locator("#ignore-test").click()
+                expect(page.locator("#ignore-test-error")).to_contain_text(
+                    "Invalid or unsupported regular expression"
+                )
+                page.locator("#ignore-save").click()
+                expect(page.locator("#ignore-editor-error")).to_contain_text(
+                    "Invalid or unsupported regular expression"
+                )
+                page.locator("#ignore-pattern-text").fill(r"token: walkthrough-[0-9]+")
+                expect(page.locator("#ignore-editor-error")).not_to_be_visible()
+                page.locator("#ignore-test").click()
+                expect(page.locator("#ignore-preview-summary")).to_have_text(
+                    "1 text match / 1 ignored signal / 0 remaining signals"
+                )
+                expect(page.locator("#ignore-preview-outcome")).to_have_text(
+                    "No secret alert for this sample."
+                )
+                expect(page.locator("#ignore-save")).to_be_in_viewport()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.screenshot(path=str(
+                    settings.home.parent / f"alert-text-pattern-preview-{width}.png"
+                ), full_page=True)
+                page.locator("#ignore-save").click()
+                expect(user_entry.locator("code")).to_have_text(r"token: walkthrough-[0-9]+")
+                user_entry.get_by_role("button", name="Delete ignore").click()
+                expect(user_entry).to_have_count(0)
+                page.get_by_role("button", name="New ignore entry", exact=True).click()
+                page.locator("#ignore-advanced summary").click()
                 page.locator("#ignore-id").fill("ignore-test-gh")
                 page.locator("#ignore-name").fill("Cleared GitHub CLI token")
+                page.locator("#ignore-kind").select_option("arguments")
                 page.locator("#ignore-rule").select_option("secret-in-output")
                 page.locator("#ignore-conditions [data-key=values]").fill("GITHUB_TOKEN=\ngh")
                 page.locator("#ignore-save").click()
@@ -385,29 +589,23 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 default_id = "ignore-github-auth-fingerprint-output"
                 default_entry = page.locator(f'[data-ignore-id="{default_id}"]')
-                expect(default_entry.locator("code")).to_have_text(
-                    'gh.auth.fingerprint="token:a1b2c3d4"'
-                )
+                expect(default_entry).to_contain_text("Regular expression / Ignore case")
                 default_entry.get_by_role("checkbox").uncheck()
                 expect(default_entry).to_contain_text("Disabled")
                 default_entry.get_by_role("button", name="Edit ignore").click()
-                expect(page.locator('#ignore-conditions [data-key="field"]')).to_have_value(
-                    "secret_pattern"
-                )
-                assert page.locator('#ignore-conditions [data-key="patterns"]').evaluate(
+                expect(page.locator("#ignore-pattern-mode")).to_have_value("regex")
+                assert page.locator("#ignore-pattern-text").evaluate(
                     "element => element.getBoundingClientRect().width >= 200"
                 )
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 page.screenshot(path=str(
                     settings.home.parent / f"alert-default-patterns-{width}.png"
                 ), full_page=True)
-                page.locator('#ignore-conditions [data-key="patterns"]').select_option(
-                    "github_cli_example"
-                )
-                expect(page.locator("#ignore-conditions code")).to_have_text("`GITHUB_TOKEN= gh`")
+                page.locator("#ignore-pattern-mode").select_option("literal")
+                page.locator("#ignore-pattern-text").fill("GITHUB_TOKEN= gh")
                 page.locator("#ignore-name").fill("Edited default exception")
                 page.locator("#ignore-save").click()
-                expect(default_entry).to_contain_text("GitHub CLI empty-token example")
+                expect(default_entry.locator("code")).to_have_text("GITHUB_TOKEN= gh")
                 default_entry.get_by_role("button", name="Delete ignore").click()
                 expect(default_entry).to_have_count(0)
                 page.reload()

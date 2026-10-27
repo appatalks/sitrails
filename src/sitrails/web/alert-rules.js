@@ -17,6 +17,7 @@ export function createRuleManager({api, node, onChanged}) {
   let rules = [];
   let ignores = [];
   let editingIgnore = null;
+  let previewGeneration = 0;
   let signature = "";
   let editing = null;
   let pendingImport = null;
@@ -97,6 +98,12 @@ export function createRuleManager({api, node, onChanged}) {
       const item = node("article", undefined, "rule-item"); item.dataset.ignoreId = entry.id;
       const rule = rules.find((candidate) => candidate.id === entry.rule_id);
       item.append(node("h3", entry.name), node("p", `Ignored finding: ${rule?.name || entry.rule_id}`, "rule-meta"));
+      if (entry.pattern) {
+        const definition = node("div", undefined, "ignore-pattern-example");
+        definition.append(node("span", "Matched text", "rule-meta"), node("code", entry.pattern.text));
+        definition.append(node("p", `${entry.pattern.mode === "regex" ? "Regular expression" : "Plain text"} / ${entry.pattern.case_sensitive ? "Case sensitive" : "Ignore case"}`));
+        item.append(definition);
+      }
       const conditions = node("ul", undefined, "rule-conditions");
       for (const condition of entry.conditions) {
         const conditionItem = node("li", conditionLabel(condition));
@@ -121,7 +128,8 @@ export function createRuleManager({api, node, onChanged}) {
       actions.append(button("\u00d7", `Delete ignore ${entry.name}`, () => {
         writeIgnores(ignores.filter((item) => item.id !== entry.id)).catch((failure) => showError("rules-error", failure));
       }));
-      item.append(conditions, actions); ignoredList.append(item);
+      if (conditions.childElementCount) item.append(conditions);
+      item.append(actions); ignoredList.append(item);
     }
   }
   async function refresh() {
@@ -138,7 +146,7 @@ export function createRuleManager({api, node, onChanged}) {
     const row = node("fieldset", undefined, "rule-condition");
     row.append(node("legend", "Condition"));
     for (const [key, title, choices] of [
-      ["field", "Field", [["command", "Command"], ["path", "File path"], ["tool", "Tool name"], ...(prefix === "ignore" ? [["secret_pattern", "Secret pattern"]] : [])]],
+      ["field", "Field", [["command", "Command"], ["path", "File path"], ["tool", "Tool name"], ...(prefix === "ignore" && condition.field === "secret_pattern" ? [["secret_pattern", "Legacy secret pattern"]] : [])]],
       ["operator", "Match", [["contains_any", "Contains any"], ["contains_all", "Contains all"], ["command_prefix", "Token prefix"]]],
     ]) {
       const label = node("label", title); const select = node("select"); select.dataset.key = key;
@@ -191,6 +199,31 @@ export function createRuleManager({api, node, onChanged}) {
     if (conditions.some((condition) => condition.operator === "command_prefix" && condition.field !== "command")) throw new Error("Command prefix matching requires the Command field.");
     return conditions;
   }
+  function clearPreview() {
+    previewGeneration += 1;
+    $("ignore-preview").hidden = true; $("ignore-test-error").hidden = true;
+    $("ignore-editor-error").hidden = true;
+  }
+  function updateIgnoreKind(selectedRule = $("ignore-rule").value) {
+    const text = $("ignore-kind").value === "text";
+    $("ignore-text-fields").hidden = !text; $("ignore-text-fields").disabled = !text;
+    $("ignore-tool-fields").hidden = text; $("ignore-tool-fields").disabled = text;
+    $("ignore-rule").replaceChildren(...rules.filter((rule) => !text || ["secret-in-context", "secret-in-output"].includes(rule.id)).map((rule) => new Option(
+      text ? rule.id === "secret-in-context" ? "Input / model context" : "Model / tool output" : rule.name,
+      rule.id,
+    )));
+    $("ignore-rule").value = [...$("ignore-rule").options].some((option) => option.value === selectedRule) ? selectedRule : "secret-in-output";
+    clearPreview();
+  }
+  function readIgnoreEntry() {
+    const text = $("ignore-kind").value === "text";
+    return {
+      id: $("ignore-id").value, name: $("ignore-name").value.trim() || "Pattern preview",
+      rule_id: $("ignore-rule").value, enabled: $("ignore-enabled").checked,
+      conditions: text ? [] : readConditions("ignore"),
+      pattern: text ? {text: $("ignore-pattern-text").value, mode: $("ignore-pattern-mode").value, case_sensitive: $("ignore-pattern-case").checked} : null,
+    };
+  }
   function openIgnoreEditor(entry = null) {
     editingIgnore = entry;
     $("ignore-editor-form").reset(); $("ignore-editor-error").hidden = true;
@@ -199,19 +232,40 @@ export function createRuleManager({api, node, onChanged}) {
     $("ignore-id").readOnly = Boolean(entry);
     $("ignore-name").value = entry?.name || "";
     $("ignore-enabled").checked = entry?.enabled ?? true;
-    $("ignore-rule").replaceChildren(...rules.map((rule) => new Option(rule.name, rule.id)));
-    $("ignore-rule").value = entry?.rule_id || "secret-in-output";
+    $("ignore-kind").value = !entry || entry.pattern ? "text" : "arguments";
+    $("ignore-pattern-text").value = entry?.pattern?.text || "";
+    $("ignore-pattern-mode").value = entry?.pattern?.mode || "literal";
+    $("ignore-pattern-case").checked = entry?.pattern?.case_sensitive ?? true;
+    $("ignore-advanced").open = false;
+    updateIgnoreKind(entry?.rule_id || "secret-in-output");
     $("ignore-conditions").replaceChildren();
     for (const condition of entry?.conditions || [{field: "command", operator: "command_prefix", values: []}]) addCondition(condition, "ignore");
     $("ignore-editor-dialog").showModal();
   }
+  $("ignore-kind").addEventListener("change", () => updateIgnoreKind());
+  for (const id of ["ignore-pattern-text", "ignore-pattern-mode", "ignore-pattern-case", "ignore-test-text", "ignore-rule", "ignore-enabled"]) $(id).addEventListener("input", clearPreview);
+  $("ignore-test").addEventListener("click", async () => {
+    clearPreview();
+    const current = previewGeneration;
+    $("ignore-test").disabled = true;
+    try {
+      const report = await api("/api/alert-pattern-preview", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({entry: readIgnoreEntry(), sample: $("ignore-test-text").value})});
+      if (current !== previewGeneration || !$("ignore-editor-dialog").open) return;
+      const noun = (count, singular, plural = `${singular}s`) => `${count} ${count === 1 ? singular : plural}`;
+      $("ignore-preview-summary").textContent = `${noun(report.match_count, "text match", "text matches")}${report.limited ? "+" : ""} / ${noun(report.ignored_signals, "ignored signal")} / ${noun(report.remaining_signals, "remaining signal")}`;
+      $("ignore-preview-outcome").textContent = report.would_alert ? "A secret alert would still be raised." : "No secret alert for this sample.";
+      $("ignore-preview-redacted").textContent = report.redacted;
+      $("ignore-preview").hidden = false;
+    } catch (failure) {if (current === previewGeneration) showError("ignore-test-error", failure);}
+    finally {$("ignore-test").disabled = false;}
+  });
   $("ignore-new").addEventListener("click", () => openIgnoreEditor());
   $("ignore-editor-cancel").addEventListener("click", () => $("ignore-editor-dialog").close());
   $("ignore-add-condition").addEventListener("click", () => addCondition(undefined, "ignore"));
   $("ignore-editor-form").addEventListener("submit", async (event) => {
     event.preventDefault(); $("ignore-save").disabled = true; $("ignore-editor-error").hidden = true;
     try {
-      const entry = {id: $("ignore-id").value, name: $("ignore-name").value.trim(), rule_id: $("ignore-rule").value, enabled: $("ignore-enabled").checked, conditions: readConditions("ignore")};
+      const entry = readIgnoreEntry();
       await writeIgnores([...ignores.filter((item) => item.id !== editingIgnore?.id), entry]);
       $("ignore-editor-dialog").close();
     } catch (failure) {showError("ignore-editor-error", failure);}

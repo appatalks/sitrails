@@ -38,7 +38,7 @@ from sitrails.models import (
     TrailQuery,
     now,
 )
-from sitrails.redaction import parse_json, sanitize
+from sitrails.redaction import parse_json, sanitize, validate_ignore_pattern
 from sitrails.threat_sequences import (
     MAX_HISTORY,
     WINDOW,
@@ -49,6 +49,7 @@ from sitrails.threat_sequences import (
 from sitrails.threats import (
     BUILTIN_RULES,
     DEFAULT_ALERT_IGNORES,
+    DEFAULT_TEXT_PATTERNS,
     RULE_VERSION,
     Finding,
     detect,
@@ -228,6 +229,7 @@ class Store:
         self._lock: BinaryIO | None = None
         self.migrate()
         self._seed_alert_ignores()
+        self._upgrade_alert_patterns()
         epoch = self.preferences("capture-epoch")
         self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
         preferences = self.preferences()
@@ -542,6 +544,26 @@ class Store:
             )
             db.execute("INSERT INTO preferences VALUES ('default-alert-ignores-v1','1')")
 
+    def _upgrade_alert_patterns(self) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM preferences WHERE key='editable-alert-patterns-v1'"
+            ).fetchone():
+                return
+            entries = self._alert_ignores(db)
+            for index, entry in enumerate(entries):
+                if (entry.pattern is None and len(entry.conditions) == 1
+                        and entry.conditions[0].field == "secret_pattern"
+                        and len(entry.conditions[0].values) == 1):
+                    pattern = DEFAULT_TEXT_PATTERNS[entry.conditions[0].values[0]]
+                    entries[index] = entry.model_copy(update={"conditions": [], "pattern": pattern})
+            encoded = AlertRuleBundle(
+                rules=self._alert_rules(db), ignores=entries,
+            ).model_dump_json()
+            db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
+            db.execute("INSERT INTO preferences VALUES ('editable-alert-patterns-v1','1')")
+
     def alert_rules(self) -> dict[str, JsonValue]:
         with self.connection() as db:
             custom = self._alert_rules(db)
@@ -557,6 +579,14 @@ class Store:
         replace_ignores: bool = False,
     ) -> None:
         document = bundle.model_dump(mode="json")
+        for index, entry in enumerate(bundle.ignores):
+            if entry.pattern is not None:
+                validate_ignore_pattern(entry.pattern)
+                ignores_document = document["ignores"]
+                assert isinstance(ignores_document, list)
+                ignore_document = ignores_document[index]
+                assert isinstance(ignore_document, dict)
+                ignore_document["pattern"] = None
         if sanitize(document).value != document:
             raise ValueError("Rules must not contain recognized secrets")
         with self.connection() as db:
@@ -614,13 +644,13 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "6":
+            if context_version is None or context_version["value"] != "7":
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','6') "
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version','7') "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
                 )
             custom_rules = self._alert_rules(db)
@@ -891,9 +921,17 @@ class Store:
             and event.kind == "assistant.reasoning"
             and event.attributes.get("reasoning_visibility") == "provider_reported_opt_in"
         )
+        target = self._evidence_target(event)
+        rule_id = "secret-in-output" if target.kind in {
+            "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
+        } else "secret-in-context"
+        with self.connection() as db:
+            patterns = [entry.pattern for entry in self._alert_ignores(db)
+                        if entry.rule_id == rule_id and entry.pattern is not None]
         envelope = sanitize(
             event.model_dump(mode="json", exclude={"redactions"}),
             omit_reasoning=not preserve_reasoning,
+            ignore_patterns=patterns,
         )
         clean = Event.model_validate(envelope.value)
         counts = Counter({
@@ -909,6 +947,7 @@ class Store:
                     "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
                 },
                 on_secret=self._remember_secret if retain_secrets else None,
+                ignore_patterns=patterns,
             )
             counts.update(body.counts)
             body_value = body.value

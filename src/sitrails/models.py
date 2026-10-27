@@ -236,18 +236,56 @@ class AlertRule(StrictModel):
         return value
 
 
+class IgnoreTextPattern(StrictModel):
+    text: str = Field(min_length=3, max_length=200)
+    mode: Literal["literal", "regex"] = "literal"
+    case_sensitive: bool = Field(default=True, strict=True)
+
+    @field_validator("text")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Matched text must not be blank")
+        value.encode("utf-8")
+        return value
+
+
 class AlertIgnore(StrictModel):
     id: str = Field(pattern=r"^ignore-[a-z0-9][a-z0-9-]{0,63}$")
     name: str = Field(min_length=1, max_length=120)
     rule_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,70}$")
     enabled: bool = Field(default=True, strict=True)
-    conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+    conditions: list[RuleCondition] = Field(default_factory=list, max_length=10)
+    pattern: IgnoreTextPattern | None = None
+
+    @model_validator(mode="after")
+    def match_definition(self) -> AlertIgnore:
+        if self.pattern is None and not self.conditions:
+            raise ValueError("An ignore entry needs matched text or tool conditions")
+        if self.pattern is not None and (
+            self.rule_id not in {"secret-in-context", "secret-in-output"}
+            or self.conditions
+        ):
+            raise ValueError("Text patterns need a context/output scope without tool conditions")
+        return self
+
 
     @field_validator("name")
     @classmethod
     def nonblank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("Ignore name must not be blank")
+        return value
+
+
+class AlertPatternPreview(StrictModel):
+    entry: AlertIgnore
+    sample: str = Field(min_length=1, max_length=8192)
+
+    @field_validator("sample")
+    @classmethod
+    def valid_sample(cls, value: str) -> str:
+        value.encode("utf-8")
         return value
 
 
