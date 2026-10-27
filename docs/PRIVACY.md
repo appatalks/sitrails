@@ -98,14 +98,21 @@ alert/event evidence and included in event exports or configured S3 forwarding.
 They do not establish the provider, account/project owner, or credential validity.
 Existing fully redacted data cannot reconstruct missing identifiers.
 
+Adding a secret alert to the ignore list prefills its original matched value as
+a literal pattern. Saving the entry stores that value in the local rule library,
+displays it in the ignore list, and includes it in rule exports, even when it is
+a credential. Protect the library and exports as sensitive data. This does not
+change redaction of recorded evidence.
+
 For newly captured context and output, the recorder additionally keeps up to 256 original
 secret matches of at most 4 KiB each in process memory for explicit click-to-reveal
 in Alert details. Older entries are evicted; stopping the recorder clears this
 cache. Only opaque reveal identifiers, never these original values, are written
-to evidence or included in exports/S3 forwarding. Reveal uses a local-origin POST
+to evidence or included in event exports/S3 forwarding. Reveal uses a local-origin POST
 endpoint with `Cache-Control: no-store`. Values are sent to the browser only on
-request and are not saved in browser storage. They remask after 30 seconds, when
-details close, when the tab hides, or when navigating to another view. Hiding does
+request, including when creating an ignore entry, and are not saved in browser
+storage. Revealed evidence values remask after 30 seconds, when details close,
+when the tab hides, or when navigating to another view. Hiding does
 not guarantee erasure from browser or process memory. OS swap, crash dumps,
 screenshots, browser extensions, and local privileged processes are outside this
 protection; use metadata-only capture for sensitive workloads. Restarted,

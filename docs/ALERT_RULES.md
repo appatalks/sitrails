@@ -341,15 +341,15 @@ rule. Review the values and scope before selecting **Save ignore entry**.
 Nothing is saved on cancel, and the alert's review status is not changed.
 
 For secret findings, choose the **Flagged value** when multiple candidates are
-available. The entry uses **SHA-256 fingerprint** matching of that exact captured
-value, not its masked display. Only the fingerprint is saved or exported, never
-the original credential. Originals must still be available in the running
-recorder's session cache; historical or expired originals cannot be recovered
-from masked evidence. Long or unavailable tool arguments require a manually
-chosen narrower ignore instead.
+available. The entry uses **Plain text** matching of the original captured
+value, not its masked display. The value is visible in the ignore list and saved
+locally and in rule exports, even if it is a credential. Originals must still be
+available in the running recorder's session cache; historical or expired originals
+cannot be recovered from masked evidence. Values must be 3-200 characters; long
+or unavailable values and tool arguments require a manually chosen ignore instead.
 
-Fingerprint ignores continue working after restart and JSON reimport. Matching
-is exact and case sensitive, applies before redaction, and does not exempt other
+Literal ignores continue working after restart and JSON reimport. Matching
+is case sensitive by default, applies before redaction, and does not exempt other
 values in the same event. They affect newly captured observations; an original
 value cannot be retroactively matched against redacted history. Existing alerts
 and review decisions are retained. Treat fingerprints as potentially sensitive
@@ -382,11 +382,13 @@ Changing a draft clears its old preview. Sample text is not saved or exported.
 **Regular expression (advanced)** supports bounded RE2 syntax for variable text.
 Lookarounds, backreferences, and expressions matching empty text are rejected.
 Keep patterns narrow; a broad expression can deliberately cover multiple secrets.
-Literal and regular-expression patterns are saved locally as plain text. Never
-enter real credentials in these modes; known credential formats are rejected,
-but that is not a guarantee of harmlessness. **SHA-256 fingerprint** mode accepts
-only a 64-character lowercase hexadecimal digest with case sensitivity enabled.
-Its preview counts distinct matched candidate values, rather than occurrences.
+Literal and regular-expression patterns are saved locally and exported as plain
+text. Literal patterns can contain credentials; protect the local rule library
+and exports accordingly. Known credential formats are rejected in regular
+expressions, but that is not a guarantee of harmlessness. **SHA-256 fingerprint**
+mode accepts only a 64-character lowercase hexadecimal digest with case
+sensitivity enabled. Its preview counts distinct matched candidate values,
+rather than occurrences.
 
 Two editable defaults cover both input/context and output:
 **GitHub CLI empty-token example** and **GitHub
@@ -490,7 +492,8 @@ and evidence purge, and are included in import/export. For example:
 The API accepts additions in `POST /api/alert-rules` bundles. To replace or clear
 the ignore list without changing detection rules, send a bundle with `rules: []`
 and the complete desired `ignores` array to `PUT /api/alert-rule-ignores`.
-Unknown rule targets, duplicate ignore IDs, and recognized secrets are rejected.
+Unknown rule targets and duplicate ignore IDs are rejected. Recognized secrets
+are accepted in literal ignore patterns but rejected in other definitions.
 Text patterns default to `rule_id: "secret-in-both"` when omitted; tool-argument
 entries still require a specific detection rule.
 For an unsaved preview, send `{"entry": <ignore entry>, "sample": "example text"}`
@@ -674,7 +677,8 @@ values.
 Custom IDs start with `custom-`, followed by 1-64 lowercase letters, digits, or
 hyphens; the first character after the prefix must be a letter or digit. IDs are
 unique and cannot be changed in the editor after creation. Unknown properties,
-unsupported operators, invalid categories, and recognized secrets are rejected.
+unsupported operators, invalid categories, and recognized secrets outside literal
+ignore patterns are rejected.
 Ignore IDs use the same suffix rules with the `ignore-` prefix. Ignore names
 are limited to 120 nonblank characters; condition/value limits are identical.
 

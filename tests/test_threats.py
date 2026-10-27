@@ -873,18 +873,63 @@ async def test_alert_ignore_draft_uses_flagged_arguments_and_session_candidates(
     response = await http.post(f"/api/alerts/{alert['alert_id']}/ignore-draft")
     assert response.status_code == 200
     draft = response.json()
-    assert draft["entry"]["pattern"]["mode"] == "sha256"
-    assert draft["candidates"][0]["ignore_fingerprint"] == (
-        hashlib.sha256(secret.encode()).hexdigest()
-    )
+    assert draft["entry"]["pattern"]["mode"] == "literal"
+    assert draft["candidates"][0]["ignore_text"] == secret
     assert draft["candidates"][0]["reveal_available"] is True
-    assert secret not in response.text
+    entry = ignore_rule(rule_id="secret-in-context", conditions=[], pattern={
+        "text": secret, "mode": "literal", "case_sensitive": True,
+    })
+    assert (await http.put("/api/alert-rule-ignores", json={
+        "rules": [], "ignores": [entry],
+    })).status_code == 200
+    assert secret in str(store.alert_rules()["ignores"])
     reopened = Store(store.home)
     with pytest.raises(ValueError, match="Original flagged value is unavailable"):
         reopened.alert_ignore_draft(UUID(alert["alert_id"]))
     assert (await http.post(f"/api/alerts/{uuid4()}/ignore-draft")).status_code == 404
     assert (await http.post(f"/api/alerts/{alert['alert_id']}/ignore-draft",
                             headers={"origin": "https://example.invalid"})).status_code == 403
+
+
+@pytest.mark.parametrize("length,expected_status", [(200, 200), (201, 409)])
+async def test_alert_ignore_draft_matched_text_length_limit(client, length, expected_status):
+    http, app = client
+    secret = "sk-" + "a" * (length - 3)
+    app.state.store.append(tool_event("model.request"), {"content": secret})
+    alert = next(item for item in (await http.get("/api/alerts")).json()["items"]
+                 if item["rule_id"] == "secret-in-context")
+    response = await http.post(f"/api/alerts/{alert['alert_id']}/ignore-draft")
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json()["candidates"][0]["ignore_text"] == secret
+    else:
+        assert "3-200" in response.json()["detail"]
+        assert secret not in response.text
+
+
+@pytest.mark.parametrize("wrapper", ["bare", "assignment", "structured", "authorization"])
+def test_literal_credential_ignore_preserves_neighbor_and_redaction(tmp_path, wrapper):
+    store = Store(tmp_path / "data")
+    secret = "sk-syntheticLiteralIgnore123456789012345"
+    if wrapper == "authorization":
+        secret = "Bearer syntheticLiteralAuthorization123456789"
+    entry = ignore_rule(rule_id="secret-in-context", conditions=[], pattern={
+        "text": secret, "mode": "literal", "case_sensitive": True,
+    })
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
+                           replace_ignores=True)
+    content = {"bare": secret, "assignment": "password=" + secret,
+               "structured": {"api_key": secret}, "authorization": secret}[wrapper]
+    store.append(tool_event("model.request"), {"content": content})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    neighbor = "sk-syntheticNeighborStillDetected123456"
+    recorded = store.append(tool_event("model.request"), {"content": [content, neighbor]})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert neighbor not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert Store(store.home).alert_rules()["ignores"][0]["pattern"]["text"] == secret
 
 
 @pytest.mark.parametrize("kind", ["model.request", "model.response"])
@@ -2793,19 +2838,13 @@ def test_add_alert_to_ignore_list_browser(settings, request, width, kind):
                     )
                     expect(page.locator("#ignore-candidate-field")).not_to_be_visible()
                 else:
-                    expect(page.locator("#ignore-pattern-text")).to_have_value(
-                        hashlib.sha256(values[0].encode()).hexdigest()
-                    )
+                    expect(page.locator("#ignore-pattern-text")).to_have_value(values[0])
                     expect(page.locator("#ignore-candidate-field")).to_be_visible()
                     page.locator("#ignore-candidate").select_option("1")
-                    expect(page.locator("#ignore-pattern-text")).to_have_value(
-                        hashlib.sha256(values[1].encode()).hexdigest()
-                    )
-                    expect(page.locator("#ignore-pattern-mode")).to_have_value("sha256")
-                    expect(page.locator("#ignore-pattern-case")).to_be_disabled()
-                    expect(page.locator("#ignore-pattern-label")).to_have_text(
-                        "SHA-256 fingerprint"
-                    )
+                    expect(page.locator("#ignore-pattern-text")).to_have_value(values[1])
+                    expect(page.locator("#ignore-pattern-mode")).to_have_value("literal")
+                    expect(page.locator("#ignore-pattern-case")).to_be_enabled()
+                    expect(page.locator("#ignore-pattern-label")).to_have_text("Matched text")
                     expect(page.locator("#ignore-rule")).to_have_value(
                         "secret-in-context" if kind == "model.request" else "secret-in-output"
                     )
@@ -2819,19 +2858,16 @@ def test_add_alert_to_ignore_list_browser(settings, request, width, kind):
                 expect(page.locator("#ignore-pattern-text")).to_have_value("")
                 action.click()
                 if kind != "tool.started":
-                    expect(page.locator("#ignore-pattern-text")).to_have_value(
-                        hashlib.sha256(values[0].encode()).hexdigest()
-                    )
+                    expect(page.locator("#ignore-pattern-text")).to_have_value(values[0])
                 page.locator("#ignore-save").click()
                 expect(page.locator("#ignore-editor-dialog")).not_to_be_visible()
                 saved = store.alert_rules()["ignores"][-1]
                 assert saved["id"].startswith("ignore-")
                 assert saved["enabled"] is True
                 if kind != "tool.started":
-                    assert saved["pattern"]["text"] == (
-                        hashlib.sha256(values[0].encode()).hexdigest()
-                    )
-                    assert not any(value in json.dumps(store.alert_rules()) for value in values)
+                    assert saved["pattern"]["text"] == values[0]
+                    assert saved["pattern"]["mode"] == "literal"
+                    assert values[1] not in json.dumps(store.alert_rules())
                 else:
                     assert saved["conditions"][0]["values"] == ["/fixture/.env"]
                 assert Store(store.home).alert_rules()["ignores"][-1] == saved

@@ -210,6 +210,7 @@
         <fieldset id="ignore-text-fields" class="ignore-text-fields">
           <label><span id="ignore-pattern-label">Matched text</span><textarea id="ignore-pattern-text" rows="3" required minlength="3" maxlength="200" spellcheck="false" placeholder="GITHUB_TOKEN= gh"></textarea></label>
           <div class="ignore-pattern-options"><label>Match<select id="ignore-pattern-mode"><option value="literal">Plain text</option><option value="regex">Regular expression (advanced)</option><option value="sha256">SHA-256 fingerprint</option></select></label><label class="ignore-case"><input id="ignore-pattern-case" type="checkbox" checked> Case sensitive</label></div>
+          <p class="rule-meta">Plain text patterns are saved locally and included in exports, including any credentials.</p>
           <label>Test text (not saved)<textarea id="ignore-test-text" rows="3" maxlength="8192" spellcheck="false"></textarea></label>
           <button id="ignore-test" class="button secondary" type="button">Test pattern</button>
           <div id="ignore-test-error" role="alert" hidden></div>

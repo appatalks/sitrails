@@ -732,6 +732,7 @@ class Store:
                         "Original flagged value is unavailable in this recorder session. "
                         "Add an ignore entry manually using the original value."
                     )
+                usable_candidates: list[JsonValue] = []
                 for candidate in candidates:
                     assert isinstance(candidate, dict)
                     try:
@@ -740,9 +741,16 @@ class Store:
                         )
                     except (ValueError, LookupError):
                         raise ValueError("Original flagged value is no longer available") from None
-                    candidate["ignore_fingerprint"] = hashlib.sha256(original.encode()).hexdigest()
-                entry["pattern"] = {"text": "", "mode": "sha256", "case_sensitive": True}
-                return {"entry": entry, "candidates": candidates}
+                    if 3 <= len(original) <= 200 and original.strip():
+                        candidate["ignore_text"] = original
+                        usable_candidates.append(candidate)
+                if not usable_candidates:
+                    raise ValueError(
+                        "Flagged values must contain 3-200 nonblank characters. "
+                        "Add an ignore entry manually."
+                    )
+                entry["pattern"] = {"text": "", "mode": "literal", "case_sensitive": True}
+                return {"entry": entry, "candidates": usable_candidates}
             fields = condition_fields(event, self._threat_payload(db, event))
             if fields is None:
                 raise ValueError("Recorded tool arguments are unavailable for this alert")

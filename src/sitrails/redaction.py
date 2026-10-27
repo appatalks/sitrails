@@ -200,6 +200,8 @@ def compile_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | None
 
 def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | None:
     compiled = compile_ignore_pattern(pattern)
+    if pattern.mode == "literal":
+        return compiled
     classified = sanitize(pattern.text)
     if any(classified.counts.get(category, 0) for category in (
         "credential_format", "private_key", "jwt", "verified_authorization",

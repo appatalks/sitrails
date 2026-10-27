@@ -121,9 +121,10 @@ For walkthroughs and worked examples, see
 The Alerts rule library supports creating, editing, enabling, deleting, importing,
 and exporting custom rules. Built-ins are read-only. Imports require explicit
 confirmation and are validated server-side, capped at 128 KiB, and applied
-atomically without overwriting existing IDs. Recognized secrets in definitions
-are rejected; do not use real credentials as match values. Rule bundles are
-declarative JSON, not code. There is no regex or executable rule language.
+atomically. Recognized secrets are rejected in rule definitions and regular
+expressions, but literal ignore patterns can contain credentials and are saved
+locally and included in rule exports as plaintext. Protect those files. Rule
+bundles are declarative JSON, not executable code.
 
 All conditions must match. Each condition performs case-insensitive literal
 substring matching on a supported `command`, `path`, or `tool` field; values

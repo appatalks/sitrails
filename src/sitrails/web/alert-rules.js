@@ -258,8 +258,8 @@ export function createRuleManager({api, node, onChanged}) {
   function selectCandidate() {
     const identifier = alertCandidates[Number($("ignore-candidate").value)];
     if (!identifier || !candidateAlert) return;
-    clearPreview(); $("ignore-pattern-text").value = identifier.ignore_fingerprint;
-    $("ignore-pattern-mode").value = "sha256"; $("ignore-pattern-case").checked = true;
+    clearPreview(); $("ignore-pattern-text").value = identifier.ignore_text;
+    $("ignore-pattern-mode").value = "literal"; $("ignore-pattern-case").checked = true;
     updatePatternMode();
   }
   async function addAlertIgnore(alert) {
