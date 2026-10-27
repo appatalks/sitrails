@@ -43,12 +43,16 @@ from sitrails.monitoring import Monitoring
 from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
-from sitrails.redaction import parse_json, sanitize, validate_ignore_pattern
+from sitrails.redaction import parse_json, pattern_signature, sanitize, validate_ignore_pattern
 from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
 from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
-from sitrails.threats import SECRET_SIGNAL_CATEGORIES, effective_redactions
+from sitrails.threats import (
+    SECRET_SIGNAL_CATEGORIES,
+    candidate_ignore_status,
+    effective_redactions,
+)
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
 
@@ -571,6 +575,17 @@ def create_app(
     async def import_alert_rules(request: Request) -> dict[str, JsonValue]:
         return await save_rules(request)
 
+    @app.put("/api/alert-rules")
+    async def replace_alert_rules(request: Request) -> dict[str, JsonValue]:
+        bundle = await read_rule_bundle(request)
+        try:
+            await anyio.to_thread.run_sync(partial(
+                store.save_alert_rules, bundle, replace_library=True,
+            ))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return await anyio.to_thread.run_sync(store.alert_rules)
+
     @app.put("/api/alert-rule-ignores")
     async def edit_alert_ignores(request: Request) -> dict[str, JsonValue]:
         bundle = await read_rule_bundle(request)
@@ -605,13 +620,18 @@ def create_app(
 
         def evaluate() -> dict[str, JsonValue]:
             matches = list(islice((match for match in compiled.finditer(preview.sample)
-                                  if match.end() > match.start()), 257))
-            clean = sanitize(preview.sample, ignore_patterns=[pattern])
+                                  if match.end() > match.start()), 257)) if compiled else []
+            clean = sanitize(preview.sample, ignore_patterns=[pattern], identify=True)
+            fingerprint_matches = sum(
+                candidate_ignore_status(item.get("ignore_coverage"), {pattern_signature(pattern)})
+                == "ignored" for item in clean.identifiers
+            ) if pattern.mode == "sha256" else 0
             effective = effective_redactions(clean.counts, [preview.entry], preview.entry.rule_id)
             original = sum(clean.counts.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
             remaining = sum(effective.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
             return {
-                "match_count": min(len(matches), 256), "limited": len(matches) > 256,
+                "match_count": min(len(matches), 256) + fingerprint_matches,
+                "limited": len(matches) > 256,
                 "ignored_signals": original - remaining, "remaining_signals": remaining,
                 "would_alert": remaining > 0, "redacted": clean.value,
             }
@@ -647,6 +667,16 @@ def create_app(
         except KeyError:
             raise HTTPException(404, "Alert not found") from None
         return {"updated": True}
+
+    @app.post("/api/alerts/{alert_id}/ignore-draft")
+    async def alert_ignore_draft(alert_id: UUID) -> Response:
+        try:
+            draft = await anyio.to_thread.run_sync(partial(store.alert_ignore_draft, alert_id))
+        except KeyError:
+            raise HTTPException(404, "Alert not found") from None
+        except (ValueError, LookupError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        return JSONResponse(draft, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/monitoring")
     async def monitoring_report(

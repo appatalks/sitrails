@@ -213,13 +213,26 @@ class RuleCondition(StrictModel):
 
 
 class AlertRule(StrictModel):
-    id: str = Field(pattern=r"^custom-[a-z0-9][a-z0-9-]{0,63}$")
+    id: str = Field(pattern=(
+        r"^(?:custom-[a-z0-9][a-z0-9-]{0,63}|secret-in-context|secret-in-output|"
+        r"sensitive-file-access|potential-exfiltration|download-and-execute)$"
+    ))
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=1000)
     category: Literal["sensitive_access", "exfiltration", "execution"] = "execution"
     severity: Literal["medium", "high"] = "medium"
     enabled: bool = Field(default=True, strict=True)
-    conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+    detector: Literal["conditions", "builtin"] = "conditions"
+    conditions: list[RuleCondition] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def detection_definition(self) -> AlertRule:
+        if self.id.startswith("custom-"):
+            if self.detector != "conditions" or not self.conditions:
+                raise ValueError("Custom rules need text conditions")
+        elif self.detector != "builtin":
+            raise ValueError("Built-in rule IDs require the builtin detector")
+        return self
 
     @field_validator("conditions")
     @classmethod
@@ -238,8 +251,18 @@ class AlertRule(StrictModel):
 
 class IgnoreTextPattern(StrictModel):
     text: str = Field(min_length=3, max_length=200)
-    mode: Literal["literal", "regex"] = "literal"
+    mode: Literal["literal", "regex", "sha256"] = "literal"
     case_sensitive: bool = Field(default=True, strict=True)
+
+    @model_validator(mode="after")
+    def fingerprint_definition(self) -> IgnoreTextPattern:
+        if self.mode == "sha256" and (
+            len(self.text) != 64
+            or any(character not in "0123456789abcdef" for character in self.text)
+            or not self.case_sensitive
+        ):
+            raise ValueError("Fingerprint patterns require a lowercase SHA-256 and exact case")
+        return self
 
     @field_validator("text")
     @classmethod
@@ -298,11 +321,13 @@ class AlertPatternPreview(StrictModel):
 
 class AlertRuleBundle(StrictModel):
     schema_version: Literal[1] = 1
-    rules: list[AlertRule] = Field(max_length=100)
+    rules: list[AlertRule] = Field(max_length=105)
     ignores: list[AlertIgnore] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
     def unique_rule_ids(self) -> AlertRuleBundle:
+        if sum(rule.detector == "conditions" for rule in self.rules) > 100:
+            raise ValueError("The library supports at most 100 custom rules")
         if len({rule.id for rule in self.rules}) != len(self.rules):
             raise ValueError("Rule IDs must be unique")
         if len({item.id for item in self.ignores}) != len(self.ignores):

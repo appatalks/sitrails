@@ -192,11 +192,13 @@ def _compile_pattern(text: str, mode: str, case_sensitive: bool) -> re.Pattern[s
     return cast(re.Pattern[str], compiled)
 
 
-def compile_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+def compile_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | None:
+    if pattern.mode == "sha256":
+        return None
     return _compile_pattern(pattern.text, pattern.mode, pattern.case_sensitive)
 
 
-def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | None:
     compiled = compile_ignore_pattern(pattern)
     classified = sanitize(pattern.text)
     if any(classified.counts.get(category, 0) for category in (
@@ -216,16 +218,23 @@ def sanitize(
     identifiers: list[dict[str, str]] = []
     identifier_frames: list[list[dict[str, str]]] = []
     seen: dict[tuple[str, str], dict[str, str]] = {}
+    fingerprint_patterns = {
+        pattern_signature(pattern): pattern.text
+        for pattern in ignore_patterns or [] if pattern.mode == "sha256"
+    }
     compiled_patterns = {
-        pattern_signature(pattern): compile_ignore_pattern(pattern)
+        pattern_signature(pattern): compiled
         for pattern in ignore_patterns or []
+        if (compiled := compile_ignore_pattern(pattern)) is not None
     }
     span_source: str | None = None
     pattern_spans: dict[str, list[tuple[int, int]]] = {}
 
-    def record_pattern_matches(category: str, source: str, start: int, end: int) -> list[str]:
+    def record_pattern_matches(
+        category: str, source: str, start: int, end: int, matched: str | None = None,
+    ) -> list[str]:
         nonlocal span_source, pattern_spans
-        if not compiled_patterns:
+        if not compiled_patterns and not fingerprint_patterns:
             return []
         if source != span_source:
             span_source = source
@@ -235,8 +244,15 @@ def sanitize(
                 ) if match.end() > match.start()]
                 for signature, pattern in compiled_patterns.items()
             }
-        signatures = sorted(signature for signature, spans in pattern_spans.items()
-                            if any(left <= start and end <= right for left, right in spans))
+        digest = hashlib.sha256((matched if matched is not None else source[start:end]).encode(
+            "utf-8"
+        )).hexdigest() if fingerprint_patterns else ""
+        signatures = sorted(
+            [signature for signature, spans in pattern_spans.items()
+             if any(left <= start and end <= right for left, right in spans)]
+            + [signature for signature, fingerprint in fingerprint_patterns.items()
+               if fingerprint == digest]
+        )
         if signatures:
             key = f"literal_ignore.{'+'.join(signatures)}.{category}"
             if key in counts or sum(key.startswith("literal_ignore.") for key in counts) < 256:
@@ -337,13 +353,16 @@ def sanitize(
                 return edits[index][1 if end else 0]
             return position - deltas[index]
 
-        def record_match(category: str, start: int, end: int) -> list[str]:
+        def record_match(
+            category: str, start: int, end: int, matched: str | None = None,
+        ) -> list[str]:
             return record_pattern_matches(
                 category, original, original_position(start), original_position(end, end=True),
+                matched,
             )
 
         def queue_edit(start: int, end: int) -> None:
-            if compiled_patterns:
+            if compiled_patterns or fingerprint_patterns:
                 pending.append((original_position(start), original_position(end, end=True)))
 
         def finish_pass() -> None:
@@ -414,7 +433,7 @@ def sanitize(
                 matched_end = match.end()
                 while matched_end > match.start() and source[matched_end - 1] in "\"'`.)]":
                     matched_end -= 1
-                coverage = record_match(match_category, match.start(), matched_end)
+                coverage = record_match(match_category, match.start(), matched_end, assigned)
                 if match_category == "secret_assignment":
                     name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
                     name = name.lower().replace("-", "_").replace(".", "_")
@@ -445,7 +464,7 @@ def sanitize(
                             and not fingerprint and not shell_example):
                         counts["verified_secret_assignment"] += 1
                         coverage = record_match(
-                            "verified_secret_assignment", match.start(), matched_end,
+                            "verified_secret_assignment", match.start(), matched_end, assigned,
                         )
                         identify_match(match_category, assigned, location, coverage)
                 else:

@@ -53,6 +53,8 @@ from sitrails.threats import (
     RULE_VERSION,
     Finding,
     candidate_ignore_status,
+    condition_fields,
+    configured_finding,
     detect,
     detect_context_secrets,
     detect_custom,
@@ -601,15 +603,23 @@ class Store:
         with self.connection() as db:
             custom = self._alert_rules(db)
             ignores = self._alert_ignores(db)
-        rules: list[JsonValue] = [dict(rule) for rule in BUILTIN_RULES]
+        overrides = {rule.id: rule for rule in custom if rule.detector == "builtin"}
+        rules: list[JsonValue] = [
+            {**rule, "detector": "builtin", "conditions": [],
+             **({**overrides[str(rule["id"])].model_dump(mode="json"),
+                 "version": rule_version(overrides[str(rule["id"])])}
+                if str(rule["id"]) in overrides else {})}
+            for rule in BUILTIN_RULES
+        ]
         rules.extend({**rule.model_dump(mode="json"), "builtin": False,
-                      "version": rule_version(rule)} for rule in custom)
+                      "version": rule_version(rule)} for rule in custom
+                     if rule.detector != "builtin")
         return {"schema_version": 1, "rules": rules,
                 "ignores": [item.model_dump(mode="json") for item in ignores]}
 
     def save_alert_rules(
         self, bundle: AlertRuleBundle, replace_id: str | None = None,
-        replace_ignores: bool = False,
+        replace_ignores: bool = False, replace_library: bool = False,
     ) -> None:
         document = bundle.model_dump(mode="json")
         for index, entry in enumerate(bundle.ignores):
@@ -626,8 +636,13 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             existing = {rule.id: rule for rule in self._alert_rules(db)}
             ignores = {item.id: item for item in self._alert_ignores(db)}
+            if replace_library:
+                existing = {}
+                ignores = {}
             if replace_id is not None:
-                if replace_id not in existing:
+                if replace_id not in existing and replace_id not in {
+                    str(rule["id"]) for rule in BUILTIN_RULES
+                }:
                     raise KeyError("Custom rule not found")
                 if len(bundle.rules) != 1 or bundle.rules[0].id != replace_id:
                     raise ValueError("An edited rule must retain its ID")
@@ -663,6 +678,8 @@ class Store:
             )
 
     def delete_alert_rule(self, rule_id: str) -> None:
+        if not rule_id.startswith("custom-"):
+            raise KeyError("Custom rule not found")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._alert_rules(db)
@@ -672,6 +689,64 @@ class Store:
             ignores = [item for item in self._alert_ignores(db) if item.rule_id != rule_id]
             encoded = AlertRuleBundle(rules=remaining, ignores=ignores).model_dump_json()
             db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
+
+    def alert_ignore_draft(self, alert_id: UUID) -> dict[str, JsonValue]:
+        with self.connection() as db:
+            alert = db.execute(
+                "SELECT event_id,rule_id,title FROM threat_alerts WHERE alert_id=?",
+                (str(alert_id),),
+            ).fetchone()
+            if alert is None:
+                raise KeyError("Alert not found")
+            event = Event.model_validate(self.event(UUID(alert["event_id"])))
+            entry: dict[str, JsonValue] = {
+                "name": ("Ignore " + alert["title"])[:120], "rule_id": alert["rule_id"],
+                "enabled": True, "conditions": [],
+            }
+            if alert["rule_id"] in {"secret-in-context", "secret-in-output"}:
+                descriptor = self.event_payload(event.event_id)
+                identifiers = descriptor.get("context_identifiers")
+                candidates: list[JsonValue] = [
+                    item for item in identifiers
+                    if isinstance(item, dict) and item.get("reveal_available") is True
+                    and item.get("ignore_status") != "ignored"
+                ] if isinstance(identifiers, list) else []
+                if not candidates:
+                    raise ValueError(
+                        "Original flagged value is unavailable in this recorder session. "
+                        "Add an ignore entry manually using the original value."
+                    )
+                for candidate in candidates:
+                    assert isinstance(candidate, dict)
+                    try:
+                        original = self.reveal_secret(
+                            event.event_id, UUID(str(candidate["reveal_id"])),
+                        )
+                    except (ValueError, LookupError):
+                        raise ValueError("Original flagged value is no longer available") from None
+                    candidate["ignore_fingerprint"] = hashlib.sha256(original.encode()).hexdigest()
+                entry["pattern"] = {"text": "", "mode": "sha256", "case_sensitive": True}
+                return {"entry": entry, "candidates": candidates}
+            fields = condition_fields(event, self._threat_payload(db, event))
+            if fields is None:
+                raise ValueError("Recorded tool arguments are unavailable for this alert")
+            rule = next((rule for rule in self._alert_rules(db)
+                         if rule.id == alert["rule_id"]), None)
+            selected = list(dict.fromkeys(condition.field for condition in rule.conditions)) \
+                if rule and rule.conditions else [
+                    "path" if alert["rule_id"] == "sensitive-file-access" and fields["path"]
+                    else "command"
+                ]
+            if any(not fields.get(field) or len(fields[field]) > 200 for field in selected):
+                raise ValueError(
+                    "Flagged arguments are unavailable or exceed 200 characters. "
+                    "Add a narrower ignore entry manually."
+                )
+            entry["conditions"] = [
+                {"field": field, "operator": "contains_all", "values": [fields[field]]}
+                for field in selected
+            ]
+            return {"entry": entry, "candidates": []}
 
     def scan_threats(self, limit: int = 200) -> None:
         with self.connection() as db:
@@ -746,6 +821,12 @@ class Store:
                     matched_payload = payload if matched_target.event_id == target.event_id else (
                         self._threat_payload(db, matched_target)
                     )
+                    configured = configured_finding(
+                        finding, matched_target, matched_payload, custom_rules,
+                    )
+                    if configured is None:
+                        continue
+                    finding = configured
                     if finding.rule_id in ignored_rules(matched_target, matched_payload, ignores):
                         continue
                     version = finding.rule_version
@@ -1033,13 +1114,16 @@ class Store:
         target = self._evidence_target(clean)
         with self.connection() as db:
             ignores = self._alert_ignores(db)
+            rules = self._alert_rules(db)
             excluded = ignored_rules(target, body, ignores)
             findings = (
                 detect_context_secrets(target, clean.redactions, ignores, body)
                 + detect(target, body)
-                + detect_custom(target, body, self._alert_rules(db))
+                + detect_custom(target, body, rules)
             )
-        if any(finding.rule_id not in excluded for finding in findings):
+        if any(finding.rule_id not in excluded
+               and configured_finding(finding, target, body, rules) is not None
+               for finding in findings):
             return True
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "tool.declared",

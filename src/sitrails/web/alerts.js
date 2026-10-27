@@ -312,7 +312,15 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           catch (failure) {showError(failure);}
           finally {suppress.disabled = false;}
         });
-        controls.append(suppress); item.append(controls);
+        const ignore = node("button", "Add rule to ignore list", "button secondary");
+        ignore.type = "button";
+        ignore.addEventListener("click", async () => {
+          ignore.disabled = true;
+          try {await ruleManager.addAlertIgnore(alert);}
+          catch (failure) {showError(failure);}
+          finally {ignore.disabled = false;}
+        });
+        controls.append(suppress, ignore); item.append(controls);
         nextAlerts.set(alert.alert_id, {signature, item}); items.push(item);
       }
       if (!items.length) items.push(node("p", coverage.pending ? "Scan in progress. No matching findings yet." : "No matching alerts in recorded evidence.", "alerts-empty"));
