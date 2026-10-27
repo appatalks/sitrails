@@ -10,7 +10,7 @@ with evidence you can inspect.
 
 [Get started](#get-started) · [Documentation](docs/README.md) · [Latest release](https://github.com/appatalks/sitrails/releases/latest)
 
-![Sitrails product vision](docs/assets/sitrails-splash.png)
+![Sitrails product vision](docs/assets/sitrails-splash-at.png)
 
 *Product vision illustration.*
 
