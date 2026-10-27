@@ -236,12 +236,78 @@ def test_review_sas_signature_boundaries_and_reveal(suffix):
 @pytest.mark.parametrize("original", [
     'api-key="   "', "password='\t '", "token=[REDACTED])", "token=[REDACTED].",
     "AccountKey=[REDACTED]),", "AZURE_KEY=[REDACTED]`",
+    'Authorization: ")', "Authorization: ')",
+    'Authorization: [REDACTED]")', "Authorization: [REDACTED]')",
+    'expect("Authorization: ")', 'expect("Authorization: [REDACTED]")',
 ])
 def test_review_assignment_placeholders_preserve_punctuation(original):
     clean = sanitize(original, identify=True)
     assert clean.value == original
     assert not clean.counts
     assert not clean.identifiers
+
+
+@pytest.mark.parametrize("original,secret", [
+    ('password=")"', ")"), ("password=')'", ")"), ("password=)))", ")))"),
+    ('password="synthetic-unclosed', '"synthetic-unclosed'),
+    ("password='synthetic-unclosed", "'synthetic-unclosed"),
+    ("password=synthetic'quote", "synthetic'quote"),
+    ('password=synthetic"quote', 'synthetic"quote'),
+    ("password=synthetic\\", "synthetic\\"),
+    (r'password=\"' + r'\\' * 256 + 'synthetic-unclosed',
+     r'\"' + r'\\' * 256 + 'synthetic-unclosed'),
+    ('Authorization: Bearer syntheticSessionBrowser123456789',
+     'Bearer syntheticSessionBrowser123456789'),
+])
+def test_assignment_fragment_fix_preserves_populated_secrets(original, secret):
+    originals = []
+    clean = sanitize(original, identify=True, on_secret=lambda key, value: originals.append(value))
+    prefix = "Authorization: " if original.startswith("Authorization:") else "password="
+    assert clean.value == prefix + "[REDACTED]"
+    assert originals == [secret]
+    assert clean.identifiers and clean.identifiers[0]["mask"] == "[REDACTED]"
+    assert (clean.counts.get("verified_secret_assignment", 0)
+            + clean.counts.get("verified_authorization", 0)) == 1
+
+
+@pytest.mark.parametrize("original", [
+    '''quiet=['Authorization: ")','Authorization: [REDACTED]")']''',
+    '''quiet=["Authorization: ')","Authorization: [REDACTED]')"]''',
+    '''expect("Authorization: "); expect("Authorization: [REDACTED]")''',
+])
+def test_assignment_code_lists_do_not_cross_quoted_boundaries(original):
+    originals = []
+    clean = sanitize(original, identify=True, on_secret=lambda key, value: originals.append(value))
+    assert clean.value == original
+    assert not clean.counts and not clean.identifiers and not originals
+
+
+@pytest.mark.parametrize("original,expected,originals", [
+    ("cases=[('token: documentation',1),('password=synthetic-neighbor',1)]",
+     "cases=[('token: [REDACTED]',1),('password=[REDACTED]',1)]",
+     ["documentation", "synthetic-neighbor"]),
+    ('values=["token: documentation", "password=synthetic-neighbor"]',
+     'values=["token: [REDACTED]", "password=[REDACTED]"]',
+     ["documentation", "synthetic-neighbor"]),
+    ('`token: documentation` `password=synthetic-neighbor`',
+     '`token: [REDACTED]` `password=[REDACTED]`',
+     ["documentation", "synthetic-neighbor"]),
+    (r'password="synthetic\"quoted value" token=d',
+     'password=[REDACTED] token=[REDACTED]', [r'synthetic\"quoted value', "d"]),
+    (r'values=["password=\"synthetic spaced value\"", "token=d"]',
+     'values=["password=[REDACTED]", "token=[REDACTED]"]',
+     ["synthetic spaced value", "d"]),
+    (r'values=["password=\"synthetic\\\"quoted value\"", "token=d"]',
+     'values=["password=[REDACTED]", "token=[REDACTED]"]',
+     [r'synthetic\\\"quoted value', "d"]),
+])
+def test_assignment_code_values_preserve_delimiters(original, expected, originals):
+    captured = []
+    clean = sanitize(original, identify=True, on_secret=lambda key, value: captured.append(value))
+    assert clean.value == expected
+    assert captured == originals
+    assert all(item["provider"] == "Possible secret assignment (provider unknown)"
+               for item in clean.identifiers)
 
 
 def test_review_format_assignment_has_one_identifier():
@@ -288,6 +354,7 @@ def test_provider_credential_redaction_and_provenance(credential, provider):
         "mask": credential[:4] + "...[REDACTED]..." + credential[-4:],
         "fingerprint": hashlib.sha256(credential.encode()).hexdigest(),
         "location": "$",
+        "ignore_coverage": "[[]]",
         "context": "use '[REDACTED]' now",
     }]
     assert sanitize(credential).identifiers == []

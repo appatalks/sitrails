@@ -140,6 +140,7 @@ export function createRuleManager({api, node, onChanged}) {
       if (next !== signature) {rules = report.rules; ignores = report.ignores || []; signature = next; render();}
       $("rules-error").hidden = true;
     } catch (failure) {showError("rules-error", failure);}
+    return signature;
   }
   function addCondition(condition = {field: "command", operator: "contains_any", values: []}, prefix = "rule") {
     const parent = $(`${prefix}-conditions`);

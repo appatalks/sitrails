@@ -46,6 +46,32 @@ still match. The built-in rule library shows the maximum secret-rule severity;
 individual findings use their evidence tier. Other rules retain their own severity
 and confidence rather than inheriting this secret-specific mapping.
 
+Generic assignment identifiers are labeled **Possible secret assignment**. Extraction
+respects enclosing quoted strings and code delimiters, including escaped quotes,
+so neighboring list entries are not treated as one value. This remains a heuristic,
+not a programming-language parser or credential validator. Short or incomplete
+assignments can still be candidates; no minimum length or documentation-word
+allowlist is used to exempt potentially real credentials. Revealed values show
+the captured candidate, not proof of a valid credential.
+
+**Captured candidates** and **Secret context** omit candidates excluded by current
+text-ignore rules. **Alert candidate** means the candidate is not
+excluded by current text-ignore rules. **Ignored by text rule** means every
+represented occurrence is covered by an enabled pattern in the applicable scope.
+Ignored candidates remain available in a collapsed **Ignored evidence** section
+under **Alert details**, not alongside the active finding. They stay masked until
+explicitly revealed under the same session-cache restrictions; closing either
+details section masks revealed values again. Hiding them does not delete evidence
+or resolve a historical alert.
+
+This status uses content-free coverage recorded at capture time and current rule
+settings. Enabling or disabling an already-captured pattern updates attribution
+without changing immutable evidence or historical review decisions. Older
+candidates without per-candidate coverage show **Attribution unavailable**, not
+an invented active or ignored status. Adding or editing pattern text cannot
+reconstruct coverage that was never captured. Trail suppressions and tool-argument
+exceptions are separate, alert-level decisions, not per-candidate text attribution.
+
 In Alerts, **Minimum confidence** defaults to **Medium and higher**. Select
 **High only** to focus the list, or **All confidence levels** to include uncertain
 historical findings. Severity remains a separate filter. Filters do not disable

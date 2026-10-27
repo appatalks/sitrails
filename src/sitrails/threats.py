@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pydantic import JsonValue
 
 from sitrails.models import AlertIgnore, AlertRule, Event, IgnoreTextPattern, RuleCondition
-from sitrails.redaction import pattern_signature
+from sitrails.redaction import parse_json, pattern_signature
 
 RULE_VERSION = 1
 MAX_ARGUMENT_BYTES = 65536
@@ -112,6 +112,23 @@ def effective_redactions(
     return redactions
 
 
+def candidate_ignore_status(raw: JsonValue, active: set[str]) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    try:
+        groups = parse_json(raw)
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(groups, list) or not groups:
+        return "unknown"
+    matched = []
+    for group in groups:
+        if not isinstance(group, list) or not all(isinstance(item, str) for item in group):
+            return "unknown"
+        matched.append(any(isinstance(item, str) and item in active for item in group))
+    return "ignored" if all(matched) else "not_ignored"
+
+
 def detect_context_secrets(
     event: Event, redactions: dict[str, int], ignores: list[AlertIgnore] | None = None,
     payload: JsonValue = None,
@@ -186,6 +203,8 @@ def detect_context_secrets(
             confidence=confidence,
         )]
     identity = []
+    active = {pattern_signature(entry.pattern) for entry in ignores or []
+              if entry.enabled and entry.applies_to(rule_id) and entry.pattern is not None}
     identifiers = event.attributes.get("context_identifiers", [])
     if isinstance(identifiers, list):
         for item in identifiers[:16]:
@@ -195,7 +214,11 @@ def detect_context_secrets(
             mask = item.get("mask")
             fingerprint = item.get("fingerprint")
             if isinstance(provider, str) and isinstance(mask, str):
-                detail = f"Likely type: {provider}; masked identifier: {mask}"
+                attribution = {
+                    "ignored": "Ignored by text rule", "not_ignored": "Alert candidate",
+                    "unknown": "Attribution unavailable",
+                }[candidate_ignore_status(item.get("ignore_coverage"), active)]
+                detail = f"{attribution}. Likely type: {provider}; masked identifier: {mask}"
                 if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
                     detail += f"; SHA-256: {fingerprint}"
                 identity.append(detail + ".")

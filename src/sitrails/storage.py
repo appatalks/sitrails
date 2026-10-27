@@ -38,7 +38,7 @@ from sitrails.models import (
     TrailQuery,
     now,
 )
-from sitrails.redaction import parse_json, sanitize, validate_ignore_pattern
+from sitrails.redaction import parse_json, pattern_signature, sanitize, validate_ignore_pattern
 from sitrails.threat_sequences import (
     MAX_HISTORY,
     WINDOW,
@@ -52,6 +52,7 @@ from sitrails.threats import (
     DEFAULT_TEXT_PATTERNS,
     RULE_VERSION,
     Finding,
+    candidate_ignore_status,
     detect,
     detect_context_secrets,
     detect_custom,
@@ -1656,6 +1657,12 @@ class Store:
                     ).fetchone()
                 if richer:
                     selected = Event.model_validate_json(richer[0])
+            target = self._evidence_target(original)
+            rule_id = "secret-in-output" if target.kind in {
+                "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
+            } else "secret-in-context"
+            active = {pattern_signature(entry.pattern) for entry in self._alert_ignores(db)
+                      if entry.enabled and entry.applies_to(rule_id) and entry.pattern is not None}
         identifiers = selected.attributes.get("context_identifiers", [])
         if isinstance(identifiers, list):
             with self._session_secrets_lock:
@@ -1665,6 +1672,13 @@ class Store:
                     else item
                     for item in identifiers
                 ]
+            identifiers = [
+                {**item, "ignore_status": candidate_ignore_status(
+                    item.get("ignore_coverage"), active,
+                )}
+                if isinstance(item, dict) else item
+                for item in identifiers
+            ]
         return {
             "event_id": str(event_id),
             "evidence_event_id": str(selected.event_id),

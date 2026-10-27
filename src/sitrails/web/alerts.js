@@ -44,7 +44,8 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
   window.addEventListener("hashchange", () => maskSecrets());
   function secretField(parent, alert, identifier) {
     const row = node("div", undefined, "alert-detail-field");
-    row.append(node("span", "Masked value", "alert-detail-label"));
+    const label = node("span", "Masked value", "alert-detail-label");
+    row.append(label);
     const button = node("button", identifier.mask, "alert-detail-value alert-secret-toggle");
     button.type = "button";
     button.disabled = identifier.reveal_available !== true;
@@ -62,6 +63,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       generation++;
       clearTimeout(timeout);
       button.textContent = identifier.mask;
+      label.textContent = "Masked value";
       button.setAttribute("aria-pressed", "false");
       button.setAttribute("aria-label", "Reveal captured secret");
       if (identifier.reveal_available === true) {
@@ -80,6 +82,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         if (current !== generation || !button.isConnected || document.hidden) return;
         if (typeof result.value !== "string") throw new Error("Original value unavailable.");
         button.textContent = result.value;
+        label.textContent = "Revealed value";
         button.title = "Hide captured secret";
         button.setAttribute("aria-label", "Hide captured secret");
         button.setAttribute("aria-pressed", "true");
@@ -95,22 +98,44 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
   }
   function secretIdentifiers(descriptor, event) {
     const identifiers = descriptor.context_identifiers ?? event?.attributes?.context_identifiers;
+    const rank = {not_ignored: 0, unknown: 1, ignored: 2};
     return Array.isArray(identifiers) ? identifiers.filter((item) =>
       item && typeof item.provider === "string" && typeof item.mask === "string"
-    ).slice(0, 16) : [];
+    ).slice(0, 16).sort((left, right) => (rank[left.ignore_status] ?? 1) - (rank[right.ignore_status] ?? 1)) : [];
+  }
+  function candidateGroup(parent, identifier) {
+    const group = node("div", undefined, "alert-secret-candidate");
+    group.dataset.ignoreStatus = identifier.ignore_status || "unknown";
+    detailField(group, "Reporting status", {
+      not_ignored: "Alert candidate", ignored: "Ignored by text rule",
+    }[identifier.ignore_status] || "Attribution unavailable");
+    detailField(group, "Likely provider", identifier.provider);
+    parent.append(group);
+    return group;
+  }
+  function candidateContext(parent, identifier) {
+    const group = candidateGroup(parent, identifier);
+    if (typeof identifier.location === "string") detailField(group, "Field", identifier.location);
+    if (typeof identifier.context === "string") detailField(group, "Context", identifier.context);
+    if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
+      detailField(group, "SHA-256", identifier.fingerprint, true);
+    }
+    return group;
   }
   async function loadSecretPreview(alert, container) {
     container.replaceChildren(node("p", "Loading secret identifiers..."));
     try {
       const descriptor = await api(`/api/events/${alert.event_id}/payload`);
-      container.replaceChildren(node("h4", "Captured secret"));
+      container.replaceChildren(node("h4", "Captured candidates"));
       const retained = secretIdentifiers(descriptor);
+      const visible = retained.filter((identifier) => identifier.ignore_status !== "ignored");
       if (!retained.length) {
         container.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
+      } else if (!visible.length) {
+        container.append(node("p", "No non-ignored retained candidates under current text-ignore rules."));
       }
-      for (const identifier of retained) {
-        detailField(container, "Likely provider", identifier.provider);
-        secretField(container, alert, identifier);
+      for (const identifier of visible) {
+        secretField(candidateGroup(container, identifier), alert, identifier);
       }
     } catch {
       container.replaceChildren(node("p", "Secret identifiers unavailable."));
@@ -140,15 +165,20 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         if (!retained.length) {
           captured.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
         }
-        for (const identifier of retained) {
-          detailField(captured, "Likely provider", identifier.provider);
-          if (typeof identifier.location === "string") detailField(captured, "Field", identifier.location);
-          if (typeof identifier.context === "string") detailField(captured, "Context", identifier.context);
-          if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
-            detailField(captured, "SHA-256", identifier.fingerprint, true);
-          }
+        for (const identifier of retained.filter((item) => item.ignore_status !== "ignored")) {
+          candidateContext(captured, identifier);
         }
         container.append(captured);
+        const ignored = retained.filter((identifier) => identifier.ignore_status === "ignored");
+        if (ignored.length) {
+          const extra = node("details", undefined, "alert-secret-metadata alert-ignored-evidence");
+          extra.append(node("summary", `Ignored evidence (${ignored.length})`));
+          for (const identifier of ignored) {
+            secretField(candidateContext(extra, identifier), alert, identifier);
+          }
+          extra.addEventListener("toggle", () => {if (!extra.open) maskSecrets(extra);});
+          container.append(extra);
+        }
       }
       container.append(node("h4", "Sanitized recorded payload"));
       if (!descriptor.payload_ref) {
@@ -182,7 +212,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     try {
       const params = new URLSearchParams({...windowParams(), limit: String(pageSize), offset: String(offset)});
       for (const key of ["severity", "min_confidence", "category", "status", "source"]) params.set(key, $(`alerts-${key}`).value);
-      const [report] = await Promise.all([api(`/api/alerts?${params}`), ruleManager.refresh()]);
+      const [report, ruleSignature] = await Promise.all([api(`/api/alerts?${params}`), ruleManager.refresh()]);
       if (current !== generation) return;
       if (offset && offset >= report.total) {offset = 0; return refresh();}
       const coverage = report.coverage;
@@ -196,7 +226,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       const nextAlerts = new Map();
       const items = [];
       for (const alert of report.items) {
-        const signature = JSON.stringify(alert);
+        const signature = JSON.stringify([alert, ruleSignature]);
         const previous = renderedAlerts.get(alert.alert_id);
         if (previous?.signature === signature) {
           nextAlerts.set(alert.alert_id, previous); items.push(previous.item); continue;
@@ -206,7 +236,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         const heading = node("header");
         heading.append(node("span", alert.severity.toUpperCase(), "alert-severity"), node("h3", alert.title));
         const summaries = {
-          "secret-in-context": "Secret pattern detected in model context. Review the captured secret below.",
+          "secret-in-context": "Secret pattern detected in model context. Review the captured candidates below.",
           "secret-in-output": "Secret pattern detected in recorded model or tool output. Review the linked evidence.",
           "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
