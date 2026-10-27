@@ -188,7 +188,7 @@ class AlertReview(StrictModel):
 
 
 class RuleCondition(StrictModel):
-    field: Literal["command", "path", "tool"]
+    field: Literal["command", "path", "tool", "secret_pattern"]
     operator: Literal["contains_any", "contains_all", "command_prefix"] = "contains_any"
     values: list[str] = Field(min_length=1, max_length=20)
 
@@ -203,6 +203,12 @@ class RuleCondition(StrictModel):
     def command_prefix_field(self) -> RuleCondition:
         if self.operator == "command_prefix" and self.field != "command":
             raise ValueError("Command prefix matching requires the command field")
+        if self.field == "secret_pattern" and (
+            self.operator != "contains_any"
+            or any(value not in {"github_cli_example", "github_auth_fingerprint"}
+                   for value in self.values)
+        ):
+            raise ValueError("Select supported secret patterns using contains_any")
         return self
 
 
@@ -215,6 +221,13 @@ class AlertRule(StrictModel):
     enabled: bool = Field(default=True, strict=True)
     conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
 
+    @field_validator("conditions")
+    @classmethod
+    def tool_conditions(cls, conditions: list[RuleCondition]) -> list[RuleCondition]:
+        if any(condition.field == "secret_pattern" for condition in conditions):
+            raise ValueError("Secret-pattern conditions are only supported by ignore entries")
+        return conditions
+
     @field_validator("name", "description")
     @classmethod
     def nonblank(cls, value: str) -> str:
@@ -223,18 +236,63 @@ class AlertRule(StrictModel):
         return value
 
 
+class IgnoreTextPattern(StrictModel):
+    text: str = Field(min_length=3, max_length=200)
+    mode: Literal["literal", "regex"] = "literal"
+    case_sensitive: bool = Field(default=True, strict=True)
+
+    @field_validator("text")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Matched text must not be blank")
+        value.encode("utf-8")
+        return value
+
+
 class AlertIgnore(StrictModel):
     id: str = Field(pattern=r"^ignore-[a-z0-9][a-z0-9-]{0,63}$")
     name: str = Field(min_length=1, max_length=120)
-    rule_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,70}$")
+    rule_id: str = Field(default="secret-in-both", pattern=r"^[a-z][a-z0-9-]{0,70}$")
     enabled: bool = Field(default=True, strict=True)
-    conditions: list[RuleCondition] = Field(min_length=1, max_length=10)
+    conditions: list[RuleCondition] = Field(default_factory=list, max_length=10)
+    pattern: IgnoreTextPattern | None = None
+
+    @model_validator(mode="after")
+    def match_definition(self) -> AlertIgnore:
+        if self.pattern is None and not self.conditions:
+            raise ValueError("An ignore entry needs matched text or tool conditions")
+        if self.rule_id == "secret-in-both" and self.pattern is None:
+            raise ValueError("The combined scope requires a text pattern")
+        if self.pattern is not None and (
+            self.rule_id not in {"secret-in-context", "secret-in-output", "secret-in-both"}
+            or self.conditions
+        ):
+            raise ValueError("Text patterns need a context/output scope without tool conditions")
+        return self
+
+    def applies_to(self, rule_id: str) -> bool:
+        return self.rule_id == rule_id or (
+            self.rule_id == "secret-in-both"
+            and rule_id in {"secret-in-context", "secret-in-output"}
+        )
 
     @field_validator("name")
     @classmethod
     def nonblank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("Ignore name must not be blank")
+        return value
+
+
+class AlertPatternPreview(StrictModel):
+    entry: AlertIgnore
+    sample: str = Field(min_length=1, max_length=8192)
+
+    @field_validator("sample")
+    @classmethod
+    def valid_sample(cls, value: str) -> str:
+        value.encode("utf-8")
         return value
 
 

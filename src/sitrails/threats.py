@@ -8,7 +8,8 @@ from dataclasses import dataclass
 
 from pydantic import JsonValue
 
-from sitrails.models import AlertIgnore, AlertRule, Event, RuleCondition
+from sitrails.models import AlertIgnore, AlertRule, Event, IgnoreTextPattern, RuleCondition
+from sitrails.redaction import parse_json, pattern_signature
 
 RULE_VERSION = 1
 MAX_ARGUMENT_BYTES = 65536
@@ -19,6 +20,27 @@ SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 SAMPLE = re.compile(r"\.env\.(?:example|sample|template|dist)(?=$|[\s'\";|&])", re.IGNORECASE)
+
+SECRET_PATTERNS = {
+    "github_cli_example": "GitHub CLI empty-token example",
+    "github_auth_fingerprint": "GitHub authentication fingerprint",
+}
+DEFAULT_TEXT_PATTERNS = {
+    "github_cli_example": IgnoreTextPattern(text="GITHUB_TOKEN= gh"),
+    "github_auth_fingerprint": IgnoreTextPattern(
+        text=r"""(?:^|[^\w.-])gh\.auth\.fingerprint\s*=\s*["']?token:[0-9a-f]{8,128}(?:["'`.)\]\s]|$)""",
+        mode="regex", case_sensitive=False,
+    ),
+}
+DEFAULT_ALERT_IGNORES = [
+    AlertIgnore.model_validate({
+        "id": f"ignore-{pattern.replace('_', '-')}",
+        "name": name,
+        "rule_id": "secret-in-both",
+        "pattern": DEFAULT_TEXT_PATTERNS[pattern].model_dump(mode="json"),
+    })
+    for pattern, name in SECRET_PATTERNS.items()
+]
 
 
 @dataclass(frozen=True)
@@ -65,12 +87,59 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
 ]
 
 
-def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Finding]:
+SECRET_SIGNAL_CATEGORIES = (
+    "credential_format", "private_key", "jwt", "verified_authorization",
+    "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
+    "verified_secret_assignment", "credential_field", *SECRET_PATTERNS,
+)
+
+
+def effective_redactions(
+    redactions: dict[str, int], ignores: list[AlertIgnore], rule_id: str,
+) -> dict[str, int]:
+    redactions = dict(redactions)
+    signatures = {pattern_signature(item.pattern) for item in ignores
+                  if item.enabled and item.applies_to(rule_id) and item.pattern is not None}
+    for key, count in list(redactions.items()):
+        if not key.startswith("literal_ignore."):
+            continue
+        parts = key.split(".", 2)
+        if len(parts) != 3:
+            continue
+        _, covered, category = parts
+        if count > 0 and signatures.intersection(covered.split("+")):
+            redactions[category] = max(0, redactions.get(category, 0) - count)
+    return redactions
+
+
+def candidate_ignore_status(raw: JsonValue, active: set[str]) -> str:
+    if not isinstance(raw, str):
+        return "unknown"
+    try:
+        groups = parse_json(raw)
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(groups, list) or not groups:
+        return "unknown"
+    matched = []
+    for group in groups:
+        if not isinstance(group, list) or not all(isinstance(item, str) for item in group):
+            return "unknown"
+        matched.append(any(isinstance(item, str) and item in active for item in group))
+    return "ignored" if all(matched) else "not_ignored"
+
+
+def detect_context_secrets(
+    event: Event, redactions: dict[str, int], ignores: list[AlertIgnore] | None = None,
+    payload: JsonValue = None,
+) -> list[Finding]:
     output = event.kind in {
         "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
     }
     if not output and event.kind not in {"model.request", "user.message", "eva.turn.user"}:
         return []
+    rule_id = "secret-in-output" if output else "secret-in-context"
+    redactions = effective_redactions(redactions, ignores or [], rule_id)
     labels = {
         "credential_format": "API/access key format", "private_key": "private key",
         "jwt": "JWT format", "verified_authorization": "credential-like authorization value",
@@ -82,6 +151,19 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
         "credential_field": "sensitive credential value",
     }
     matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
+    for pattern, name in SECRET_PATTERNS.items():
+        if not redactions.get(pattern, 0):
+            continue
+        fields = condition_fields(event, payload) or {"command": "", "path": "", "tool": ""}
+        fields["secret_pattern"] = pattern
+        excluded = any(
+            item.enabled and item.rule_id == rule_id
+            and any(condition.field == "secret_pattern" for condition in item.conditions)
+            and conditions_match(fields, item.conditions)
+            for item in ignores or []
+        )
+        if not excluded:
+            matched.append(name)
     legacy_authorization = (
         redactions.get("authorization", 0) > 0
         and not redactions.get("verified_authorization", 0)
@@ -121,6 +203,8 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
             confidence=confidence,
         )]
     identity = []
+    active = {pattern_signature(entry.pattern) for entry in ignores or []
+              if entry.enabled and entry.applies_to(rule_id) and entry.pattern is not None}
     identifiers = event.attributes.get("context_identifiers", [])
     if isinstance(identifiers, list):
         for item in identifiers[:16]:
@@ -130,7 +214,11 @@ def detect_context_secrets(event: Event, redactions: dict[str, int]) -> list[Fin
             mask = item.get("mask")
             fingerprint = item.get("fingerprint")
             if isinstance(provider, str) and isinstance(mask, str):
-                detail = f"Likely type: {provider}; masked identifier: {mask}"
+                attribution = {
+                    "ignored": "Ignored by text rule", "not_ignored": "Alert candidate",
+                    "unknown": "Attribution unavailable",
+                }[candidate_ignore_status(item.get("ignore_coverage"), active)]
+                detail = f"{attribution}. Likely type: {provider}; masked identifier: {mask}"
                 if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint):
                     detail += f"; SHA-256: {fingerprint}"
                 identity.append(detail + ".")
@@ -185,7 +273,7 @@ def conditions_match(fields: dict[str, str], conditions: list[RuleCondition]) ->
             if tokens[:len(condition.values)] != condition.values:
                 return False
             continue
-        matches = (value.casefold() in fields[condition.field].casefold()
+        matches = (value.casefold() in fields.get(condition.field, "").casefold()
                for value in condition.values)
         if not (all(matches) if condition.operator == "contains_all" else any(matches)):
             return False
@@ -197,7 +285,10 @@ def ignored_rules(event: Event, payload: JsonValue, ignores: list[AlertIgnore]) 
     if fields is None:
         return set()
     return {item.rule_id for item in ignores
-            if item.enabled and conditions_match(fields, item.conditions)}
+            if item.enabled
+            and item.pattern is None
+            and not any(condition.field == "secret_pattern" for condition in item.conditions)
+            and conditions_match(fields, item.conditions)}
 
 
 def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:

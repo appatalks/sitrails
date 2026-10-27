@@ -15,7 +15,7 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from sitrails.app import create_app
-from sitrails.models import UserPreferences
+from sitrails.models import AlertQuery, UserPreferences
 from sitrails.storage import Store
 
 TRACE_ID = "a" * 32
@@ -185,6 +185,130 @@ async def post_metrics(app, body, content_type="application/json"):
                 content=body,
                 headers={"content-type": content_type},
             )
+
+
+@pytest.mark.parametrize("direction", ["input", "output"])
+@pytest.mark.parametrize("ignore_example", [False, True])
+@pytest.mark.parametrize("prefix,credential,provider,severity", [
+    pytest.param("password=", "FAKE-p7!Q2@v9#M4$z6%R8",
+                 "Possible secret assignment (provider unknown)", "medium",
+                 id="synthetic-password"),
+    pytest.param("Authorization: ", "Bearer FAKE_7vK3mP9xQ2dL8rT6nY4wZ1bC5fH0sA",
+                 "HTTP authorization (provider unknown)", "medium",
+                 id="synthetic-bearer"),
+    pytest.param("api_key=", "ghp_" + "FAKE0123456789abcdef" * 2,
+                 "GitHub personal access token", "high", id="synthetic-github-format"),
+])
+async def test_copilot_otlp_quote_boundaries_and_neighboring_secret(
+    settings, direction, ignore_example, prefix, credential, provider, severity,
+):
+    app = create_app(replace(settings, otel_enabled=True))
+    quiet = '''quiet=['Authorization: ")','Authorization: [REDACTED]")']'''
+    mixed = quiet + f"\ncases=[('token: documentation',1),('{prefix}{credential}',1)]"
+    request = trace_request()
+    role = "user" if direction == "input" else "assistant"
+    request["resourceSpans"][0]["scopeSpans"][0]["spans"] = [
+        span(identifier, "chat fixture", "chat", [attr(
+            f"gen_ai.{direction}.messages", json.dumps([{"role": role, "content": content}]),
+        )]) for identifier, content in ((ROOT_SPAN, quiet), (CHAT_SPAN, mixed))
+    ]
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            if ignore_example:
+                saved = await client.put("/api/alert-rule-ignores", json={
+                    "rules": [], "ignores": [{
+                        "id": "ignore-documentation", "name": "Documentation example",
+                        "pattern": {"text": "token: documentation"},
+                    }],
+                })
+                assert saved.status_code == 200
+            captured = await client.post("/v1/traces", json=request)
+            assert captured.status_code == 200
+            alerts = (await client.get("/api/alerts")).json()
+            assert alerts["total"] == 1
+            alert = alerts["items"][0]
+            assert alert["rule_id"] == (
+                "secret-in-context" if direction == "input" else "secret-in-output"
+            )
+            assert alert["severity"] == severity
+            assert alert["confidence"] == severity
+            assert "validity" in alert["explanation"] and "not verified" in alert["explanation"]
+            if direction == "input":
+                assert ("Ignored by text rule." in alert["explanation"]) == ignore_example
+                assert "Alert candidate." in alert["explanation"]
+            descriptor = (await client.get(f"/api/events/{alert['event_id']}/payload")).json()
+            identifiers = descriptor["context_identifiers"]
+            assert len(identifiers) == 2
+            assert credential not in json.dumps(identifiers)
+            assert all("[REDACTED]" in item["mask"] for item in identifiers)
+            originals = {}
+            for item in identifiers:
+                revealed = await client.post(
+                    f"/api/events/{alert['event_id']}/secrets/{item['reveal_id']}/reveal",
+                )
+                assert revealed.status_code == 200
+                originals[revealed.json()["value"]] = item
+            assert set(originals) == {"documentation", credential}
+            assert originals[credential]["provider"] == provider
+            assert originals[credential]["ignore_status"] == "not_ignored"
+            assert originals["documentation"]["provider"] == (
+                "Possible secret assignment (provider unknown)"
+            )
+            assert originals["documentation"]["ignore_status"] == (
+                "ignored" if ignore_example else "not_ignored"
+            )
+            if ignore_example:
+                library = (await client.get("/api/alert-rules")).json()
+                saved = await client.put("/api/alert-rule-ignores", json={
+                    "rules": [], "ignores": [
+                        {**entry, "enabled": False} for entry in library["ignores"]
+                    ],
+                })
+                assert saved.status_code == 200
+                descriptor = (await client.get(f"/api/events/{alert['event_id']}/payload")).json()
+                assert all(item["ignore_status"] == "not_ignored"
+                           for item in descriptor["context_identifiers"])
+            exported = json.dumps(app.state.store.export(UUID(TRACE_ID)))
+            assert credential not in exported
+            assert "[REDACTED]" in exported
+
+
+@pytest.mark.parametrize("content,expected", [
+    pytest.param("Documentation describes tokens and passwords.", None, id="ordinary-prose"),
+    pytest.param("documentation", None, id="bare-documentation-word"),
+    pytest.param("Authorization: Bearer example_token", None, id="obvious-bearer-placeholder"),
+    pytest.param("Authorization: [REDACTED]", None, id="redaction-marker"),
+    pytest.param("token: documentation", "medium", id="generic-example-assignment"),
+    pytest.param("password=short", "medium", id="short-password-candidate"),
+])
+async def test_copilot_reporting_distinguishes_prose_from_assignment_candidates(
+    settings, content, expected,
+):
+    app = create_app(replace(settings, otel_enabled=True))
+    request = trace_request()
+    request["resourceSpans"][0]["scopeSpans"][0]["spans"] = [span(
+        ROOT_SPAN, "chat reporting policy", "chat", [attr(
+            "gen_ai.input.messages", json.dumps([{"role": "user", "content": content}]),
+        )],
+    )]
+    assert (await post_traces(app, json.dumps(request).encode())).status_code == 200
+    store = app.state.store
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == (0 if expected is None else 1)
+    if expected is not None:
+        alert = report["items"][0]
+        assert alert["severity"] == alert["confidence"] == expected
+        assert "this may be example text" in alert["explanation"]
+        assert "Credential validity" in alert["explanation"]
+        assert "not verified" in alert["explanation"]
+        descriptor = store.event_payload(UUID(alert["event_id"]))
+        assert len(descriptor["context_identifiers"]) == 1
+        identifier = descriptor["context_identifiers"][0]
+        assert identifier["provider"] == "Possible secret assignment (provider unknown)"
+        assert identifier["mask"] == "[REDACTED]"
 
 
 @pytest.mark.parametrize("signal", ["traces", "metrics"])

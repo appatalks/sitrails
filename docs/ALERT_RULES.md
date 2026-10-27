@@ -14,7 +14,7 @@ These controls do different jobs:
 | Detection rules | Built-ins inspect context redaction counts or tool arguments; custom rules match tool arguments | No |
 | Review status | Record your decision about a finding | No |
 | Trail-scoped suppression | Mark one rule's findings as suppressed within one Trail | No |
-| Ignore lists | Skip one selected rule for matching supported tool arguments | No; redaction still applies |
+| Ignore lists | Skip a selected rule for matching tool arguments, or selected example/fingerprint fragments | No; redaction still applies |
 
 An alert is a reason to inspect evidence, not a verdict. Sitrails does not block
 commands or prove that a file was read or an upload succeeded. It only evaluates
@@ -45,6 +45,32 @@ credential is valid. Synthetic keys and realistic documentation examples can
 still match. The built-in rule library shows the maximum secret-rule severity;
 individual findings use their evidence tier. Other rules retain their own severity
 and confidence rather than inheriting this secret-specific mapping.
+
+Generic assignment identifiers are labeled **Possible secret assignment**. Extraction
+respects enclosing quoted strings and code delimiters, including escaped quotes,
+so neighboring list entries are not treated as one value. This remains a heuristic,
+not a programming-language parser or credential validator. Short or incomplete
+assignments can still be candidates; no minimum length or documentation-word
+allowlist is used to exempt potentially real credentials. Revealed values show
+the captured candidate, not proof of a valid credential.
+
+**Captured candidates** and **Secret context** omit candidates excluded by current
+text-ignore rules. **Alert candidate** means the candidate is not
+excluded by current text-ignore rules. **Ignored by text rule** means every
+represented occurrence is covered by an enabled pattern in the applicable scope.
+Ignored candidates remain available in a collapsed **Ignored evidence** section
+under **Alert details**, not alongside the active finding. They stay masked until
+explicitly revealed under the same session-cache restrictions; closing either
+details section masks revealed values again. Hiding them does not delete evidence
+or resolve a historical alert.
+
+This status uses content-free coverage recorded at capture time and current rule
+settings. Enabling or disabling an already-captured pattern updates attribution
+without changing immutable evidence or historical review decisions. Older
+candidates without per-candidate coverage show **Attribution unavailable**, not
+an invented active or ignored status. Adding or editing pattern text cannot
+reconstruct coverage that was never captured. Trail suppressions and tool-argument
+exceptions are separate, alert-level decisions, not per-candidate text attribution.
 
 In Alerts, **Minimum confidence** defaults to **Medium and higher**. Select
 **High only** to focus the list, or **All confidence levels** to include uncertain
@@ -276,6 +302,7 @@ learning, then narrow it based on the evidence your own sources capture.
 | Command | `command` | A supported tool's `command` or `cmd` argument |
 | File path | `path` | A supported `filePath`, `file_path`, or `path` argument |
 | Tool name | `tool` | The recorded tool name, falling back to the actor name |
+| Secret pattern (ignores only) | `secret_pattern` | A recognized example or fingerprint fragment, not the whole event |
 
 A File path condition does not extract filenames from a shell command. For
 example, a tool payload containing `command: "cat confidential/report.txt"`
@@ -306,14 +333,55 @@ newlines, backticks, and command substitution rather than interpreting them.
 
 ## Ignore lists
 
-Under **Alerts > Rules > Ignore lists**, select **+ New ignore entry**. Give
-the entry a name, select the detection rule to exclude, and define conditions
-using the same fields as detection rules. All conditions must match; separate
-enabled ignore entries are alternatives. Built-in detection definitions remain
-read-only, but an ignore entry can target a built-in or custom rule.
+Select the **Ignore lists** heading to collapse or expand the list. Its count
+shows enabled entries and the total. Each text entry shows its editable matched
+text, matching mode, case sensitivity, and input/output scope.
 
-For a narrowly scoped GitHub CLI exception, select **Secret pattern in recorded
-output**, Field **Command**, and Match **Token prefix**. Enter:
+Under **Alerts > Rules > Ignore lists**, select **+ New ignore entry**. Give
+the entry a name and keep **Match type: Text pattern**. **Apply to** defaults to
+**Both (context and output)**, so one entry covers incoming and returned text.
+Choose **Input / model context** or **Model / tool output** only when a narrower
+scope is needed, then type the exact benign text in
+**Matched text**, for example `GITHUB_TOKEN= gh`. **Plain text** treats every
+character literally; quotes or backticks matter only when you include them.
+Use the **Case sensitive** checkbox to control capitalization. The generated
+entry ID is under **Advanced** and normally does not need changing.
+
+Paste an example in **Test text (not saved)** and select **Test pattern** before
+saving. The preview shows text matches, ignored secret signals, remaining secret
+signals, and a redacted copy of the sample. A phrase that merely appears beside
+a credential does not suppress it: the pattern must cover the complete secret
+match. Multiple overlapping ignores cannot count the same covered signal twice.
+Signals are redaction classifications, not a verified count of credentials.
+Changing a draft clears its old preview. Sample text is not saved or exported.
+
+**Regular expression (advanced)** supports bounded RE2 syntax for variable text.
+Lookarounds, backreferences, and expressions matching empty text are rejected.
+Keep patterns narrow; a broad expression can deliberately cover multiple secrets.
+Patterns are saved locally as plain text. Never enter real credentials; known
+credential formats are rejected, but that is not a guarantee of harmlessness.
+
+Two editable defaults cover both input/context and output:
+**GitHub CLI empty-token example** and **GitHub
+authentication fingerprint**. They appear in this list, can be renamed, edited,
+disabled, exported, or deleted, and are installed only once. Deleting an entry
+does not recreate it on restart. Existing libraries and disabled entries are
+preserved; defaults are added only where the library's count/size limits permit.
+
+The GitHub CLI default is ordinary plain text, `GITHUB_TOKEN= gh`, not a hidden
+named classifier. The fingerprint default is an editable expression matching
+`gh.auth.fingerprint="token:` followed by 8-128 hexadecimal characters. Defaults
+apply to individual fragments, including ordinary messages and output without
+tool arguments. Existing single-pattern entries are upgraded in place, retaining
+their names and enabled state. Deleted entries are not restored. Older imported
+condition bundles remain supported as legacy tool-condition entries. Matching
+stock context/output pairs are combined into one entry when their names,
+patterns, and enabled states agree. Customized or partially deleted pairs remain
+unchanged so an upgrade does not broaden an existing exception.
+
+For a command-based exception instead, choose **Match type: Tool arguments**,
+select **Secret pattern in recorded output**, Field **Command**, and Match
+**Token prefix**. Enter:
 
 ```text
 GITHUB_TOKEN=
@@ -326,26 +394,32 @@ different capitalization, or a chained command does not match. The original
 false positive from treating `gh` as the value of an empty shell assignment is
 also fixed; that specific benign command does not require an ignore entry.
 Inline backtick-quoted examples such as `GITHUB_TOKEN= gh <arguments>` in
-documentation or recorded messages stay masked but do not classify `gh` as a
-credential. This exception does not cover populated token assignments, other
-executables, or neighboring credentials, and does not remove historical alerts.
+documentation or recorded messages stay masked. Their alert exception is now
+controlled by the editable **GitHub CLI empty-token example** entries. Disabling
+or deleting the applicable entry makes these fragments eligible for medium
+confidence secret findings. Empty assignments in actual shell command fields
+remain parsed as empty assignments, not credentials. The example pattern does
+not cover populated token assignments, other executables, or neighboring
+credentials, and does not remove historical alerts.
 
 The marker `gh.auth.fingerprint="token:` followed by an 8-128 character hex
 fingerprint is also classified as fingerprint metadata rather than a credential
-assignment. Its value stays masked, but does not create a secret identifier or
-alert on its own. This is a fragment-level exception, not an exemption for the
-whole event: adjacent credentials and recognized key formats still alert.
+assignment. Its value stays masked and does not create a secret identifier.
+The editable **GitHub authentication fingerprint** entries control whether it
+creates an alert. Disabling or deleting the applicable entry makes it eligible
+for a medium confidence finding. This is a fragment-level exception, not an
+exemption for the whole event: adjacent credentials and recognized key formats still alert.
 Unexpected values or a bare `token:` assignment do not get this exception.
 The marker can be entered literally in a **Contains any** command condition when
 you deliberately want a broader command-based ignore; no regex escaping is needed.
 
-An ignore skips **all findings from the selected rule for that matching event**,
+An argument-based ignore skips **all findings from the selected rule for that matching event**,
 including otherwise genuine matches in its output. Keep entries narrow. It
 does not disable other rules, remove redaction, unmask values, change review
 decisions, or erase old findings. Broad substring ignores can hide unrelated
 activity in the same event; prefer token prefixes for command exceptions.
 
-Ignores require recognized, bounded tool argument fields. Missing or oversized
+Argument-based ignores require recognized, bounded tool argument fields. Missing or oversized
 arguments, ordinary messages, and unstructured model/tool output alone do not
 qualify for an exception. Conditions inspect sanitized arguments; secrets must
 never be entered in ignore values. Redaction can prevent a condition matching.
@@ -355,7 +429,14 @@ button to remove it. Saving queues retained evidence for a bounded rescan;
 existing findings remain unchanged. Disabling/removing an ignore can reveal
 previously skipped findings only where the evidence was retained. In threat-only
 mode, benign or fully ignored observations are not retained and cannot be
-reconstructed. Deleting a custom rule also removes entries targeting that rule.
+reconstructed. Text patterns are evaluated before redaction on newly captured
+text fields, not across unrelated fields. Content-free coverage receipts let a
+disabled or deleted pattern reveal previously ignored signals on retained events.
+Changing matched text creates a different receipt identity; a new pattern cannot
+retroactively match original text that was already erased by redaction. Older
+records without those receipts cannot be reclassified from redacted text alone.
+Existing alerts and review decisions remain unchanged. Deleting a custom rule
+also removes entries targeting that rule.
 
 Ignore definitions are saved locally with the rule library, survive restarts
 and evidence purge, and are included in import/export. For example:
@@ -365,15 +446,16 @@ and evidence purge, and are included in import/export. For example:
   "schema_version": 1,
   "rules": [],
   "ignores": [{
-    "id": "ignore-cleared-gh-token",
-    "name": "GitHub CLI with cleared token",
-    "rule_id": "secret-in-output",
+    "id": "ignore-documentation-example",
+    "name": "Documentation token example",
+    "rule_id": "secret-in-both",
     "enabled": true,
-    "conditions": [{
-      "field": "command",
-      "operator": "command_prefix",
-      "values": ["GITHUB_TOKEN=", "gh"]
-    }]
+    "conditions": [],
+    "pattern": {
+      "text": "token: documentation",
+      "mode": "literal",
+      "case_sensitive": true
+    }
   }]
 }
 ```
@@ -382,6 +464,13 @@ The API accepts additions in `POST /api/alert-rules` bundles. To replace or clea
 the ignore list without changing detection rules, send a bundle with `rules: []`
 and the complete desired `ignores` array to `PUT /api/alert-rule-ignores`.
 Unknown rule targets, duplicate ignore IDs, and recognized secrets are rejected.
+Text patterns default to `rule_id: "secret-in-both"` when omitted; tool-argument
+entries still require a specific detection rule.
+For an unsaved preview, send `{"entry": <ignore entry>, "sample": "example text"}`
+to `POST /api/alert-pattern-preview`. It returns redacted text and signal counts
+without writing evidence. Preview samples are limited to 8,192 characters and
+request bodies to 64 KiB. At most 256 matches per pattern and 256 receipt groups
+are evaluated; exceeding coverage limits leaves uncovered signals alertable.
 
 ### Name and classify findings carefully
 
@@ -535,6 +624,7 @@ sharing; never put real keys, passwords, or tokens in match values.
 | Conditions per rule | 1-10 |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |
+| Matched text | 3-200 characters, not blank; plain text or RE2 expression |
 | Rule name / description | 120 / 1,000 characters, not blank |
 
 Custom IDs start with `custom-`, followed by 1-64 lowercase letters, digits, or

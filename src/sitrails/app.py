@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from importlib.resources import files
+from itertools import islice
 from typing import Annotated
 from uuid import UUID
 
@@ -28,6 +29,7 @@ from sitrails.config import Settings
 from sitrails.eva import EvaCollector
 from sitrails.lmstudio import LMStudioCollector
 from sitrails.models import (
+    AlertPatternPreview,
     AlertQuery,
     AlertReview,
     AlertRuleBundle,
@@ -41,11 +43,12 @@ from sitrails.monitoring import Monitoring
 from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
 from sitrails.proxy import Recorder
-from sitrails.redaction import parse_json
+from sitrails.redaction import parse_json, sanitize, validate_ignore_pattern
 from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
 from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
+from sitrails.threats import SECRET_SIGNAL_CATEGORIES, effective_redactions
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
 
@@ -578,6 +581,42 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         return await anyio.to_thread.run_sync(store.alert_rules)
+
+    @app.post("/api/alert-pattern-preview")
+    async def preview_alert_pattern(request: Request) -> dict[str, JsonValue]:
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 65536:
+                raise HTTPException(413, "Pattern previews are limited to 64 KiB")
+        try:
+            preview = AlertPatternPreview.model_validate(parse_json(bytes(raw)))
+        except (ValueError, RecursionError):
+            raise HTTPException(
+                422, "Provide a valid text pattern and 1-8192 sample characters"
+            ) from None
+        pattern = preview.entry.pattern
+        if pattern is None:
+            raise HTTPException(422, "Choose a text pattern to preview")
+        try:
+            compiled = validate_ignore_pattern(pattern)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+        def evaluate() -> dict[str, JsonValue]:
+            matches = list(islice((match for match in compiled.finditer(preview.sample)
+                                  if match.end() > match.start()), 257))
+            clean = sanitize(preview.sample, ignore_patterns=[pattern])
+            effective = effective_redactions(clean.counts, [preview.entry], preview.entry.rule_id)
+            original = sum(clean.counts.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
+            remaining = sum(effective.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
+            return {
+                "match_count": min(len(matches), 256), "limited": len(matches) > 256,
+                "ignored_signals": original - remaining, "remaining_signals": remaining,
+                "would_alert": remaining > 0, "redacted": clean.value,
+            }
+
+        return await anyio.to_thread.run_sync(evaluate)
 
     @app.put("/api/alert-rules/{rule_id}")
     async def edit_alert_rule(rule_id: str, request: Request) -> dict[str, JsonValue]:

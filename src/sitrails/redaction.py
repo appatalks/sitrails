@@ -5,16 +5,24 @@ import binascii
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import islice
+from typing import cast
 from uuid import uuid4
 
+import re2
 from pydantic import JsonValue, TypeAdapter
+
+from sitrails.models import IgnoreTextPattern
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 MARKER = "[REDACTED]"
-REDACTED_VALUE = re.compile(r"\[REDACTED\][\s)\]}.,:;!?`>]*")
+REDACTED_VALUE = re.compile(r"\[REDACTED\][\s)\]}.,:;!?`>\"']*")
+EMPTY_CODE_VALUE = re.compile(r"[\"'][)\]}.,;]+")
 SENSITIVE = re.compile(
     r"(?:^|_)(?:authorization|password|passwd|secret|api_?key|access_?token|"
     r"refresh_?token|id_?token|token|cookie|set_cookie|credential|private_?key)(?:$|_)",
@@ -58,25 +66,32 @@ PATTERNS = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
     ("authorization", AUTHORIZATION),
 ]
+QUOTED_TEXT = re.compile(r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\\r\n])*`''')
+ASSIGNMENT_VALUE = (
+    r'''(?P<value>(?P<escaped_quote>\\["'])(?:\\\\.|'''
+    r'''(?!(?P=escaped_quote))[^\r\n])*+(?P=escaped_quote)|'''
+    r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|'''
+    r'''[^\s,;}\r\n]+)'''
+)
 ASSIGNMENT = re.compile(
     r"(?<![\w.-])(?P<prefix>(?P<name>[\w.-]*(?:password|passwd|secret|token|api[_-]?key|"
     r"authorization|cookie|private_?key)[\w.-]*)[ \t]*[:=][ \t]*)"
-    r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)",
+    + ASSIGNMENT_VALUE,
     re.I,
 )
 CONTEXTUAL_PATTERNS = [
     ("azure_storage_key", re.compile(
         r"(?P<prefix>(?<![^\W_])account[_-]?key[ \t]*[:=][ \t]*)"
-        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+        + ASSIGNMENT_VALUE, re.I,
     )),
     ("azure_shared_key", re.compile(
         r"(?P<prefix>(?<![^\W_])shared[_-]?access[_-]?key[ \t]*[:=][ \t]*)"
-        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+        + ASSIGNMENT_VALUE, re.I,
     )),
     ("azure_api_key", re.compile(
         r"(?P<prefix>(?<![^\W_])(?:AZURE(?:_[a-z0-9]+)*_KEY|Ocp-Apim-Subscription-Key)"
         r"[ \t]*[:=][ \t]*)"
-        r"(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\r\n]+)", re.I,
+        + ASSIGNMENT_VALUE, re.I,
     )),
     ("sas_signature", re.compile(
         r"(?P<prefix>[?&]sig=)(?P<value>(?:[A-Za-z0-9+/=_-]|%[A-Fa-f0-9]{2})+)", re.I,
@@ -87,6 +102,23 @@ FIELD_CATEGORIES = {
     "account_key": "azure_storage_key", "accountkey": "azure_storage_key",
     "shared_access_key": "azure_shared_key", "sharedaccesskey": "azure_shared_key",
 }
+
+
+def contextual_matches(source: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    quoted = [(match.start(), match.end() - 1) for match in QUOTED_TEXT.finditer(source)]
+    starts = [start for start, end in quoted]
+    offset = 0
+    while match := pattern.search(source, offset):
+        index = bisect_right(starts, match.start()) - 1
+        if index >= 0 and match.start() < quoted[index][1] < match.end():
+            boundary = quoted[index][1]
+            bounded = pattern.match(source, match.start(), boundary)
+            if bounded is None:
+                offset = boundary + 1
+                continue
+            match = bounded
+        yield match
+        offset = match.end()
 
 
 def credential_category(normalized: str) -> str | None:
@@ -141,24 +173,106 @@ class Sanitized:
     identifiers: list[dict[str, str]] = field(default_factory=list)
 
 
+def pattern_signature(pattern: IgnoreTextPattern) -> str:
+    return hashlib.sha256(pattern.model_dump_json().encode()).hexdigest()
+
+
+@lru_cache(maxsize=256)
+def _compile_pattern(text: str, mode: str, case_sensitive: bool) -> re.Pattern[str]:
+    options = re2.Options()
+    options.case_sensitive = case_sensitive
+    options.log_errors = False
+    options.max_mem = 2 * 1024 * 1024
+    try:
+        compiled = re2.compile(re.escape(text) if mode == "literal" else text, options=options)
+    except re2.error:
+        raise ValueError("Invalid or unsupported regular expression (RE2 syntax)") from None
+    if compiled.search("") is not None:
+        raise ValueError("A pattern must not match empty text")
+    return cast(re.Pattern[str], compiled)
+
+
+def compile_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+    return _compile_pattern(pattern.text, pattern.mode, pattern.case_sensitive)
+
+
+def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str]:
+    compiled = compile_ignore_pattern(pattern)
+    classified = sanitize(pattern.text)
+    if any(classified.counts.get(category, 0) for category in (
+        "credential_format", "private_key", "jwt", "verified_authorization",
+        "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
+    )):
+        raise ValueError("Matched text must not contain recognized credentials")
+    return compiled
+
+
 def sanitize(
     value: JsonValue, *, omit_reasoning: bool = True, identify: bool = False,
     on_secret: Callable[[str, str], None] | None = None,
+    ignore_patterns: list[IgnoreTextPattern] | None = None,
 ) -> Sanitized:
     counts: Counter[str] = Counter()
     identifiers: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    identifier_frames: list[list[dict[str, str]]] = []
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    compiled_patterns = {
+        pattern_signature(pattern): compile_ignore_pattern(pattern)
+        for pattern in ignore_patterns or []
+    }
+    span_source: str | None = None
+    pattern_spans: dict[str, list[tuple[int, int]]] = {}
 
-    def identify_match(category: str, matched: str, location: str) -> None:
-        if not identify or category == "reasoning_omitted" or len(identifiers) >= 16:
+    def record_pattern_matches(category: str, source: str, start: int, end: int) -> list[str]:
+        nonlocal span_source, pattern_spans
+        if not compiled_patterns:
+            return []
+        if source != span_source:
+            span_source = source
+            pattern_spans = {
+                signature: [(match.start(), match.end()) for match in islice(
+                    pattern.finditer(source), 256,
+                ) if match.end() > match.start()]
+                for signature, pattern in compiled_patterns.items()
+            }
+        signatures = sorted(signature for signature, spans in pattern_spans.items()
+                            if any(left <= start and end <= right for left, right in spans))
+        if signatures:
+            key = f"literal_ignore.{'+'.join(signatures)}.{category}"
+            if key in counts or sum(key.startswith("literal_ignore.") for key in counts) < 256:
+                counts[key] += 1
+                return signatures
+        return []
+
+    def merge_coverage(identifier: dict[str, str], coverage: list[str]) -> None:
+        groups = json.loads(identifier["ignore_coverage"])
+        if coverage not in groups:
+            groups.append(coverage)
+        identifier["ignore_coverage"] = json.dumps(groups if len(groups) <= 256 else [[]])
+
+    def track_identifier(identifier: dict[str, str]) -> None:
+        for frame in identifier_frames:
+            if not any(item is identifier for item in frame):
+                frame.append(identifier)
+
+    def identify_match(
+        category: str, matched: str, location: str, coverage: list[str],
+    ) -> None:
+        if not identify or category == "reasoning_omitted":
             return
-        if matched == MARKER or (category, matched) in seen:
+        if matched == MARKER:
             return
-        seen.add((category, matched))
+        existing = seen.get((category, matched))
+        if existing is not None:
+            merge_coverage(existing, coverage)
+            track_identifier(existing)
+            return
+        if len(identifiers) >= 16:
+            return
         provider = {
             "private_key": "Private key", "jwt": "JWT (issuer not verified)",
             "authorization": "HTTP authorization (provider unknown)",
-            "secret_assignment": "Secret assignment (provider unknown)",
+            "secret_assignment": "Possible secret assignment (provider unknown)",
             "credential_field": "Sensitive field (provider unknown)",
             "azure_storage_key": "Azure Storage account key (contextual match)",
             "azure_shared_key": "Azure shared access key (contextual match)",
@@ -189,7 +303,12 @@ def sanitize(
             if scheme.casefold() == "basic":
                 provider = "HTTP Basic authorization"
                 value = ""
-        identifier = {"provider": provider, "mask": MARKER, "location": location}
+        identifier = {
+            "provider": provider, "mask": MARKER, "location": location,
+            "ignore_coverage": json.dumps([coverage]),
+        }
+        seen[category, matched] = identifier
+        track_identifier(identifier)
         if len(value) >= 16:
             identifier["fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
             if category == "credential_format":
@@ -201,19 +320,75 @@ def sanitize(
 
     def text(raw: str, location: str = "$") -> str:
         first_identifier = len(identifiers)
+        original = raw
+        edits: list[tuple[int, int]] = []
+        pending: list[tuple[int, int]] = []
+        working_starts: list[int] = []
+        working_ends: list[int] = []
+        deltas: list[int] = []
+
+        def original_position(position: int, *, end: bool = False) -> int:
+            index = bisect_right(working_starts, position) - 1
+            if index < 0:
+                return position
+            if position == working_starts[index]:
+                return edits[index][0]
+            if position < working_ends[index]:
+                return edits[index][1 if end else 0]
+            return position - deltas[index]
+
+        def record_match(category: str, start: int, end: int) -> list[str]:
+            return record_pattern_matches(
+                category, original, original_position(start), original_position(end, end=True),
+            )
+
+        def queue_edit(start: int, end: int) -> None:
+            if compiled_patterns:
+                pending.append((original_position(start), original_position(end, end=True)))
+
+        def finish_pass() -> None:
+            nonlocal edits
+            if not pending:
+                return
+            combined = sorted([*edits, *pending])
+            edits = []
+            for start, end in combined:
+                if edits and start < edits[-1][1]:
+                    edits[-1] = (edits[-1][0], max(end, edits[-1][1]))
+                else:
+                    edits.append((start, end))
+            pending.clear()
+            working_starts.clear()
+            working_ends.clear()
+            deltas.clear()
+            delta = 0
+            for start, end in edits:
+                working_starts.append(start + delta)
+                working_ends.append(start + delta + len(MARKER))
+                delta += len(MARKER) - (end - start)
+                deltas.append(delta)
+
         for category, pattern in PATTERNS:
             if category == "reasoning_omitted" and not omit_reasoning:
                 continue
-            def replace_match(match: re.Match[str], match_category: str = category) -> str:
+            def replace_match(
+                match: re.Match[str], match_category: str = category, source: str = raw,
+            ) -> str:
+                coverage = record_match(match_category, match.start(), match.end())
                 if match_category != "authorization" or credential_authorization(match.group()):
                     if match_category == "authorization":
                         counts["verified_authorization"] += 1
-                    identify_match(match_category, match.group(), location)
+                        coverage = record_match(
+                            "verified_authorization", match.start(), match.end(),
+                        )
+                    identify_match(match_category, match.group(), location, coverage)
                 else:
                     counts["unverified_authorization"] += 1
+                queue_edit(match.start(), match.end())
                 return MARKER
 
             raw, count = pattern.subn(replace_match, raw)
+            finish_pass()
             counts[category] += count
         for category, pattern in CONTEXTUAL_PATTERNS:
             def replace_assignment(
@@ -227,11 +402,19 @@ def sanitize(
                 ):
                     return match.group()
                 assigned = match.group("value")
-                if assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
+                if EMPTY_CODE_VALUE.fullmatch(assigned):
+                    return match.group()
+                if assigned.startswith(('\\"', "\\'")) and assigned[-2:] == assigned[:2]:
+                    assigned = assigned[2:-2]
+                elif assigned.startswith(('"', "'")) and assigned[-1:] == assigned[:1]:
                     assigned = assigned[1:-1]
                 if not assigned.strip() or REDACTED_VALUE.fullmatch(assigned):
                     return match.group()
                 counts[match_category] += 1
+                matched_end = match.end()
+                while matched_end > match.start() and source[matched_end - 1] in "\"'`.)]":
+                    matched_end -= 1
+                coverage = record_match(match_category, match.start(), matched_end)
                 if match_category == "secret_assignment":
                     name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
                     name = name.lower().replace("-", "_").replace(".", "_")
@@ -252,15 +435,32 @@ def sanitize(
                         and source[:match.start()].endswith("`")
                         and "`" in source[match.end():].split("\n", 1)[0]
                     )
+                    if fingerprint:
+                        counts["github_auth_fingerprint"] += 1
+                        record_match("github_auth_fingerprint", match.start(), matched_end)
+                    if shell_example:
+                        counts["github_cli_example"] += 1
+                        record_match("github_cli_example", match.start(), matched_end)
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example):
                         counts["verified_secret_assignment"] += 1
-                        identify_match(match_category, assigned, location)
+                        coverage = record_match(
+                            "verified_secret_assignment", match.start(), matched_end,
+                        )
+                        identify_match(match_category, assigned, location, coverage)
                 else:
-                    identify_match(match_category, assigned, location)
+                    identify_match(match_category, assigned, location, coverage)
+                queue_edit(match.start("value"), match.end("value"))
                 return match.group("prefix") + MARKER
 
-            raw = pattern.sub(replace_assignment, raw)
+            pieces: list[str] = []
+            offset = 0
+            for match in contextual_matches(raw, pattern):
+                pieces.extend((raw[offset:match.start()], replace_assignment(match)))
+                offset = match.end()
+            pieces.append(raw[offset:])
+            raw = "".join(pieces)
+            finish_pass()
         marker = raw.find(MARKER)
         excerpt = raw[max(0, marker - 80):max(0, marker - 80) + 240]
         for identifier in identifiers[first_identifier:]:
@@ -283,7 +483,10 @@ def sanitize(
                 category = credential_category(normalized)
                 if (SENSITIVE.search(normalized) or category is not None) and not metric:
                     first_identifier = len(identifiers)
+                    touched: list[dict[str, str]] = []
+                    identifier_frames.append(touched)
                     sanitized_child = walk(child, depth + 1, child_location)
+                    identifier_frames.pop()
                     if (category and isinstance(child, str) and child.strip()
                             and not REDACTED_VALUE.fullmatch(child)):
                         authorization_matches = list(AUTHORIZATION.finditer(child))
@@ -298,8 +501,12 @@ def sanitize(
                                         for match in authorization_matches)
                         )
                         if not ambiguous_authorization:
+                            coverage = record_pattern_matches(category, child, 0, len(child))
                             if sanitized_child == child:
-                                identify_match(category, child, child_location)
+                                identify_match(category, child, child_location, coverage)
+                            else:
+                                for identifier in touched:
+                                    merge_coverage(identifier, coverage)
                             counts[category] += 1
                     for identifier in identifiers[first_identifier:]:
                         identifier["context"] = f"{clean_key}: {MARKER}"[:240]
