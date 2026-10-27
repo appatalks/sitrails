@@ -552,8 +552,8 @@ def create_app(
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
-            if len(body) > 131072:
-                raise HTTPException(413, "Rule imports are limited to 128 KiB")
+            if len(body) > 1048576:
+                raise HTTPException(413, "Rule imports are limited to 1 MiB")
         try:
             return AlertRuleBundle.model_validate(parse_json(bytes(body)))
         except (ValueError, RecursionError):

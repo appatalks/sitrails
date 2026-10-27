@@ -321,6 +321,7 @@ export function createRuleManager({api, node, onChanged}) {
     $("rule-enabled").checked = rule?.enabled ?? true;
     $("rule-conditions").replaceChildren();
     for (const condition of rule?.conditions ?? [undefined]) addCondition(condition);
+    $("rule-add-condition").disabled = $("rule-conditions").children.length >= 10;
     $("rule-editor-dialog").showModal();
   }
   $("rule-new").addEventListener("click", () => openEditor());
@@ -348,7 +349,7 @@ export function createRuleManager({api, node, onChanged}) {
     const file = $("rule-import-file").files[0];
     if (!file) return;
     try {
-      if (file.size > 131072) throw new Error("Rule imports are limited to 128 KiB.");
+      if (file.size > 1048576) throw new Error("Rule imports are limited to 1 MiB.");
       const bundle = JSON.parse(await file.text());
       if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 105 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100))) throw new Error("Expected a version 1 bundle with up to 100 custom rules, 5 built-ins, and 100 ignore entries.");
       $("rule-import-preview").append(node("p", `${bundle.rules.length} rules ready for validation`));

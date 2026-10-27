@@ -22,6 +22,23 @@ def custom_rule(**changes):
     }
 
 
+def near_limit_rule_bundle():
+    bundle = AlertRuleBundle.model_validate({"rules": [
+        custom_rule(id=f"custom-size-{index}", name="n" * 120, description="d" * 900)
+        for index in range(100)
+    ], "ignores": []})
+    remaining = 131000 - len(bundle.model_dump_json().encode())
+    for index, rule in enumerate(bundle.rules):
+        padding = min(remaining, 1000 - len(rule.description))
+        bundle.rules[index] = rule.model_copy(update={
+            "description": rule.description + "d" * padding,
+        })
+        remaining -= padding
+    assert remaining == 0
+    assert len(bundle.model_dump_json().encode()) == 131000
+    return bundle
+
+
 def ignore_rule(**changes):
     return {
         "id": "ignore-empty-gh-token", "name": "GitHub CLI with cleared token",
@@ -574,7 +591,7 @@ async def test_ignore_list_api_persistence_validation_and_export(client):
     assert (await http.put("/api/alert-rule-ignores", json={
         "rules": [], "ignores": [ignore_rule(), ignore_rule()],
     })).status_code == 422
-    assert (await http.put("/api/alert-rule-ignores", content=b"x" * 131073)).status_code == 413
+    assert (await http.put("/api/alert-rule-ignores", content=b"x" * 1048577)).status_code == 413
     assert (await http.put("/api/alert-rule-ignores", json=bundle,
                           headers={"origin": "https://example.invalid"})).status_code == 403
     cleared = await http.put("/api/alert-rule-ignores", json={"rules": [], "ignores": []})
@@ -814,6 +831,27 @@ async def test_rule_import_is_atomic_and_rejects_secrets(client):
     assert "synthetic-secret-canary" not in str(app.state.store.preferences("alert-rules"))
 
 
+@pytest.mark.parametrize("removal", ["delete", "replace"])
+async def test_alert_ignore_draft_rejects_removed_custom_rules(client, removal):
+    http, app = client
+    rule = custom_rule()
+    assert (await http.post("/api/alert-rules", json={"rules": [rule]})).status_code == 200
+    app.state.store.append(tool_event(), {"arguments": {"command": "wget example.invalid"}})
+    alert = (await http.get("/api/alerts")).json()["items"][0]
+    endpoint = f"/api/alerts/{alert['alert_id']}/ignore-draft"
+    assert (await http.post(endpoint)).json()["entry"]["rule_id"] == rule["id"]
+    if removal == "delete":
+        assert (await http.delete(f"/api/alert-rules/{rule['id']}")).status_code == 200
+    else:
+        assert (await http.put("/api/alert-rules", json={"rules": []})).status_code == 200
+    before = (await http.get("/api/alert-rules")).json()
+    response = await http.post(endpoint)
+    assert response.status_code == 409
+    assert "custom rule no longer exists" in response.json()["detail"]
+    assert (await http.get("/api/alert-rules")).json() == before
+    assert (await http.get("/api/alerts")).json()["items"][0]["alert_id"] == alert["alert_id"]
+
+
 async def test_alert_ignore_draft_uses_flagged_arguments_and_session_candidates(client):
     http, app = client
     store = app.state.store
@@ -891,6 +929,33 @@ def test_fingerprint_ignore_is_exact_scoped_and_keeps_redaction(
             assert secret.encode() not in file_path.read_bytes()
 
 
+@pytest.mark.parametrize("field", ["authorization", "api_key"])
+@pytest.mark.parametrize("neighbor", [False, True])
+def test_fingerprint_ignore_covers_structured_authorization_values(tmp_path, field, neighbor):
+    store = Store(tmp_path / "data")
+    secret = "sk-syntheticStructuredHeaderIgnore123456789"
+    other = "sk-syntheticStructuredHeaderNeighbor1234567"
+    entry = ignore_rule(rule_id="secret-in-both", conditions=[], pattern={
+        "text": hashlib.sha256(secret.encode()).hexdigest(), "mode": "sha256",
+    })
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
+                           replace_ignores=True)
+    header = "Bearer " + secret + (", Bearer " + other if neighbor else "")
+    event = store.append(tool_event("model.request"), {field: header})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == int(neighbor)
+    identifiers = store.event_payload(event.event_id)["context_identifiers"]
+    ignored = next(item for item in identifiers
+                   if item.get("fingerprint") == hashlib.sha256(secret.encode()).hexdigest())
+    assert ignored["ignore_status"] == "ignored"
+    if neighbor:
+        remaining = next(item for item in identifiers
+                         if item.get("fingerprint") == hashlib.sha256(other.encode()).hexdigest())
+        assert remaining["ignore_status"] == "not_ignored"
+    assert secret not in json.dumps(store.objects.get(event.payload_ref))
+    assert other not in json.dumps(store.objects.get(event.payload_ref))
+
+
 async def test_fingerprint_pattern_preview_and_validation(client):
     http, _ = client
     secret = "sk-syntheticFingerprintPreview123456789"
@@ -956,6 +1021,34 @@ def test_builtin_rule_overrides_control_detection_and_retention(tmp_path, rule_i
     assert len(Store(store.home).alert_rules()["rules"]) == 5
 
 
+async def test_near_limit_complete_library_formatted_export_round_trip(client):
+    http, app = client
+    bundle = near_limit_rule_bundle()
+    response = await http.put("/api/alert-rules", content=bundle.model_dump_json())
+    assert response.status_code == 200
+    original = response.json()
+    exported = {**original, "rules": [
+        {key: value for key, value in rule.items() if key not in {"builtin", "version"}}
+        for rule in original["rules"]
+    ]}
+    formatted = json.dumps(exported, indent=2).encode()
+    assert len(formatted) > 131072
+    response = await http.put("/api/alert-rules", content=formatted)
+    assert response.status_code == 200
+    assert response.json() == original
+    assert Store(app.state.store.home).alert_rules() == original
+    assert (await http.put("/api/alert-rules", content=formatted)).json() == original
+    boundary = formatted + b" " * (1048576 - len(formatted))
+    assert (await http.put("/api/alert-rules", content=boundary)).status_code == 200
+    bundle.rules[-1] = bundle.rules[-1].model_copy(update={
+        "description": bundle.rules[-1].description + "d" * 100,
+    })
+    response = await http.put("/api/alert-rules", content=bundle.model_dump_json())
+    assert response.status_code == 409
+    assert "128 KiB" in response.json()["detail"]
+    assert (await http.get("/api/alert-rules")).json() == original
+
+
 async def test_complete_library_round_trip_preserves_custom_rule_capacity(client):
     http, _ = client
     custom = [custom_rule(id=f"custom-limit-{index}") for index in range(100)]
@@ -1017,7 +1110,7 @@ async def test_rule_library_api_and_historical_rescan(client):
     assert (await http.post("/api/alert-rules", json=bundle)).status_code == 409
     invalid = await http.post("/api/alert-rules", json={"rules": [custom_rule(id="builtin")]})
     assert invalid.status_code == 422
-    assert (await http.post("/api/alert-rules", content=b"x" * 131073)).status_code == 413
+    assert (await http.post("/api/alert-rules", content=b"x" * 1048577)).status_code == 413
     assert (await http.post("/api/alert-rules", json=bundle,
                            headers={"origin": "https://example.invalid"})).status_code == 403
     revised = {"rules": [custom_rule(description="Review downloads.")]}
@@ -2762,6 +2855,51 @@ def test_add_alert_to_ignore_list_browser(settings, request, width, kind):
                 browser.close()
 
 
+def test_near_limit_rules_export_import_browser(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from dataclasses import replace
+
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    store = Store(settings.home)
+    store.save_alert_rules(near_limit_rule_bundle(), replace_library=True)
+    original = store.alert_rules()
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                page.goto(base + "/#alerts")
+                expect(page.locator("#rules-list .rule-item")).to_have_count(105)
+                with page.expect_download() as downloaded:
+                    page.locator("#rules-export").click()
+                exported = downloaded.value.path()
+                assert 131072 < exported.stat().st_size < 1048576
+                page.locator("#rules-import").click()
+                page.locator("#rule-import-file").set_input_files({
+                    "name": "too-large.json", "mimeType": "application/json",
+                    "buffer": b"x" * 1048577,
+                })
+                expect(page.locator("#rule-import-error")).to_contain_text("1 MiB")
+                expect(page.locator("#rule-import-confirm")).to_be_disabled()
+                page.locator("#rule-import-file").set_input_files(exported)
+                expect(page.locator("#rule-import-confirm")).to_be_enabled()
+                with page.expect_response(lambda response:
+                                          response.url.endswith("/api/alert-rules")
+                                          and response.request.method == "PUT") as imported:
+                    page.locator("#rule-import-confirm").click()
+                assert imported.value.status == 200
+                expect(page.locator("#rule-import-dialog")).not_to_be_visible()
+                expect(page.locator("#rules-list .rule-item")).to_have_count(105)
+                assert store.alert_rules() == original
+            finally:
+                browser.close()
+
+
 def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
@@ -2825,6 +2963,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 exported["ignores"][0]["name"] = "Adjusted CLI exception"
                 imported = {**exported, "rules": [*exported["rules"], custom_rule(
                     id="custom-imported", name="<img src=x onerror=alert(1)>",
+                    conditions=[{"field": "command", "values": ["wget"]}] * 10,
                 )]}
                 page.locator("#rule-import-file").set_input_files({
                     "name": "rules.json", "mimeType": "application/json",
@@ -2839,8 +2978,20 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 expect(builtin).to_contain_text("Adjusted built-in path rule")
                 expect(builtin.get_by_role("checkbox")).not_to_be_checked()
                 expect(page.locator("#ignores-list")).to_contain_text("Adjusted CLI exception")
+                page.locator('[data-rule-id="custom-imported"]').get_by_role(
+                    "button", name="Edit "
+                ).click()
+                expect(page.locator("#rule-conditions .rule-condition")).to_have_count(10)
+                expect(page.locator("#rule-add-condition")).to_be_disabled()
+                page.locator("#rule-editor-cancel").click()
                 builtin.get_by_role("button", name="Edit Adjusted built-in path rule").click()
                 expect(page.locator("#rule-conditions .rule-condition")).to_have_count(0)
+                expect(page.locator("#rule-add-condition")).to_be_enabled()
+                page.locator("#rule-add-condition").click()
+                expect(page.locator("#rule-conditions .rule-condition")).to_have_count(1)
+                page.get_by_role("button", name="Remove condition", exact=True).click()
+                expect(page.locator("#rule-conditions .rule-condition")).to_have_count(0)
+                expect(page.locator("#rule-add-condition")).to_be_enabled()
                 page.locator("#rule-name").fill("Edited built-in path rule")
                 page.locator("#rule-save").click()
                 expect(builtin).to_contain_text("Edited built-in path rule")

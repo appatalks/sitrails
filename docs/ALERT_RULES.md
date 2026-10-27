@@ -663,8 +663,8 @@ values.
 
 | Item | Limit |
 | --- | --- |
-| Custom library | 100 rules and 100 ignore entries; combined serialized definitions at most 128 KiB |
-| Import file | 128 KiB; up to 100 custom rules, five built-ins, and 100 ignores; empty bundles reset the library |
+| Saved library | 100 custom rules and 100 ignore entries; compact definitions and built-in overrides at most 128 KiB; unchanged built-ins do not consume override storage |
+| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, five built-ins, and 100 ignores; empty bundles reset the library |
 | Conditions per rule | 1-10 for custom rules; 0-10 additional filters for built-ins |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |

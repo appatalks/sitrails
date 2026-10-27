@@ -216,7 +216,7 @@ def sanitize(
 ) -> Sanitized:
     counts: Counter[str] = Counter()
     identifiers: list[dict[str, str]] = []
-    identifier_frames: list[list[dict[str, str]]] = []
+    candidate_frames: list[list[tuple[str, str]]] = []
     seen: dict[tuple[str, str], dict[str, str]] = {}
     fingerprint_patterns = {
         pattern_signature(pattern): pattern.text
@@ -266,22 +266,18 @@ def sanitize(
             groups.append(coverage)
         identifier["ignore_coverage"] = json.dumps(groups if len(groups) <= 256 else [[]])
 
-    def track_identifier(identifier: dict[str, str]) -> None:
-        for frame in identifier_frames:
-            if not any(item is identifier for item in frame):
-                frame.append(identifier)
-
     def identify_match(
         category: str, matched: str, location: str, coverage: list[str],
     ) -> None:
-        if not identify or category == "reasoning_omitted":
+        if category == "reasoning_omitted" or matched == MARKER:
             return
-        if matched == MARKER:
+        for frame in candidate_frames:
+            frame.append((category, matched))
+        if not identify:
             return
         existing = seen.get((category, matched))
         if existing is not None:
             merge_coverage(existing, coverage)
-            track_identifier(existing)
             return
         if len(identifiers) >= 16:
             return
@@ -324,7 +320,6 @@ def sanitize(
             "ignore_coverage": json.dumps([coverage]),
         }
         seen[category, matched] = identifier
-        track_identifier(identifier)
         if len(value) >= 16:
             identifier["fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
             if category == "credential_format":
@@ -502,10 +497,10 @@ def sanitize(
                 category = credential_category(normalized)
                 if (SENSITIVE.search(normalized) or category is not None) and not metric:
                     first_identifier = len(identifiers)
-                    touched: list[dict[str, str]] = []
-                    identifier_frames.append(touched)
+                    candidates: list[tuple[str, str]] = []
+                    candidate_frames.append(candidates)
                     sanitized_child = walk(child, depth + 1, child_location)
-                    identifier_frames.pop()
+                    candidate_frames.pop()
                     if (category and isinstance(child, str) and child.strip()
                             and not REDACTED_VALUE.fullmatch(child)):
                         authorization_matches = list(AUTHORIZATION.finditer(child))
@@ -520,13 +515,20 @@ def sanitize(
                                         for match in authorization_matches)
                         )
                         if not ambiguous_authorization:
-                            coverage = record_pattern_matches(category, child, 0, len(child))
-                            if sanitized_child == child:
-                                identify_match(category, child, child_location, coverage)
+                            if candidates:
+                                for candidate in candidates:
+                                    coverage = record_pattern_matches(
+                                        category, child, 0, len(child), candidate[1],
+                                    )
+                                    identifier = seen.get(candidate)
+                                    if identifier is not None:
+                                        merge_coverage(identifier, coverage)
+                                counts[category] += len(candidates)
                             else:
-                                for identifier in touched:
-                                    merge_coverage(identifier, coverage)
-                            counts[category] += 1
+                                coverage = record_pattern_matches(category, child, 0, len(child))
+                                if sanitized_child == child:
+                                    identify_match(category, child, child_location, coverage)
+                                counts[category] += 1
                     for identifier in identifiers[first_identifier:]:
                         identifier["context"] = f"{clean_key}: {MARKER}"[:240]
                         identifier["location"] = child_location

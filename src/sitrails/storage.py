@@ -648,7 +648,17 @@ class Store:
                     raise ValueError("An edited rule must retain its ID")
             elif any(rule.id in existing for rule in bundle.rules):
                 raise ValueError("A rule ID already exists; edit it instead of importing it")
-            existing.update({rule.id: rule for rule in bundle.rules})
+            defaults = {
+                str(rule["id"]): {key: value for key, value in rule.items()
+                                  if key not in {"builtin", "version"}}
+                for rule in BUILTIN_RULES
+            }
+            for rule in bundle.rules:
+                definition = rule.model_dump(mode="json", exclude={"detector", "conditions"})
+                if not rule.conditions and definition == defaults.get(rule.id):
+                    existing.pop(rule.id, None)
+                else:
+                    existing[rule.id] = rule
             if replace_ignores:
                 if bundle.rules:
                     raise ValueError("Ignore-list updates must not change detection rules")
@@ -698,6 +708,12 @@ class Store:
             ).fetchone()
             if alert is None:
                 raise KeyError("Alert not found")
+            rule = next((rule for rule in self._alert_rules(db)
+                         if rule.id == alert["rule_id"]), None)
+            if rule is None and alert["rule_id"].startswith("custom-"):
+                raise ValueError(
+                    "This alert's custom rule no longer exists; an ignore cannot be added"
+                )
             event = Event.model_validate(self.event(UUID(alert["event_id"])))
             entry: dict[str, JsonValue] = {
                 "name": ("Ignore " + alert["title"])[:120], "rule_id": alert["rule_id"],
@@ -730,8 +746,6 @@ class Store:
             fields = condition_fields(event, self._threat_payload(db, event))
             if fields is None:
                 raise ValueError("Recorded tool arguments are unavailable for this alert")
-            rule = next((rule for rule in self._alert_rules(db)
-                         if rule.id == alert["rule_id"]), None)
             selected = list(dict.fromkeys(condition.field for condition in rule.conditions)) \
                 if rule and rule.conditions else [
                     "path" if alert["rule_id"] == "sensitive-file-access" and fields["path"]
