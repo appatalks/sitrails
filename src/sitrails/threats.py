@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic import JsonValue
 
@@ -235,8 +235,38 @@ def detect_context_secrets(
 
 
 def rule_version(rule: AlertRule) -> int:
-    content = rule.model_dump_json(exclude={"enabled"}).encode()
+    if rule.detector == "builtin" and not rule.conditions:
+        default = next(item for item in BUILTIN_RULES if item["id"] == rule.id)
+        definition = rule.model_dump(mode="json", exclude={"enabled", "detector", "conditions"})
+        if all(default[key] == value for key, value in definition.items()):
+            return int(str(default["version"]))
+    content = rule.model_dump_json(exclude={"enabled", "detector"}).encode()
     return int(hashlib.sha256(content).hexdigest()[:12], 16)
+
+
+def configured_finding(
+    finding: Finding, event: Event, payload: JsonValue, rules: list[AlertRule],
+) -> Finding | None:
+    rule = next((rule for rule in rules
+                 if rule.id == finding.rule_id and rule.detector == "builtin"), None)
+    if rule is None:
+        return finding
+    if not rule.enabled:
+        return None
+    if rule.conditions:
+        fields = condition_fields(event, payload)
+        if fields is None or not conditions_match(fields, rule.conditions):
+            return None
+    default = next(item for item in BUILTIN_RULES if item["id"] == rule.id)
+    definition = rule.model_dump(mode="json", exclude={"enabled", "detector", "conditions"})
+    if not rule.conditions and all(default[key] == value for key, value in definition.items()):
+        return finding
+    return replace(
+        finding, title=rule.name, category=rule.category,
+        severity=rule.severity if rule.severity != default["severity"] else finding.severity,
+        explanation=rule.description + " " + finding.explanation,
+        rule_version=rule_version(rule),
+    )
 
 
 def condition_fields(event: Event, payload: JsonValue) -> dict[str, str] | None:
@@ -297,7 +327,7 @@ def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> l
         return []
     findings = []
     for rule in rules:
-        if not rule.enabled:
+        if not rule.enabled or rule.detector == "builtin":
             continue
         if conditions_match(fields, rule.conditions):
             findings.append(Finding(

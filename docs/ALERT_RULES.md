@@ -1,4 +1,4 @@
-# Alert filters and custom rules
+# Alert filters and rules
 
 Use this guide to find relevant alerts, create your first detection rule, and
 share rules through JSON import and export. No programming is required for the
@@ -333,6 +333,30 @@ newlines, backticks, and command substitution rather than interpreting them.
 
 ## Ignore lists
 
+### Add an ignore from an alert
+
+Select **Add rule to ignore list** on a finding to open a new, prefilled ignore
+entry. Tool findings use their recorded path or command, scoped to the finding's
+rule. Review the values and scope before selecting **Save ignore entry**.
+Nothing is saved on cancel, and the alert's review status is not changed.
+
+For secret findings, choose the **Flagged value** when multiple candidates are
+available. The entry uses **SHA-256 fingerprint** matching of that exact captured
+value, not its masked display. Only the fingerprint is saved or exported, never
+the original credential. Originals must still be available in the running
+recorder's session cache; historical or expired originals cannot be recovered
+from masked evidence. Long or unavailable tool arguments require a manually
+chosen narrower ignore instead.
+
+Fingerprint ignores continue working after restart and JSON reimport. Matching
+is exact and case sensitive, applies before redaction, and does not exempt other
+values in the same event. They affect newly captured observations; an original
+value cannot be retroactively matched against redacted history. Existing alerts
+and review decisions are retained. Treat fingerprints as potentially sensitive
+comparison data, especially for short or easily guessed values.
+
+### Manage the ignore list
+
 Select the **Ignore lists** heading to collapse or expand the list. Its count
 shows enabled entries and the total. Each text entry shows its editable matched
 text, matching mode, case sensitivity, and input/output scope.
@@ -358,8 +382,11 @@ Changing a draft clears its old preview. Sample text is not saved or exported.
 **Regular expression (advanced)** supports bounded RE2 syntax for variable text.
 Lookarounds, backreferences, and expressions matching empty text are rejected.
 Keep patterns narrow; a broad expression can deliberately cover multiple secrets.
-Patterns are saved locally as plain text. Never enter real credentials; known
-credential formats are rejected, but that is not a guarantee of harmlessness.
+Literal and regular-expression patterns are saved locally as plain text. Never
+enter real credentials in these modes; known credential formats are rejected,
+but that is not a guarantee of harmlessness. **SHA-256 fingerprint** mode accepts
+only a 64-character lowercase hexadecimal digest with case sensitivity enabled.
+Its preview counts distinct matched candidate values, rather than occurrences.
 
 Two editable defaults cover both input/context and output:
 **GitHub CLI empty-token example** and **GitHub
@@ -554,16 +581,30 @@ For stronger coverage, use custom review rules alongside the built-ins.
 2. Choose a JSON rule bundle. Imports are local; Sitrails does not fetch rule URLs.
 3. Review the listed rule names and IDs. This preview is not a successful
    validation or an installation.
-4. Select **Import rules** in the dialog to validate and apply the bundle.
+4. Select **Replace library** to validate and apply the bundle atomically.
 
-Imports add custom rules and ignore entries; they do not replace the existing library. A duplicate
-ID or invalid definition rejects the whole bundle, so you do not get a partial
-import. Edit an existing rule through its pencil button rather than reimporting
-the same ID. Use a new ID only when you intend to add a separate rule.
+JSON import replaces the custom rules, built-in overrides, and ignore list.
+Export first, edit the desired definitions, and import that complete document to
+keep everything else. Existing IDs are updated rather than duplicated. Omitted
+custom rules and ignores are removed; omitted built-in definitions revert to
+their shipped defaults. An omitted or empty `ignores` array clears the ignore
+list. Duplicate IDs within a bundle or any invalid definition reject the entire
+import without changing the saved library. Existing findings and review decisions
+are retained. The API's `PUT /api/alert-rules` performs this replacement;
+`POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-The bundle below contains all three worked examples. Its IDs must be unused in
-your library; if you created the first example already, edit it or omit that
-entry before importing the remaining examples.
+All five built-ins are exported with `"detector": "builtin"` and an initially
+empty `conditions` array. Keep their IDs and detector unchanged. Their name,
+description, category, severity setting, and enabled state can be edited. Optional
+tool conditions narrow built-in matches; all must match available tool arguments.
+They do not replace the specialized built-in detector or configure its internal
+recognizers. Secret-rule severity retains its evidence-dependent tier when its
+default setting is unchanged. Custom rules use `"detector": "conditions"` (also
+the default when omitted) and require at least one condition.
+
+The bundle below replaces the custom library with all three worked examples,
+restores built-in defaults, and clears ignores. To keep existing definitions,
+copy these examples into a full export instead of importing this example alone.
 
 ```json
 {
@@ -609,22 +650,25 @@ entry before importing the remaining examples.
 
 ### Export your library
 
-Select the downward-arrow **Export custom rules** button. The downloaded bundle
-contains your custom definitions and ignore entries, including disabled entries,
-but not built-ins, captured events, review decisions, or suppressions. Export is
-enabled when you have a custom rule or ignore entry. Review definitions for sensitive project information before
-sharing; never put real keys, passwords, or tokens in match values.
+Select the downward-arrow **Export all rules and ignores** button. The downloaded
+bundle contains all five built-ins, custom definitions, and current ignore
+entries, including disabled entries. A fresh library exports five rules and two
+default ignores. Runtime-only `builtin` and `version` fields are omitted so the
+document can be edited and reimported directly. Captured events, review decisions,
+and Trail suppressions are not exported. Review definitions for sensitive project
+information before sharing; never put real keys, passwords, or tokens in match
+values.
 
 ### Limits and IDs
 
 | Item | Limit |
 | --- | --- |
-| Custom library | 100 rules and 100 ignore entries; combined serialized definitions at most 128 KiB |
-| Import file | 128 KiB; up to 100 rules and 100 ignores, with at least one entry |
-| Conditions per rule | 1-10 |
+| Saved library | 100 custom rules and 100 ignore entries; compact definitions and built-in overrides at most 128 KiB; unchanged built-ins do not consume override storage |
+| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, five built-ins, and 100 ignores; empty bundles reset the library |
+| Conditions per rule | 1-10 for custom rules; 0-10 additional filters for built-ins |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |
-| Matched text | 3-200 characters, not blank; plain text or RE2 expression |
+| Matched text | 3-200 characters for literal/RE2; exactly 64 lowercase hex characters for SHA-256 |
 | Rule name / description | 120 / 1,000 characters, not blank |
 
 Custom IDs start with `custom-`, followed by 1-64 lowercase letters, digits, or
@@ -642,9 +686,9 @@ are limited to 120 nonblank characters; condition/value limits are identical.
   findings within one Trail, not every Trail. Find it with Status **Suppressed**
   and select **Unsuppress rule in this Trail** to undo. The previous review status
   is retained underneath suppression.
-- Use the pencil to edit a custom rule, its checkbox to enable or disable it,
-  and its delete button to remove its definition. Built-in definitions are read-only.
-- Saving, importing, editing, or toggling custom rules resets scan progress for
+- Use the pencil to edit any rule and its checkbox to enable or disable it.
+  Custom rules also have a delete button; built-ins can be disabled but not deleted.
+- Saving, importing, editing, or toggling rules resets scan progress for
   historical evaluation. Unchanged findings are deduplicated. Changed definitions
   can produce a new rule revision and additional findings for the same event.
 - Disabling or deleting a rule does not delete or resolve previous findings.

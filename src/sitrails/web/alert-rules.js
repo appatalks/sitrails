@@ -17,6 +17,8 @@ export function createRuleManager({api, node, onChanged}) {
   let rules = [];
   let ignores = [];
   let editingIgnore = null;
+  let candidateAlert = null;
+  let alertCandidates = [];
   let previewGeneration = 0;
   let signature = "";
   let editing = null;
@@ -60,7 +62,7 @@ export function createRuleManager({api, node, onChanged}) {
   }
   function render() {
     $("rules-count").textContent = `${rules.filter((rule) => rule.enabled).length} active / ${rules.length} total`;
-    $("rules-export").disabled = !rules.some((rule) => !rule.builtin) && !ignores.length;
+    $("rules-export").disabled = !rules.length && !ignores.length;
     const list = $("rules-list"); list.replaceChildren();
     for (const rule of rules) {
       const item = node("article", undefined, "rule-item"); item.dataset.ruleId = rule.id;
@@ -75,7 +77,7 @@ export function createRuleManager({api, node, onChanged}) {
       const actions = node("div", undefined, "rule-actions");
       const label = node("label");
       const enabled = node("input"); enabled.type = "checkbox"; enabled.checked = rule.enabled;
-      enabled.disabled = rule.builtin; enabled.setAttribute("aria-label", `Enable ${rule.name}`);
+      enabled.setAttribute("aria-label", `Enable ${rule.name}`);
       enabled.addEventListener("change", async () => {
         enabled.disabled = true;
         try {await writeRule({...cleanRule(rule), enabled: enabled.checked});}
@@ -83,8 +85,8 @@ export function createRuleManager({api, node, onChanged}) {
         finally {enabled.disabled = false;}
       });
       label.append(enabled, node("span", rule.enabled ? "Enabled" : "Disabled")); actions.append(label);
+      actions.append(button("\u270e", `Edit ${rule.name}`, () => openEditor(rule)));
       if (!rule.builtin) {
-        actions.append(button("\u270e", `Edit ${rule.name}`, () => openEditor(rule)));
         actions.append(button("\u00d7", `Delete ${rule.name}`, () => {
           deleting = rule; $("rule-delete-name").textContent = rule.name;
           $("rule-delete-error").hidden = true; $("rule-delete-dialog").showModal();
@@ -101,8 +103,8 @@ export function createRuleManager({api, node, onChanged}) {
       item.append(node("h3", entry.name), node("p", entry.pattern ? `Applies to: ${scope[entry.rule_id]}` : `Ignored finding: ${rule?.name || entry.rule_id}`, "rule-meta"));
       if (entry.pattern) {
         const definition = node("div", undefined, "ignore-pattern-example");
-        definition.append(node("span", "Matched text", "rule-meta"), node("code", entry.pattern.text));
-        definition.append(node("p", `${entry.pattern.mode === "regex" ? "Regular expression" : "Plain text"} / ${entry.pattern.case_sensitive ? "Case sensitive" : "Ignore case"}`));
+        definition.append(node("span", entry.pattern.mode === "sha256" ? "SHA-256 fingerprint" : "Matched text", "rule-meta"), node("code", entry.pattern.text));
+        definition.append(node("p", `${({regex: "Regular expression", literal: "Plain text", sha256: "SHA-256 fingerprint"})[entry.pattern.mode]} / ${entry.pattern.case_sensitive ? "Case sensitive" : "Ignore case"}`));
         item.append(definition);
       }
       const conditions = node("ul", undefined, "rule-conditions");
@@ -184,7 +186,7 @@ export function createRuleManager({api, node, onChanged}) {
       field.addEventListener("change", updateFields); updateFields();
     }
     row.append(button("\u00d7", "Remove condition", () => {
-      if (parent.children.length > 1) row.remove();
+      if (parent.children.length > 1 || prefix === "rule" && editing?.detector === "builtin") row.remove();
       $(`${prefix}-add-condition`).disabled = parent.children.length >= 10;
     }));
     parent.append(row); $(`${prefix}-add-condition`).disabled = parent.children.length >= 10;
@@ -224,25 +226,60 @@ export function createRuleManager({api, node, onChanged}) {
       pattern: text ? {text: $("ignore-pattern-text").value, mode: $("ignore-pattern-mode").value, case_sensitive: $("ignore-pattern-case").checked} : null,
     };
   }
-  function openIgnoreEditor(entry = null) {
-    editingIgnore = entry;
+  function updatePatternMode() {
+    const fingerprint = $("ignore-pattern-mode").value === "sha256";
+    $("ignore-pattern-label").textContent = fingerprint ? "SHA-256 fingerprint" : "Matched text";
+    $("ignore-pattern-case").disabled = fingerprint;
+    if (fingerprint) $("ignore-pattern-case").checked = true;
+    clearPreview();
+  }
+  function openIgnoreEditor(entry = null, draft = false) {
+    candidateAlert = null; alertCandidates = [];
+    $("ignore-candidate-field").hidden = true; $("ignore-candidate").replaceChildren();
+    $("ignore-save").disabled = false;
+    editingIgnore = draft ? null : entry;
     $("ignore-editor-form").reset(); $("ignore-editor-error").hidden = true;
-    $("ignore-editor-title").textContent = entry ? "Edit ignore entry" : "New ignore entry";
+    $("ignore-editor-title").textContent = entry && !draft ? "Edit ignore entry" : "New ignore entry";
     $("ignore-id").value = entry?.id || `ignore-${crypto.randomUUID().slice(0, 8)}`;
-    $("ignore-id").readOnly = Boolean(entry);
+    $("ignore-id").readOnly = Boolean(entry) && !draft;
     $("ignore-name").value = entry?.name || "";
     $("ignore-enabled").checked = entry?.enabled ?? true;
     $("ignore-kind").value = !entry || entry.pattern ? "text" : "arguments";
     $("ignore-pattern-text").value = entry?.pattern?.text || "";
     $("ignore-pattern-mode").value = entry?.pattern?.mode || "literal";
     $("ignore-pattern-case").checked = entry?.pattern?.case_sensitive ?? true;
+    updatePatternMode();
     $("ignore-advanced").open = false;
     updateIgnoreKind(entry?.rule_id || "secret-in-both");
     $("ignore-conditions").replaceChildren();
     for (const condition of entry?.conditions || [{field: "command", operator: "command_prefix", values: []}]) addCondition(condition, "ignore");
     $("ignore-editor-dialog").showModal();
   }
+  function selectCandidate() {
+    const identifier = alertCandidates[Number($("ignore-candidate").value)];
+    if (!identifier || !candidateAlert) return;
+    clearPreview(); $("ignore-pattern-text").value = identifier.ignore_fingerprint;
+    $("ignore-pattern-mode").value = "sha256"; $("ignore-pattern-case").checked = true;
+    updatePatternMode();
+  }
+  async function addAlertIgnore(alert) {
+    const draft = await api(`/api/alerts/${alert.alert_id}/ignore-draft`, {method: "POST"});
+    openIgnoreEditor(draft.entry, true);
+    candidateAlert = alert; alertCandidates = draft.candidates;
+    if (alertCandidates.length) {
+      $("ignore-candidate-field").hidden = alertCandidates.length < 2;
+      $("ignore-candidate").replaceChildren(...alertCandidates.map((identifier, index) => new Option(`${identifier.mask} / ${identifier.provider}`, String(index))));
+      selectCandidate();
+    }
+  }
+  $("ignore-candidate").addEventListener("change", selectCandidate);
+  $("ignore-editor-dialog").addEventListener("close", () => {
+    if (candidateAlert) $("ignore-editor-form").reset();
+    candidateAlert = null; alertCandidates = [];
+    $("ignore-candidate").replaceChildren(); $("ignore-candidate-field").hidden = true;
+  });
   $("ignore-kind").addEventListener("change", () => updateIgnoreKind());
+  $("ignore-pattern-mode").addEventListener("change", updatePatternMode);
   for (const id of ["ignore-pattern-text", "ignore-pattern-mode", "ignore-pattern-case", "ignore-test-text", "ignore-rule", "ignore-enabled"]) $(id).addEventListener("input", clearPreview);
   $("ignore-test").addEventListener("click", async () => {
     clearPreview();
@@ -283,7 +320,8 @@ export function createRuleManager({api, node, onChanged}) {
     $("rule-category").value = rule?.category || "execution";
     $("rule-enabled").checked = rule?.enabled ?? true;
     $("rule-conditions").replaceChildren();
-    for (const condition of rule?.conditions || [undefined]) addCondition(condition);
+    for (const condition of rule?.conditions ?? [undefined]) addCondition(condition);
+    $("rule-add-condition").disabled = $("rule-conditions").children.length >= 10;
     $("rule-editor-dialog").showModal();
   }
   $("rule-new").addEventListener("click", () => openEditor());
@@ -293,7 +331,7 @@ export function createRuleManager({api, node, onChanged}) {
     event.preventDefault(); $("rule-save").disabled = true; $("rule-editor-error").hidden = true;
     try {
       const conditions = readConditions("rule");
-      const rule = {id: $("rule-id").value, name: $("rule-name").value.trim(), description: $("rule-description").value.trim(), severity: $("rule-severity").value, category: $("rule-category").value, enabled: $("rule-enabled").checked, conditions};
+      const rule = {id: $("rule-id").value, name: $("rule-name").value.trim(), description: $("rule-description").value.trim(), severity: $("rule-severity").value, category: $("rule-category").value, enabled: $("rule-enabled").checked, detector: editing?.detector || "conditions", conditions};
       await api(editing ? `/api/alert-rules/${editing.id}` : "/api/alert-rules", {method: editing ? "PUT" : "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({schema_version: 1, rules: [rule]})});
       $("rule-editor-dialog").close(); await onChanged();
     } catch (failure) {showError("rule-editor-error", failure);}
@@ -311,9 +349,9 @@ export function createRuleManager({api, node, onChanged}) {
     const file = $("rule-import-file").files[0];
     if (!file) return;
     try {
-      if (file.size > 131072) throw new Error("Rule imports are limited to 128 KiB.");
+      if (file.size > 1048576) throw new Error("Rule imports are limited to 1 MiB.");
       const bundle = JSON.parse(await file.text());
-      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 100 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100)) || (!bundle.rules.length && !bundle.ignores?.length)) throw new Error("Expected a version 1 bundle with up to 100 rules and 100 ignore entries.");
+      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 105 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100))) throw new Error("Expected a version 1 bundle with up to 100 custom rules, 5 built-ins, and 100 ignore entries.");
       $("rule-import-preview").append(node("p", `${bundle.rules.length} rules ready for validation`));
       for (const rule of bundle.rules) $("rule-import-preview").append(node("p", `${rule.name || "Unnamed"} / ${rule.id || "Missing ID"}`));
       for (const entry of bundle.ignores || []) $("rule-import-preview").append(node("p", `Ignore: ${entry.name || "Unnamed"} / ${entry.rule_id || "Missing rule"}`));
@@ -324,13 +362,13 @@ export function createRuleManager({api, node, onChanged}) {
     if (!pendingImport) return;
     $("rule-import-confirm").disabled = true;
     try {
-      await api("/api/alert-rules", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(pendingImport)});
+      await api("/api/alert-rules", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify(pendingImport)});
       $("rule-import-dialog").close(); await onChanged();
     } catch (failure) {showError("rule-import-error", failure);}
     finally {$("rule-import-confirm").disabled = false;}
   });
   $("rules-export").addEventListener("click", () => {
-    const bundle = {schema_version: 1, rules: rules.filter((rule) => !rule.builtin).map(cleanRule), ignores};
+    const bundle = {schema_version: 1, rules: rules.map(cleanRule), ignores};
     const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], {type: "application/json"}));
     const link = node("a"); link.href = url; link.download = "sitrails-alert-rules.json";
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -347,5 +385,5 @@ export function createRuleManager({api, node, onChanged}) {
     $("alerts-section").dataset.view = view;
     for (const name of ["findings", "rules"]) $(`alerts-view-${name}`).setAttribute("aria-selected", String(name === view));
   });
-  return {refresh};
+  return {refresh, addAlertIgnore};
 }
