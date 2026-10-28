@@ -247,6 +247,76 @@ def test_review_assignment_placeholders_preserve_punctuation(original):
     assert not clean.identifiers
 
 
+@pytest.mark.parametrize("original", [
+    r'token=[REDACTED]\"', r'token=[REDACTED]\\\"',
+    r"token=[REDACTED]\'", r'api-key: [REDACTED]\"}',
+    r'password=\"[REDACTED]\"',
+    "token=ghp_...[REDACTED]...6789",
+    r'token=ghp_...[REDACTED]...6789\"',
+])
+def test_masked_diagnostic_values_do_not_create_secret_candidates(original):
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    "[REDACTED]synthetic-secret", "synthetic-secret[REDACTED]",
+    "ghp_...[REDACTED]...6789synthetic-secret", r'[REDACTED]\"synthetic-secret',
+    "[REDACTED]')=='route/path'",
+])
+def test_mask_marker_does_not_exempt_other_credential_text(value):
+    clean = sanitize(f"token={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    "token=[REDACTED]\nnext_line()",
+    "assert normalize('https://example.invalid/?token=[REDACTED]')=='route/path'\n",
+    "token=[REDACTED]\n]",
+])
+@pytest.mark.parametrize("layers", [1, 2])
+def test_json_quoted_masked_diagnostics_do_not_alert(text, layers):
+    original = text
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert clean.value == original
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+def test_json_quoted_diagnostics_preserve_neighboring_credentials(layers):
+    secret = "ghp_syntheticQuotedDiagnostic123456789"
+    original = f"token=[REDACTED]\npassword={secret}"
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert secret not in str(clean.value)
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    '"token=synthetic-secret', '"token=synthetic-secret" trailing',
+    r'"token=synthetic\qsecret"',
+])
+def test_invalid_json_diagnostics_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_json_escaped_assignment_name_still_alerts():
+    original = r'"\u0070assword=synthetic-secret"'
+    clean = sanitize(original, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+    assert "synthetic-secret" not in str(clean.value)
+
+
 @pytest.mark.parametrize("original,secret", [
     ('password=")"', ")"), ("password=')'", ")"), ("password=)))", ")))"),
     ('password="synthetic-unclosed', '"synthetic-unclosed'),

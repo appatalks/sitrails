@@ -84,6 +84,19 @@ concatenation, adjacent string literals, or a tuple.
 A real credential with exactly that shape would also be missed by this heuristic.
 Other credential signals in the same event remain eligible for alerts.
 
+Already-redacted diagnostic values also include `[REDACTED]` followed only by
+closing punctuation or escaped quote delimiters, and the canonical four-character
+prefix/suffix preview `ghp_...[REDACTED]...6789`. Reading these masked representations
+back through a capture source does not create new credential evidence. Additional
+substantive text before or after a marker remains eligible, as do neighboring
+credentials. Complete JSON-encoded strings are decoded with the existing JSON
+parser before inspection and re-encoded afterward, so escaped newlines and quotes
+are not mistaken for credential material. Malformed or partial JSON still uses
+the conservative text scanner, and the existing nesting limit applies.
+This is a narrow representation check, not an exemption for test
+files, documentation, diagnostic commands, or whole conversations. Literal
+synthetic credentials can still alert. Existing findings are not removed.
+
 **Captured candidates** and **Secret context** omit candidates excluded by current
 text-ignore rules. **Alert candidate** means the candidate is not
 excluded by current text-ignore rules. **Ignored by text rule** means every

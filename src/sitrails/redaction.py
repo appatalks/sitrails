@@ -24,7 +24,10 @@ from sitrails.models import IgnoreTextPattern
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 MARKER = "[REDACTED]"
-REDACTED_VALUE = re.compile(r"\[REDACTED\][\s)\]}.,:;!?`>\"']*")
+REDACTED_VALUE = re.compile(
+    r"(?:\[REDACTED\]|[A-Za-z0-9_-]{4}\.\.\.\[REDACTED\]\.\.\.[A-Za-z0-9_-]{4})"
+    r'''(?:[\s)\]}.,:;!?`>"']|\\+["'])*''',
+)
 EMPTY_CODE_VALUE = re.compile(r"[\"'][)\]}.,;]+")
 SENSITIVE = re.compile(
     r"(?:^|_)(?:authorization|password|passwd|secret|api_?key|access_?token|"
@@ -666,7 +669,7 @@ def sanitize(
                 return [walk(child, depth + 1, f"{location}[{index}]")
                     for index, child in enumerate(item)]
         if isinstance(item, str):
-            if item.lstrip().startswith(("{", "[")):
+            if item.lstrip().startswith(("{", "[", '"')):
                 try:
                     nested = parse_json(item)
                 except (ValueError, RecursionError):

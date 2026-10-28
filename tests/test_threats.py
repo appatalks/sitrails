@@ -2306,6 +2306,47 @@ def test_masked_assignment_is_not_retained_in_threat_only_mode(tmp_path):
     assert store.trails()["total"] == 0
 
 
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("layers", [0, 1, 2])
+@pytest.mark.parametrize("text", [
+    r'token=[REDACTED]\"', r'api-key: [REDACTED]\\\"',
+    "token=ghp_...[REDACTED]...6789",
+])
+def test_masked_diagnostic_recording_preserves_neighbors(
+    tmp_path, kind, retain_audit, layers, text,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    rendered = text
+    for _ in range(layers):
+        rendered = json.dumps(rendered)
+    store.append(tool_event(kind), {"content": rendered})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    secret = "ghp_syntheticDiagnosticNeighbor123456789"
+    rendered = text + f" password={secret}"
+    for _ in range(layers):
+        rendered = json.dumps(rendered)
+    recorded = store.append(tool_event(kind), {"content": rendered})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert recorded.redactions["credential_format"] == 1
+    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("field", ["password", "api_key", "AccountKey"])
+@pytest.mark.parametrize("value", [r'[REDACTED]\"', "ghp_...[REDACTED]...6789"])
+def test_structured_masked_diagnostics_do_not_alert(tmp_path, field, value):
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event("model.request"), {field: value})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.objects.get(recorded.payload_ref) == {field: "[REDACTED]"}
+
+
 @pytest.mark.parametrize("kind", [
     "user.message", "model.request", "model.response", "tool.completed",
 ])
