@@ -152,6 +152,109 @@ def test_contextual_secret_redaction_preserves_safe_context(template, category):
     assert not again.identifiers
 
 
+def test_aws_signed_url_redacts_capability_parameters(aws_signed_url):
+    access_id = aws_signed_url["access_id"]
+    signature = aws_signed_url["signature"]
+    session = aws_signed_url["session"]
+    original = aws_signed_url["url"]
+    clean = sanitize(original, identify=True)
+    assert access_id not in str(clean.value)
+    assert signature not in str(clean.value)
+    assert session not in str(clean.value)
+    assert "X-Amz-Date=20260930T153305Z" in str(clean.value)
+    assert clean.counts.get("aws_signed_url") == 1
+    assert not clean.counts.get("credential_format")
+    assert len(clean.identifiers) == 1
+    assert clean.identifiers[0]["provider"] == "AWS SigV4 signed URL (not validated)"
+    assert signature not in json.dumps(clean.identifiers)
+    again = sanitize(clean.value, identify=True)
+    assert again.value == clean.value
+    assert not again.counts and not again.identifiers
+
+
+@pytest.mark.parametrize("variant", ["duplicate", "malformed", "missing", "fragment"])
+def test_aws_signed_url_ambiguous_values_are_still_redacted(aws_signed_url, variant):
+    original = aws_signed_url["url"]
+    if variant == "duplicate":
+        original += "&X-Amz-Credential=" + aws_signed_url["access_id"]
+    elif variant == "malformed":
+        original = original.replace("AWS4-HMAC-SHA256", "unsupported-algorithm")
+    elif variant == "missing":
+        original = original.replace("X-Amz-Expires=3600&", "")
+    else:
+        original = original.split("?", 1)[1]
+        original = "?" + original
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    for key in ("signature", "session", "access_id"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+
+
+@pytest.mark.parametrize("field,category", [
+    ("X-Amz-Signature", "aws_signature"), ("X-Amz-Security-Token", "aws_session_token"),
+])
+def test_aws_signing_structured_fields_are_masked(field, category):
+    secret = "SyntheticSigningMaterial0123456789"
+    clean = sanitize({field: secret}, identify=True)
+    assert clean.value == {field: "[REDACTED]"}
+    assert clean.counts[category] == 1
+    assert secret not in json.dumps(clean.identifiers)
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_aws_signed_url_keeps_neighboring_credentials(aws_signed_url, encoded):
+    other = "ghp_syntheticSignedUrlNeighbor123456789"
+    original = aws_signed_url["url"] + "&unrelated=" + other
+    if encoded:
+        original = json.dumps(original.replace("X-Amz-Signature", "%58-Amz-Signature"))
+    clean = sanitize(original, identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert clean.counts["aws_signed_url"] == 1
+    assert other not in json.dumps(clean.value)
+    assert other not in json.dumps(clean.identifiers)
+
+
+def test_aws_session_with_other_recognized_key_is_not_downgraded(aws_signed_url):
+    other = "ghp_syntheticSessionLiteral123456789"
+    original = aws_signed_url["url"].replace(aws_signed_url["session"], other)
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts["credential_format"] >= 2
+    assert other not in json.dumps(clean.value)
+
+
+def test_candidate_context_maps_across_redaction_passes(aws_signed_url):
+    original = "first-label password=synthetic-local-password\n" + "safe context\n" * 40
+    original += "second-label " + aws_signed_url["url"] + "\n" + "safe context\n" * 40
+    original += "third-label token=ghp_syntheticContextThird123456789"
+    clean = sanitize(original, identify=True)
+    contexts = {item["provider"]: item["context"] for item in clean.identifiers}
+    assert "first-label" in contexts["Possible secret assignment (provider unknown)"]
+    signed_context = contexts["AWS SigV4 signed URL (not validated)"]
+    assert "X-Amz-Credential=[REDACTED]" in signed_context
+    assert "X-Amz-Date=20260930T153305Z" in signed_context
+    assert "third-label" in contexts["GitHub personal access token"]
+    assert all(len(context) <= 240 for context in contexts.values())
+    for secret in ("synthetic-local-password", "ghp_syntheticContextThird123456789",
+                   aws_signed_url["signature"], aws_signed_url["session"]):
+        assert secret not in json.dumps(clean.identifiers)
+
+
+def test_candidate_context_tracks_its_own_redaction():
+    original = "first-secret password=synthetic-first\n" + "safe context\n" * 40
+    original += "second-secret token=synthetic-second"
+    clean = sanitize(original, identify=True)
+    assert len(clean.identifiers) == 2
+    assert "first-secret" in clean.identifiers[0]["context"]
+    assert "second-secret" in clean.identifiers[1]["context"]
+    assert clean.identifiers[0]["context"] != clean.identifiers[1]["context"]
+    assert "synthetic-first" not in json.dumps(clean.identifiers)
+    assert "synthetic-second" not in json.dumps(clean.identifiers)
+
+
 @pytest.mark.parametrize("value", [
     "AbCd0123" * 10 + "ABCD==",
     "https://fixture.blob.core.windows.net/c?sv=2023-11-03&sp=r",

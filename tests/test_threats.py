@@ -148,6 +148,10 @@ def test_custom_detection_rule_rejects_secret_pattern_conditions():
     ("literal", "token: documentation", "token: documentation"),
     ("regex", r"token: example-[0-9]+", "token: example-123"),
     ("literal", "token: caf\u00e9", "token: caf\u00e9"),
+    ("literal", "documentation", "token: documentation"),
+    ("regex", r"example-[0-9]+", "token: example-123"),
+    ("literal", "synthetic spaced value", 'password="synthetic spaced value"'),
+    ("literal", "synthetic spaced value", r'password=\"synthetic spaced value\"'),
 ])
 def test_text_patterns_cover_individual_redactions_not_neighboring_credentials(mode, text, ignored):
     from sitrails.models import IgnoreTextPattern
@@ -173,6 +177,116 @@ def test_text_patterns_cover_individual_redactions_not_neighboring_credentials(m
     assert detect_context_secrets(event, mixed.counts, [entry, entry.model_copy(update={
         "pattern": overlapping,
     })])
+
+
+@pytest.mark.parametrize("mode", ["literal", "regex", "sha256"])
+@pytest.mark.parametrize("template", [
+    "Token: {secret}", 'password="{secret}"', r'password=\"{secret}\"',
+    "`password={secret}`", "AccountKey='{secret}';AccountName=example",
+    "SharedAccessKey={secret}", "AZURE_OPENAI_API_KEY={secret}",
+    "https://example.invalid/?sig={secret}&sv=1",
+])
+def test_value_only_ignores_cover_contextual_assignments(mode, template):
+    from sitrails.models import IgnoreTextPattern
+    from sitrails.redaction import pattern_signature, sanitize
+    from sitrails.threats import candidate_ignore_status
+
+    secret = "synthetic-assignment-value-123456789"
+    pattern = IgnoreTextPattern(
+        text=hashlib.sha256(secret.encode()).hexdigest() if mode == "sha256" else secret,
+        mode=mode,
+    )
+    entry = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule(
+        conditions=[], pattern=pattern.model_dump(mode="json"),
+    )]}).ignores[0]
+    clean = sanitize(template.format(secret=secret), identify=True, ignore_patterns=[pattern])
+    event = tool_event("tool.completed")
+    assert not detect_context_secrets(event, clean.counts, [entry])
+    assert clean.identifiers
+    active = {pattern_signature(pattern)}
+    assert all(candidate_ignore_status(item["ignore_coverage"], active) == "ignored"
+               for item in clean.identifiers)
+
+    neighbor = "ghp_syntheticIgnoredNeighbor123456789"
+    mixed = sanitize(f"password={neighbor} " + template.format(secret=secret),
+                     identify=True, ignore_patterns=[pattern])
+    assert detect_context_secrets(event, mixed.counts, [entry])
+    statuses = {item.get("fingerprint"): candidate_ignore_status(item["ignore_coverage"], active)
+                for item in mixed.identifiers}
+    assert statuses[hashlib.sha256(secret.encode()).hexdigest()] == "ignored"
+    assert statuses[hashlib.sha256(neighbor.encode()).hexdigest()] == "not_ignored"
+    assert secret not in json.dumps(clean.value)
+    assert neighbor not in json.dumps(mixed.value)
+
+
+@pytest.mark.parametrize("text", ["Token:", "synthetic", "VALUE-123456789"])
+def test_partial_or_field_name_ignore_does_not_cover_assignment(text):
+    from sitrails.models import IgnoreTextPattern
+    from sitrails.redaction import sanitize
+
+    pattern = IgnoreTextPattern(text=text)
+    entry = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule(
+        conditions=[], pattern=pattern.model_dump(mode="json"),
+    )]}).ignores[0]
+    clean = sanitize("Token: synthetic-assignment-value-123456789", ignore_patterns=[pattern])
+    assert detect_context_secrets(tool_event("tool.completed"), clean.counts, [entry])
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("scope,kind", [
+    ("secret-in-context", "model.request"), ("secret-in-output", "tool.completed"),
+])
+def test_masked_cli_value_ignore_records_correct_candidate_status(
+    tmp_path, retain_audit, scope, kind,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    value = "gho_" + "*" * 36
+    entry = ignore_rule(rule_id=scope, conditions=[], pattern={"text": value})
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
+                           replace_ignores=True)
+    text = "diagnostic " * 420 + f"Token: {value}\nToken scopes: repo"
+    store.append(tool_event(kind), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    retained = store.append(tool_event(kind), {"content": text + " password=synthetic-neighbor"})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    identifiers = store.event_payload(retained.event_id)["context_identifiers"]
+    assert [item["ignore_status"] for item in identifiers] == ["ignored", "not_ignored"]
+    before = store.event(retained.event_id)
+    store.review_alert(UUID(report["items"][0]["alert_id"]), "resolved")
+    disabled = {**entry, "enabled": False}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [disabled]}),
+                           replace_ignores=True)
+    store.scan_threats()
+    assert store.event(retained.event_id) == before
+    assert all(item["ignore_status"] == "not_ignored" for item in store.event_payload(
+        retained.event_id,
+    )["context_identifiers"])
+    assert store.threat_alerts(AlertQuery(status="resolved"))["total"] == 1
+
+
+async def test_value_only_pattern_preview_keeps_neighboring_signal(client):
+    http, app = client
+    before = app.state.store.alert_rules()
+    entry = ignore_rule(conditions=[], pattern={"text": "synthetic-example"})
+    response = await http.post("/api/alert-pattern-preview", json={
+        "entry": entry, "sample": 'password="synthetic-example" token=synthetic-neighbor',
+    })
+    assert response.status_code == 200
+    preview = response.json()
+    assert preview["match_count"] == 1
+    assert preview["ignored_signals"] == 1
+    assert preview["remaining_signals"] == 1
+    assert preview["would_alert"]
+    assert "synthetic-example" not in preview["redacted"]
+    assert "synthetic-neighbor" not in preview["redacted"]
+    assert app.state.store.alert_rules() == before
+    assert app.state.store.trails()["total"] == 0
 
 
 async def test_text_pattern_preview_is_bounded_redacted_and_does_not_persist(client):
@@ -976,12 +1090,14 @@ def test_fingerprint_ignore_is_exact_scoped_and_keeps_redaction(
 
 @pytest.mark.parametrize("field", ["authorization", "api_key"])
 @pytest.mark.parametrize("neighbor", [False, True])
-def test_fingerprint_ignore_covers_structured_authorization_values(tmp_path, field, neighbor):
+@pytest.mark.parametrize("mode", ["literal", "sha256"])
+def test_value_ignore_covers_structured_authorization_values(tmp_path, field, neighbor, mode):
     store = Store(tmp_path / "data")
     secret = "sk-syntheticStructuredHeaderIgnore123456789"
     other = "sk-syntheticStructuredHeaderNeighbor1234567"
     entry = ignore_rule(rule_id="secret-in-both", conditions=[], pattern={
-        "text": hashlib.sha256(secret.encode()).hexdigest(), "mode": "sha256",
+        "text": hashlib.sha256(secret.encode()).hexdigest() if mode == "sha256" else secret,
+        "mode": mode,
     })
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
                            replace_ignores=True)
@@ -999,6 +1115,27 @@ def test_fingerprint_ignore_covers_structured_authorization_values(tmp_path, fie
         assert remaining["ignore_status"] == "not_ignored"
     assert secret not in json.dumps(store.objects.get(event.payload_ref))
     assert other not in json.dumps(store.objects.get(event.payload_ref))
+
+
+@pytest.mark.parametrize("header", [
+    "Bearer {secret}, Bearer {secret}",
+    "Bearer {secret} unexpected-text",
+])
+def test_header_coverage_keeps_uncovered_occurrences_and_text(tmp_path, header):
+    store = Store(tmp_path / "data")
+    secret = "sk-syntheticRepeatedHeaderIgnore123456789"
+    text = "Bearer " + secret + "," if "," in header else secret
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[], pattern={"text": text}),
+    ]}), replace_ignores=True)
+    event = store.append(tool_event("model.request"), {
+        "authorization": header.format(secret=secret),
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert store.event_payload(event.event_id)["context_identifiers"][0][
+        "ignore_status"
+    ] == "not_ignored"
 
 
 async def test_fingerprint_pattern_preview_and_validation(client):
@@ -2176,6 +2313,82 @@ def test_secret_context_alert_browser(settings, request, width, kind):
                 expect(page.locator(".alert-explanation")).to_have_text(verbose_explanation)
             finally:
                 browser.close()
+
+
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("date", ["20260930", "20990930"])
+def test_aws_signed_url_is_contextual_and_never_ignored_by_expiry(
+    tmp_path, kind, retain_audit, date, aws_signed_url,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    access_id = aws_signed_url["access_id"]
+    signature = aws_signed_url["signature"]
+    url = aws_signed_url["url"].replace("20260930", date)
+    event = store.append(tool_event(kind), {"content": url})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    finding = report["items"][0]
+    assert finding["severity"] == "medium" and finding["confidence"] == "medium"
+    assert "AWS SigV4 signed URL" in finding["explanation"]
+    assert "no URL is fetched" in finding["explanation"]
+    descriptor = store.event_payload(event.event_id)
+    assert descriptor["context_identifiers"][0]["provider"] == (
+        "AWS SigV4 signed URL (not validated)"
+    )
+    for sensitive in (access_id, signature):
+        assert sensitive not in json.dumps(store.objects.get(event.payload_ref))
+        assert sensitive not in json.dumps(descriptor)
+
+
+@pytest.mark.parametrize("mode,target", [
+    ("sha256", "url"), ("literal", "access_id"), ("sha256", "access_id"),
+    ("literal", "signature"), ("sha256", "signature"),
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_aws_signed_url_ignore_requires_complete_capability(
+    tmp_path, mode, target, retain_audit, aws_signed_url,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    value = aws_signed_url[target]
+    pattern = {"mode": mode, "text": (
+        hashlib.sha256(value.encode()).hexdigest() if mode == "sha256" else value
+    )}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[], pattern=pattern),
+    ]}), replace_ignores=True)
+    event = store.append(tool_event("model.request"), {"content": aws_signed_url["url"]})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == int(target != "url")
+    other = "ghp_syntheticSignedIgnoreNeighbor123456789"
+    retained = store.append(tool_event("model.request"), {
+        "content": aws_signed_url["url"] + " password=" + other,
+    })
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1 + int(target != "url")
+    finding = next(item for item in report["items"] if item["event_id"] == str(retained.event_id))
+    assert finding["severity"] == "high"
+    identifiers = store.event_payload(retained.event_id)["context_identifiers"]
+    signed = next(item for item in identifiers if item["provider"].startswith("AWS SigV4"))
+    assert signed["ignore_status"] == ("ignored" if target == "url" else "not_ignored")
+    for sensitive in (other, aws_signed_url["signature"], aws_signed_url["session"]):
+        assert sensitive not in json.dumps(identifiers)
+    assert event.redactions.get("aws_signed_url") == 1
+
+
+def test_aws_signed_url_ambiguous_query_keeps_high_format_alert(tmp_path, aws_signed_url):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("tool.completed"), {
+        "content": aws_signed_url["url"] + "&X-Amz-Credential=" + aws_signed_url["access_id"],
+    })
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["severity"] == "high"
 
 
 @pytest.mark.parametrize("field,secret", [

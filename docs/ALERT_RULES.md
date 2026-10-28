@@ -213,6 +213,40 @@ findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.
 
+### AWS signing material
+
+Complete HTTP(S) AWS SigV4 query URLs are classified as **AWS SigV4 signed URL
+(not validated)** rather than treating their access key ID alone as a secret key.
+Recognition requires the supported algorithm, a key-ID credential scope, date,
+expiry parameter, and a 64-character hexadecimal signature, without duplicate query
+parameters. Classification is bounded to 64 KiB URLs and 100 query fields.
+Ambiguous or unsupported URLs keep the conservative format-detection behavior.
+
+For supported URLs, the credential scope, signature, and optional session token
+are masked together. The resulting finding is medium severity/confidence unless
+other strong credential evidence is present. Separate AWS signature/session-token
+query fragments and structured fields are also masked and remain alertable.
+Standalone AWS-shaped key IDs retain their existing format-based detection.
+Signing material can authorize access even though an access key ID alone cannot;
+this distinction does not establish whether a URL is valid or safe.
+
+No URL is fetched, and issuer, permissions, signature validity, and expiry are not
+verified. Past-looking timestamps do not suppress a finding. Signed-URL fingerprints
+cover the complete original URL, not just its key ID. A value ignore must cover
+that complete capability; ignoring only its key ID or signature does not suppress it.
+Use SHA-256 mode for complete URLs exceeding the 200-character text-pattern limit.
+Neighboring credentials remain independently eligible for alerts.
+
+New candidate excerpts are centered on each candidate's own occurrence, after all
+redactions are applied, rather than reusing the first redaction's excerpt. Sensitive
+structured fields still show only a masked field label. Repeated candidates retain
+their per-occurrence ignore attribution and the first available local context.
+
+These changes apply to new captures. Historical evidence and review decisions are
+not rewritten, and old receipts cannot reconstruct missing URL context or erase
+previously retained signature fragments. Protect existing evidence and exports;
+upgrading alone does not sanitize historical data.
+
 ## Secret patterns in recorded output
 
 The built-in **Secret pattern in recorded output** rule creates a **High** or **Medium** severity
@@ -397,6 +431,21 @@ values in the same event. They affect newly captured observations; an original
 value cannot be retroactively matched against redacted history. Existing alerts
 and review decisions are retained. Treat fingerprints as potentially sensitive
 comparison data, especially for short or easily guessed values.
+
+For assignments such as `Token: example-value` or `password="example-value"`,
+an ignore matching the complete captured value does not need the field name,
+separator, or surrounding quote delimiters. Full-assignment patterns still work.
+Partial-value or field-name-only matches do not suppress a candidate. The same
+value-span matching applies to contextual key assignments and signature parameters.
+Structured fields containing only supported authorization headers preserve each
+credential occurrence's ignore coverage; a neighboring credential, uncovered repeat,
+or unexpected extra field text remains eligible for alerts. Other sensitive-field
+strings continue to require conservative coverage of the field value.
+
+These corrections apply to new captures. Older findings without matching
+capture-time coverage remain historical evidence and may still show **Alert
+candidate**; the corrected matcher cannot reconstruct erased originals or alter
+past review decisions.
 
 ### Manage the ignore list
 

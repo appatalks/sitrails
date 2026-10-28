@@ -16,6 +16,18 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture
+def aws_signed_url():
+    access_id = "AKIA" + "EXAMPLE1" * 2
+    signature = "a1" * 32
+    session = "SyntheticSession0123456789%2Ftoken"
+    url = ("https://bucket.example.invalid/object?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+           f"&X-Amz-Credential={access_id}%2F20260930%2Fus-east-1%2Fs3%2Faws4_request"
+           "&X-Amz-Date=20260930T153305Z&X-Amz-Expires=3600"
+           f"&X-Amz-Signature={signature}&X-Amz-Security-Token={session}")
+    return {"url": url, "access_id": access_id, "signature": signature, "session": session}
+
+
+@pytest.fixture
 def settings(tmp_path):
     return Settings(
         home=tmp_path / "data",
