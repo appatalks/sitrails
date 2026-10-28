@@ -4,8 +4,10 @@ import ast
 import base64
 import binascii
 import hashlib
+import io
 import json
 import re
+import tokenize
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -133,16 +135,92 @@ def credential_category(normalized: str) -> str | None:
     return None
 
 
-def assignment_expression(match: re.Match[str]) -> bool:
-    value = match.group("value")
+def assignment_rhs(match: re.Match[str]) -> str | None:
+    source = match.string
+    start = match.start("value")
+    if start > 4096:
+        return None
+    context_start = 0
+    end = len(source)
+    for quoted in QUOTED_TEXT.finditer(source, 0, min(len(source), start + 4097)):
+        if quoted.start() > match.start():
+            break
+        if quoted.start() < match.start() < quoted.end() - 1:
+            context_start = quoted.start() + 1
+            end = quoted.end() - 1
+            break
+    pairs = {")": "(", "]": "[", "}": "{"}
+    enclosing: list[str] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source[context_start:start]).readline):
+            if token.type == tokenize.OP:
+                if token.string in "([{":
+                    enclosing.append(token.string)
+                elif token.string in pairs:
+                    if not enclosing or enclosing.pop() != pairs[token.string]:
+                        return None
+            elif token.type == tokenize.ERRORTOKEN and not token.string.isspace():
+                return None
+    except tokenize.TokenError as exc:
+        if not enclosing or exc.args[0] not in {
+            "EOF in multi-line statement", "unexpected EOF in multi-line statement",
+        }:
+            return None
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+    value = source[start:min(end, start + 4097)]
+    lines = value.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    nested: list[str] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(value).readline):
+            position = offsets[min(token.start[0] - 1, len(lines))] + token.start[1]
+            if token.type == tokenize.ERRORTOKEN and not token.string.isspace():
+                return None
+            if token.type == tokenize.COMMENT:
+                if position == 0 or not value[position - 1].isspace():
+                    return None
+                if not nested:
+                    return value[:position].rstrip()
+            if token.type == tokenize.OP:
+                if token.string in "([{":
+                    nested.append(token.string)
+                elif token.string in pairs:
+                    if not nested:
+                        if enclosing and enclosing[-1] == pairs[token.string]:
+                            return value[:position].rstrip()
+                        return None
+                    if nested.pop() != pairs[token.string]:
+                        return None
+                elif not nested and token.string == ",":
+                    return None
+                elif not nested and token.string == ";":
+                    return value[:position].rstrip()
+            if not nested:
+                if token.type in {tokenize.NEWLINE, tokenize.NL} and not enclosing:
+                    return value[:position].rstrip() if position <= 4096 else None
+                if token.type == tokenize.NAME and position and re.match(
+                    r"[A-Za-z_][\w.-]*[ \t]*[:=]", value[position:],
+                ):
+                    return value[:position].rstrip()
+            if token.type == tokenize.ENDMARKER:
+                return value.rstrip() if len(value) <= 4096 else None
+    except (tokenize.TokenError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return None
+
+
+def assignment_expression(value: str | None) -> bool:
+    if value is None or "#" in value:
+        return False
     if len(value) > 4096 or not any(character in value for character in "([."):
         return False
-    boundary = re.compile(r'''[ \t]*(?:$|[\r\n;)\]}'"`#]|[A-Za-z_][\w.-]*[ \t]*[:=])''')
-    if boundary.match(match.string, match.end()) is None:
-        return False
     try:
-        expression = ast.parse(value, mode="eval").body
-    except (SyntaxError, ValueError, RecursionError):
+        expression = ast.parse("(" + value + ")", mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     if sum(1 for _ in ast.walk(expression)) > 128:
         return False
@@ -498,10 +576,12 @@ def sanitize(
                     if shell_example:
                         counts["github_cli_example"] += 1
                         record_match("github_cli_example", match.start(), matched_end)
-                    masked_value = re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
+                    complete_value = assignment_rhs(match)
+                    masked_value = (re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
+                                    and complete_value == match.group("value"))
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example and not masked_value
-                            and not assignment_expression(match)):
+                            and not assignment_expression(complete_value)):
                         counts["verified_secret_assignment"] += 1
                         coverage = record_match(
                             "verified_secret_assignment", match.start(), matched_end, assigned,

@@ -2347,6 +2347,47 @@ def test_literal_credentials_inside_expressions_still_alert(tmp_path, payload):
     assert store.threat_alerts(AlertQuery())["total"] == 1
 
 
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("text", [
+    "password=Synthetic.Pass#2024!",
+    "token=client.get_token()#synthetic-literal",
+    'password=client.get_token() "synthetic-literal-password"',
+    'connect(password=client.get_token()\n    or "synthetic-fallback")',
+    'password="abcd********" + "synthetic-cleartext"',
+    'password="abcd********" "synthetic-cleartext"',
+    'password="abcd********", "synthetic-cleartext"',
+    "password=" + "(" * 120 + "~" * 3000 + "config.password" + ")" * 120,
+])
+def test_review_assignment_signals_survive_recording(tmp_path, kind, retain_audit, text):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    recorded = store.append(tool_event(kind), {"content": text})
+    assert recorded.redactions.get("verified_secret_assignment")
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("text", [
+    "password=load_token(config, current.config)",
+    "connect(password=settings.password)",
+    "connect(password=load_token(config, current.config))",
+])
+def test_review_balanced_references_preserve_neighbors(tmp_path, kind, retain_audit, text):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.append(tool_event(kind), {"content": text})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    store.append(tool_event(kind), {"content": text + " token=synthetic-neighbor"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
 @pytest.mark.parametrize("text", [
     "Basic authorization", "Bearer YOUR_TOKEN_HERE", "Bearer token",
     "Bearer <token>", "Bearer ${TOKEN}", "Bearer [REDACTED]", "Bearer",

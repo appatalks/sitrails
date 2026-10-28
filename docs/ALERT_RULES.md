@@ -57,12 +57,18 @@ the captured candidate, not proof of a valid credential.
 Complete, unquoted Python-style reference expressions such as
 `password=client.get_token()`, `password=settings.password`, and
 `password=os.getenv("SERVICE_PASSWORD")` remain masked but do not by themselves
-create secret-assignment findings. Expressions are parsed, never executed, with
-limits of 4,096 characters and 128 syntax nodes. Calls must contain only references;
+create secret-assignment findings. A bounded tokenizer checks the complete
+right-hand side, including nested call arguments and enclosing quote/bracket
+context, before expressions are parsed. Nothing is executed. Values and preceding
+context are limited to 4,096 characters, with at most 128 expression syntax nodes.
+Calls must contain only references;
 environment lookups may use a single literal variable name, without a fallback.
 Quoted values, bare words, literal call arguments or fallbacks, malformed syntax,
 and unsupported or incomplete expressions remain candidates. Comma continuations
-are not exempted because they can introduce literal tuple values. Structured credential
+are not exempted because they can introduce literal tuple values; commas inside
+balanced calls are supported. Attached hash characters, ambiguous multiline or
+quoted continuations, unavailable bounded context, and parser/resource failures
+remain alertable. Structured credential
 fields containing string values do not receive this expression exception.
 Recognized credential formats inside expressions and neighboring assignments still
 alert independently. This is syntax-based, not proof of a value's meaning: an
@@ -73,6 +79,8 @@ findings or reconstruct already-redacted values.
 An assignment value consisting of exactly four letters, digits, or underscores
 followed only by at least eight asterisks is treated as an already-masked value:
 it is still redacted, but does not itself generate a secret-assignment finding.
+This exception also requires a complete value, not the first fragment of a
+concatenation, adjacent string literals, or a tuple.
 A real credential with exactly that shape would also be missed by this heuristic.
 Other credential signals in the same event remain eligible for alerts.
 

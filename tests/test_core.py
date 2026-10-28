@@ -372,6 +372,68 @@ def test_assignment_expression_preserves_recognized_credentials():
     assert any("GitHub" in identifier["provider"] for identifier in clean.identifiers)
 
 
+@pytest.mark.parametrize("text", [
+    "password=Synthetic.Pass#2024!",
+    "token=client.get_token()#synthetic-literal",
+    'password=client.get_token() "synthetic-literal-password"',
+    'connect(password=client.get_token()\n    or "synthetic-fallback")',
+    'password="abcd********" + "synthetic-cleartext"',
+    'password="abcd********" "synthetic-cleartext"',
+    'password="abcd********", "synthetic-cleartext"',
+    'connect(password="abcd********"\n    "synthetic-cleartext")',
+    'connect(password="abcd********"\n    or "synthetic-cleartext")',
+    'connect(password=client.get_token()\n    "synthetic-cleartext")',
+    'password=(client.get_token()\n    or "synthetic-fallback")',
+    'password=load_token(config, "synthetic-literal-password")',
+    'connect(password=load_token(config, "synthetic-literal-password"))',
+    'password=client.get_token()\\\n or "synthetic-fallback"',
+])
+def test_review_complete_assignment_values_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    "password=load_token(config, current.config)",
+    "connect(password=settings.password)",
+    "connect(password=load_token(config, current.config))",
+    "password=load_token(config,\n    current.config)",
+    "password=client.get_token() # ordinary comment",
+    '`password=load_token(config, current.config)`',
+    'text = "password=settings.password"',
+])
+def test_review_balanced_assignment_expressions_do_not_alert(text):
+    clean = sanitize(text, identify=True)
+    assert "[REDACTED]" in str(clean.value)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+def test_review_assignment_parser_memory_error_remains_alertable(monkeypatch):
+    def exhausted_parser(*args, **kwargs):
+        raise MemoryError("Synthetic parser exhaustion")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sitrails.redaction.ast.parse", exhausted_parser)
+        clean = sanitize("password=client.get_token()", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_review_assignment_parser_resource_limit_remains_alertable():
+    value = "(" * 120 + "~" * 3000 + "config.password" + ")" * 120
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_review_complete_assignment_context_limit_remains_alertable():
+    clean = sanitize("prefix " * 600 + "password=client.get_token()", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
 def test_live_redaction_can_preserve_engine_reported_reasoning():
     clean = sanitize(
         {
