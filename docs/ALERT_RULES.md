@@ -54,6 +54,12 @@ assignments can still be candidates; no minimum length or documentation-word
 allowlist is used to exempt potentially real credentials. Revealed values show
 the captured candidate, not proof of a valid credential.
 
+An assignment value consisting of exactly four letters, digits, or underscores
+followed only by at least eight asterisks is treated as an already-masked value:
+it is still redacted, but does not itself generate a secret-assignment finding.
+A real credential with exactly that shape would also be missed by this heuristic.
+Other credential signals in the same event remain eligible for alerts.
+
 **Captured candidates** and **Secret context** omit candidates excluded by current
 text-ignore rules. **Alert candidate** means the candidate is not
 excluded by current text-ignore rules. **Ignored by text rule** means every

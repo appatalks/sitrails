@@ -457,8 +457,9 @@ def sanitize(
                     if shell_example:
                         counts["github_cli_example"] += 1
                         record_match("github_cli_example", match.start(), matched_end)
+                    masked_value = re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
                     if (credential_category(name) is not None
-                            and not fingerprint and not shell_example):
+                            and not fingerprint and not shell_example and not masked_value):
                         counts["verified_secret_assignment"] += 1
                         coverage = record_match(
                             "verified_secret_assignment", match.start(), matched_end, assigned,

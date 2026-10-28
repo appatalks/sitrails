@@ -2273,6 +2273,39 @@ def test_authorization_prose_is_redacted_without_alerts(tmp_path, kind, text):
     assert store.trails()["total"] == 0
 
 
+@pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
+@pytest.mark.parametrize("masked", ["abcd" + "*" * 8, "abcd" + "*" * 36])
+def test_masked_assignment_does_not_hide_neighboring_secret(tmp_path, kind, masked):
+    secret = "ghp_syntheticNeighborCredential123456789"
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event(kind), {"content": f"token={masked}"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert masked not in json.dumps(store.objects.get(recorded.payload_ref))
+
+    store.append(tool_event(kind), {"content": f"token={masked} password={secret}"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("value", ["abcde********", "abcd*******", "abcd********Z"])
+def test_similar_assignment_values_still_alert(tmp_path, value):
+    store = Store(tmp_path / "data")
+    recorded = store.append(tool_event("user.message"), {"content": f"token={value}"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+def test_masked_assignment_is_not_retained_in_threat_only_mode(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event("user.message"), {"content": 'token="abcd********"'})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+    assert store.trails()["total"] == 0
+
+
 @pytest.mark.parametrize("text", [
     "Basic authorization", "Bearer YOUR_TOKEN_HERE", "Bearer token",
     "Bearer <token>", "Bearer ${TOKEN}", "Bearer [REDACTED]", "Bearer",
