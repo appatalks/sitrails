@@ -317,6 +317,61 @@ def test_review_format_assignment_has_one_identifier():
     assert len(clean.identifiers) == 1
 
 
+@pytest.mark.parametrize("expression", [
+    "client.get_token()", "load_token(config)", "build_token(config=current.config)",
+    "settings.password", 'os.environ["SERVICE_PASSWORD"]',
+    'os.getenv("SERVICE_PASSWORD")', 'os.environ.get("SERVICE_PASSWORD")',
+    "credentials[password_field]", "load_token(build_config(settings))",
+])
+def test_assignment_expressions_are_masked_without_credential_evidence(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.value == "password=[REDACTED]"
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    '"client.get_token()"', 'load_token("synthetic-literal-password")',
+    'load_token(password="synthetic-literal-password")', "load_token(", "d",
+    '"settings.password"', '"load_token(config)"',
+    'load_token(value=1234)', 'load_token(**options)',
+    'load_token(' + "config" + ".value" * 80 + ')',
+    'load_token(' + "x" * 4096 + ')',
+])
+def test_ambiguous_or_literal_assignment_expressions_remain_candidates(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.value == "password=[REDACTED]"
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    'client.get_token() + "synthetic-literal-password"',
+    'client.get_token() if enabled else "synthetic-literal-password"',
+    'client.get_token() or "synthetic-literal-password"',
+    'client.get_token() ["synthetic-literal-password"]',
+    'client.get_token(), "synthetic-literal-password"',
+    'settings.password,"synthetic-literal-password"',
+    'os.getenv("SERVICE_PASSWORD", "synthetic-literal-password")',
+    'os.getenv("SERVICE_PASSWORD",default="synthetic-literal-password")',
+    'os.environ.get("SERVICE_PASSWORD","synthetic-literal-password")',
+    r'\"client.get_token()\"',
+])
+def test_assignment_expression_prefix_does_not_exempt_literals(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_assignment_expression_preserves_recognized_credentials():
+    credential = "ghp_syntheticExpressionCredential123456789"
+    clean = sanitize(f'password=os.getenv("{credential}")', identify=True)
+    assert credential not in str(clean.value)
+    assert clean.counts["credential_format"] == 1
+    assert any("GitHub" in identifier["provider"] for identifier in clean.identifiers)
+
+
 def test_live_redaction_can_preserve_engine_reported_reasoning():
     clean = sanitize(
         {

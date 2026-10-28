@@ -48,11 +48,27 @@ and confidence rather than inheriting this secret-specific mapping.
 
 Generic assignment identifiers are labeled **Possible secret assignment**. Extraction
 respects enclosing quoted strings and code delimiters, including escaped quotes,
-so neighboring list entries are not treated as one value. This remains a heuristic,
-not a programming-language parser or credential validator. Short or incomplete
-assignments can still be candidates; no minimum length or documentation-word
+so neighboring list entries are not treated as one value. This remains a bounded
+heuristic, not a general programming-language parser or credential validator.
+Short or incomplete assignments can still be candidates; no minimum length or documentation-word
 allowlist is used to exempt potentially real credentials. Revealed values show
 the captured candidate, not proof of a valid credential.
+
+Complete, unquoted Python-style reference expressions such as
+`password=client.get_token()`, `password=settings.password`, and
+`password=os.getenv("SERVICE_PASSWORD")` remain masked but do not by themselves
+create secret-assignment findings. Expressions are parsed, never executed, with
+limits of 4,096 characters and 128 syntax nodes. Calls must contain only references;
+environment lookups may use a single literal variable name, without a fallback.
+Quoted values, bare words, literal call arguments or fallbacks, malformed syntax,
+and unsupported or incomplete expressions remain candidates. Comma continuations
+are not exempted because they can introduce literal tuple values. Structured credential
+fields containing string values do not receive this expression exception.
+Recognized credential formats inside expressions and neighboring assignments still
+alert independently. This is syntax-based, not proof of a value's meaning: an
+unquoted credential that happens to look like a supported expression can be missed.
+The classification applies to newly captured text; it does not erase historical
+findings or reconstruct already-redacted values.
 
 An assignment value consisting of exactly four letters, digits, or underscores
 followed only by at least eight asterisks is treated as an already-masked value:

@@ -2306,6 +2306,47 @@ def test_masked_assignment_is_not_retained_in_threat_only_mode(tmp_path):
     assert store.trails()["total"] == 0
 
 
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("expression", [
+    "client.get_token()", "build_token(config=current.config)", "settings.password",
+    'os.getenv("SERVICE_PASSWORD")', 'os.environ["SERVICE_PASSWORD"]',
+])
+def test_assignment_expressions_do_not_alert_without_ignores(
+    tmp_path, kind, retain_audit, expression,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.append(tool_event(kind), {"content": f"password={expression}"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    recorded = store.append(tool_event(kind), {
+        "content": f"password={expression} token=synthetic-neighbor",
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert recorded.redactions["verified_secret_assignment"] == 1
+    assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("payload", [
+    {"password": "client.get_token()"},
+    {"content": 'password="client.get_token()"'},
+    {"content": 'password=load_token(password="synthetic-literal-password")'},
+    {"content": 'password=load_token("synthetic-literal-password")'},
+    {"content": 'password=load_token("ghp_syntheticExpressionCredential123456789")'},
+])
+def test_literal_credentials_inside_expressions_still_alert(tmp_path, payload):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), payload)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
 @pytest.mark.parametrize("text", [
     "Basic authorization", "Bearer YOUR_TOKEN_HERE", "Bearer token",
     "Bearer <token>", "Bearer ${TOKEN}", "Bearer [REDACTED]", "Bearer",

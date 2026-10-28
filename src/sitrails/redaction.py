@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import base64
 import binascii
 import hashlib
@@ -130,6 +131,46 @@ def credential_category(normalized: str) -> str | None:
     if CREDENTIAL_FIELD.search(normalized):
         return "credential_field"
     return None
+
+
+def assignment_expression(match: re.Match[str]) -> bool:
+    value = match.group("value")
+    if len(value) > 4096 or not any(character in value for character in "([."):
+        return False
+    boundary = re.compile(r'''[ \t]*(?:$|[\r\n;)\]}'"`#]|[A-Za-z_][\w.-]*[ \t]*[:=])''')
+    if boundary.match(match.string, match.end()) is None:
+        return False
+    try:
+        expression = ast.parse(value, mode="eval").body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if sum(1 for _ in ast.walk(expression)) > 128:
+        return False
+
+    def reference(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return True
+        if isinstance(node, ast.Attribute):
+            return reference(node.value)
+        if isinstance(node, ast.Subscript):
+            if ast.unparse(node.value) == "os.environ":
+                return environment_name(node.slice)
+            return reference(node.value) and reference(node.slice)
+        if isinstance(node, ast.Call):
+            if ast.unparse(node.func) in {"os.getenv", "os.environ.get"}:
+                return (len(node.args) == 1 and not node.keywords
+                        and environment_name(node.args[0]))
+            return (reference(node.func) and all(reference(argument) for argument in node.args)
+                    and all(keyword.arg is not None and reference(keyword.value)
+                            for keyword in node.keywords))
+        return False
+
+    def environment_name(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node.value) is not None)
+
+    supported = isinstance(expression, (ast.Call, ast.Attribute, ast.Subscript))
+    return supported and reference(expression)
 
 
 def parse_json(raw: bytes | str) -> JsonValue:
@@ -459,7 +500,8 @@ def sanitize(
                         record_match("github_cli_example", match.start(), matched_end)
                     masked_value = re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
                     if (credential_category(name) is not None
-                            and not fingerprint and not shell_example and not masked_value):
+                            and not fingerprint and not shell_example and not masked_value
+                            and not assignment_expression(match)):
                         counts["verified_secret_assignment"] += 1
                         coverage = record_match(
                             "verified_secret_assignment", match.start(), matched_end, assigned,
