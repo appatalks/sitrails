@@ -108,6 +108,14 @@ assigned secret. Malformed or incomplete patterns, literal continuations, and
 neighboring credentials remain alertable. This narrow syntax check cannot prove
 the meaning of arbitrary text.
 
+Complete GraphQL operation variable declarations with built-in scalar types
+are masked without treating the type as a credential. The bounded check requires
+a complete declaration without default values; unsupported syntax, malformed
+declarations, and literal continuations remain alertable. A complete unquoted
+`***` assignment value is also masked without a finding. This is a representation
+heuristic: a real credential equal to `***` would be missed. Quoted values and
+attached continuations are not exempted. Neighboring credentials remain eligible.
+
 Already-redacted diagnostic values also include `[REDACTED]` followed only by
 closing punctuation or escaped quote delimiters, and the canonical four-character
 prefix/suffix preview `ghp_...[REDACTED]...6789`. Reading these masked representations
@@ -201,6 +209,13 @@ formats remain detectable regardless of the enclosing field name.
 Model-request history is still context even when it contains a
 previous assistant response or tool result.
 
+A bounded shell-prompt line such as `$ GITHUB_TOKEN= git status` has an empty
+assignment followed by a command, not a token value. It is still masked, but
+does not create a verified assignment receipt. Recognition is deliberately
+conservative: populated assignments such as `GITHUB_TOKEN=git`, incomplete or
+ambiguous lines, and neighboring credentials remain alertable. It does not
+establish that a command was executed.
+
 For newly captured context and output, the alert includes a likely provider/type and a
 SHA-256 comparison fingerprint for sufficiently long recognized values. API-key
 formats of at least 16 characters also show the first four and last four characters,
@@ -257,12 +272,26 @@ Standalone AWS-shaped key IDs retain their existing format-based detection.
 Signing material can authorize access even though an access key ID alone cannot;
 this distinction does not establish whether a URL is valid or safe.
 
-No URL is fetched, and issuer, permissions, signature validity, and expiry are not
-verified. Past-looking timestamps do not suppress a finding. Signed-URL fingerprints
-cover the complete original URL, not just its key ID. A value ignore must cover
+No URL is fetched, and issuer, permissions, and signature validity are not
+verified. At capture time, a complete supported URL whose consistent signing
+date and 1-to-604800-second expiry put its nominal expiration strictly before
+the recorder's current UTC clock is still masked, but does not itself produce
+an alert or secret identifier. A URL exactly at the expiry boundary, or with
+invalid, inconsistent, missing, or unsupported expiry data, remains alertable.
+This clock-based calculation does not prove that the URL was valid or safely
+handled before expiry; an incorrect system clock can suppress a still-valid URL.
+New captures use the recorder's processing time, not the source event timestamp.
+Historical alerts and review decisions are not changed when a URL later expires.
+Other credentials in or near a URL remain independently alertable.
+For example, a separate `token=1` parameter can still trigger an
+assignment finding; short values are not automatically exempted.
+
+Signed-URL fingerprints cover the complete original URL, not just its key ID.
+A value ignore must cover
 that complete capability; ignoring only its key ID or signature does not suppress it.
 Use SHA-256 mode for complete URLs exceeding the 200-character text-pattern limit.
-Neighboring credentials remain independently eligible for alerts.
+URL query parameter boundaries also keep neighboring credential assignments and
+their ignore coverage separate.
 
 New candidate excerpts are centered on each candidate's own occurrence, after all
 redactions are applied, rather than reusing the first redaction's excerpt. Sensitive

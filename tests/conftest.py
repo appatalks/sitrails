@@ -21,8 +21,8 @@ def aws_signed_url():
     signature = "a1" * 32
     session = "SyntheticSession0123456789%2Ftoken"
     url = ("https://bucket.example.invalid/object?X-Amz-Algorithm=AWS4-HMAC-SHA256"
-           f"&X-Amz-Credential={access_id}%2F20260930%2Fus-east-1%2Fs3%2Faws4_request"
-           "&X-Amz-Date=20260930T153305Z&X-Amz-Expires=3600"
+           f"&X-Amz-Credential={access_id}%2F20990930%2Fus-east-1%2Fs3%2Faws4_request"
+           "&X-Amz-Date=20990930T153305Z&X-Amz-Expires=3600"
            f"&X-Amz-Signature={signature}&X-Amz-Security-Token={session}")
     return {"url": url, "access_id": access_id, "signature": signature, "session": session}
 

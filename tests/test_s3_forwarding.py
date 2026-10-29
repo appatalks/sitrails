@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -228,12 +229,18 @@ def test_s3_always_redacts_historical_raw_payloads(settings, enabled_after_captu
 
 
 @pytest.mark.parametrize("enabled_after_capture", [True, False])
+@pytest.mark.parametrize("expired", [True, False])
 def test_s3_redacts_historical_html_escaped_signed_url(
-    settings, enabled_after_capture, aws_signed_url,
+    settings, enabled_after_capture, aws_signed_url, expired, monkeypatch,
 ):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
     store = Store(settings.home)
     store.save_preferences({"redaction_enabled": False})
     url = aws_signed_url["url"].replace("&", "&amp;")
+    if expired:
+        url = url.replace("20990930", "20260930")
     original = captured(store, payload={"content": json.dumps({"url": url})})
     event = store.event(original.event_id)
     before = store.objects.get(event["payload_ref"])

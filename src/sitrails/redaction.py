@@ -7,11 +7,13 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import tokenize
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from itertools import islice
 from typing import cast
@@ -121,7 +123,17 @@ FIELD_CATEGORIES = {
 }
 
 
-def aws_signed_parameters(value: str) -> list[tuple[int, int]] | None:
+@dataclass(frozen=True)
+class AWSSignedParameters:
+    spans: list[tuple[int, int]]
+    expires_at: datetime | None
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def aws_signed_parameters(value: str) -> AWSSignedParameters | None:
     if len(value) > 65536:
         return None
     decoded: list[str] = []
@@ -167,7 +179,87 @@ def aws_signed_parameters(value: str) -> list[tuple[int, int]] | None:
         }:
             spans.append((offsets[query_start + match.start(2)],
                           offsets[query_start + match.end(2)]))
-    return spans
+    expires_at = None
+    try:
+        date = parameters["X-Amz-Date"]
+        duration = parameters["X-Amz-Expires"]
+        scope_date = parameters["X-Amz-Credential"].split("/")[1]
+        if scope_date == date[:8] and len(duration) <= 6 and 1 <= int(duration) <= 604800:
+            expires_at = datetime.strptime(date, "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=UTC,
+            ) + timedelta(seconds=int(duration))
+    except (ValueError, OverflowError):
+        pass
+    return AWSSignedParameters(spans, expires_at)
+
+
+def graphql_variable_type(match: re.Match[str]) -> bool:
+    source = match.string
+    value = match.group("value")
+    closing_in_value = value.endswith(")")
+    scalar = value[:-1] if closing_in_value else value
+    if (match.start() == 0 or source[match.start() - 1] != "$"
+            or re.fullmatch(r"(?:String|ID|Int|Float|Boolean)!?", scalar) is None):
+        return False
+    start = max(0, match.start() - 4096)
+    operations = list(re.finditer(
+        r"\b(?:query|mutation|subscription)(?:\s+[_A-Za-z][_0-9A-Za-z]*)?\s*\(",
+        source[start:match.start()],
+    ))
+    if not operations:
+        return False
+    declaration_start = start + operations[-1].end()
+    declaration_end = (match.end("value") - 1 if closing_in_value else source.find(
+        ")", match.end(), min(len(source), match.end() + 4096),
+    ))
+    if declaration_end < 0:
+        return False
+    suffix_end = min(len(source), declaration_end + 4097)
+    suffix = source[declaration_end + 1:suffix_end]
+    suffix_match = re.match(
+        r"(?:[ \t]*(?:\r?\n|$|\{)|"
+        r"[ \t]+[_A-Za-z][_0-9A-Za-z]*!?(?=[ \t]*(?:\r?\n|$|\{)))", suffix,
+    )
+    if suffix_match is None:
+        return False
+    if (suffix_end < len(source)
+            and not suffix[suffix_match.end():].strip(" \t")
+            and not suffix_match.group().rstrip(" \t").endswith(("\n", "{"))):
+        return False
+    if suffix_match.group().endswith("\n"):
+        following = suffix[suffix_match.end():]
+        if (suffix_end < len(source) and not following.strip()
+                or re.match(r"""[ \t\r\n]*(?:[+\-*/%=,.'"`\\([]|(?:or|and)\b)""", following)):
+            return False
+    declaration = source[declaration_start:declaration_end]
+    if declaration.count("$") > 128:
+        return False
+    variable = (
+        r"\$[_A-Za-z][_0-9A-Za-z]*\s*:\s*"
+        r"(?:[_A-Za-z][_0-9A-Za-z]*!?|\[\s*[_A-Za-z][_0-9A-Za-z]*!?\s*\]!?)"
+    )
+    return re.fullmatch(r"\s*" + variable + r"(?:\s*,\s*" + variable + r")*\s*", declaration) \
+        is not None
+
+
+def expired_signed_value(value: str, captured_at: datetime) -> bool:
+    if len(value) > 65536:
+        return False
+    for _ in range(8):
+        value = value.strip()
+        if not value.startswith('"'):
+            break
+        try:
+            decoded = parse_json(value)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(decoded, str):
+            return False
+        value = decoded
+    if HTTP_URL.fullmatch(value) is None:
+        return False
+    signed = aws_signed_parameters(value)
+    return bool(signed and signed.expires_at and signed.expires_at < captured_at)
 
 
 def regex_authorization_alternative(match: re.Match[str]) -> bool:
@@ -193,6 +285,9 @@ def regex_authorization_alternative(match: re.Match[str]) -> bool:
 def contextual_matches(source: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
     quoted = [(match.start(), match.end() - 1) for match in QUOTED_TEXT.finditer(source)]
     starts = [start for start, end in quoted]
+    urls = [(match.start(), match.end()) for match in HTTP_URL.finditer(source)] \
+        if pattern is ASSIGNMENT else []
+    url_starts = [start for start, end in urls]
     offset = 0
     while match := pattern.search(source, offset):
         index = bisect_right(starts, match.start()) - 1
@@ -203,6 +298,19 @@ def contextual_matches(source: str, pattern: re.Pattern[str]) -> Iterator[re.Mat
                 offset = boundary + 1
                 continue
             match = bounded
+        url_index = bisect_right(url_starts, match.start()) - 1
+        if url_index >= 0:
+            url_start, url_end = urls[url_index]
+            preceding = source[max(url_start, match.start() - 32):match.start()]
+            if (match.end() <= url_end and "?" in source[url_start:match.start()]
+                    and re.search(r"(?:[?&]|&amp;|&#0*38;|&#x0*26;)$", preceding, re.I)):
+                boundary = source.find("&", match.start("value"), match.end())
+                if boundary >= 0:
+                    bounded = pattern.match(source, match.start(), boundary)
+                    if bounded is None:
+                        offset = boundary + 1
+                        continue
+                    match = bounded
         yield match
         offset = match.end()
 
@@ -216,6 +324,39 @@ def credential_category(normalized: str) -> str | None:
     if CREDENTIAL_FIELD.search(normalized):
         return "credential_field"
     return None
+
+
+def empty_shell_prompt_assignment(match: re.Match[str]) -> bool:
+    source = match.string
+    name = match.group("name")
+    if (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None
+            or re.fullmatch(re.escape(name) + r"=[ \t]+", match.group("prefix")) is None
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", match.group("value")) is None):
+        return False
+    start = match.start()
+    line_start = source.rfind("\n", max(0, start - 512), start)
+    if line_start < 0 and start > 512:
+        return False
+    prompt = source[line_start + 1:start]
+    if re.fullmatch(
+        r"(?:\$|[A-Za-z0-9_@./:~+()\[\] -]+[:@]"
+        r"[A-Za-z0-9_@./:~+()\[\] -]*[A-Za-z0-9_@./:~+()\[\]-]\$)[ \t]+",
+        prompt,
+    ) is None:
+        return False
+    end = source.find("\n", match.start("value"), match.start("value") + 4097)
+    if end < 0:
+        if len(source) - match.start("value") > 4096:
+            return False
+        end = len(source)
+    command = source[match.start("value"):end].removesuffix("\r")
+    if re.search(r"[\\$`|&;<>(){}]", command):
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    return len(tokens) >= 2 and tokens[0] == match.group("value")
 
 
 def assignment_rhs(match: re.Match[str]) -> str | None:
@@ -455,7 +596,7 @@ def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | Non
     if any(classified.counts.get(category, 0) for category in (
         "credential_format", "private_key", "jwt", "verified_authorization",
         "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
-        "aws_signed_url", "aws_signature", "aws_session_token",
+        "aws_signed_url", "expired_aws_signed_url", "aws_signature", "aws_session_token",
     )):
         raise ValueError("Matched text must not contain recognized credentials")
     return compiled
@@ -467,6 +608,7 @@ def sanitize(
     on_secret: Callable[[str, str], None] | None = None,
     ignore_patterns: list[IgnoreTextPattern] | None = None,
 ) -> Sanitized:
+    captured_at = utc_now()
     counts: Counter[str] = Counter()
     identifiers: list[dict[str, str]] = []
     candidate_frames: list[list[tuple[str, str, list[str]]]] = []
@@ -651,17 +793,20 @@ def sanitize(
                 deltas.append(delta)
 
         def replace_signed_url(match: re.Match[str]) -> str:
-            spans = aws_signed_parameters(match.group())
-            if not spans:
+            signed = aws_signed_parameters(match.group())
+            if not signed or not signed.spans:
                 return match.group()
-            coverage = record_match("aws_signed_url", match.start(), match.end(), match.group())
-            record_identifier(
-                "aws_signed_url", match.group(), match.start() + spans[0][0], coverage,
-            )
-            counts["aws_signed_url"] += 1
+            expired = signed.expires_at is not None and signed.expires_at < captured_at
+            category = "expired_aws_signed_url" if expired else "aws_signed_url"
+            coverage = record_match(category, match.start(), match.end(), match.group())
+            if not expired:
+                record_identifier(
+                    category, match.group(), match.start() + signed.spans[0][0], coverage,
+                )
+            counts[category] += 1
             pieces: list[str] = []
             offset = 0
-            for start, end in spans:
+            for start, end in signed.spans:
                 pieces.extend((match.group()[offset:start], MARKER))
                 queue_edit(match.start() + start, match.start() + end)
                 offset = end
@@ -722,6 +867,7 @@ def sanitize(
                 while matched_end > match.start() and source[matched_end - 1] in "\"'`.)]":
                     matched_end -= 1
                 coverage = record_match(match_category, value_start, value_end, assigned)
+                graphql_type = False
                 if match_category == "secret_assignment":
                     name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", match.group("name"))
                     name = name.lower().replace("-", "_").replace(".", "_")
@@ -749,10 +895,16 @@ def sanitize(
                         counts["github_cli_example"] += 1
                         record_match("github_cli_example", match.start(), matched_end)
                     complete_value = assignment_rhs(match)
-                    masked_value = (re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
-                                    and complete_value == match.group("value"))
+                    masked_value = (
+                        (re.fullmatch(r"[A-Za-z0-9_]{4}\*{8,}", assigned)
+                         or match.group("value") == "***")
+                        and complete_value == match.group("value")
+                    )
+                    graphql_type = graphql_variable_type(match)
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example and not masked_value
+                            and not graphql_type
+                            and not empty_shell_prompt_assignment(match)
                             and not regex_authorization_alternative(match)
                             and not assignment_expression(complete_value)):
                         counts["verified_secret_assignment"] += 1
@@ -762,8 +914,9 @@ def sanitize(
                         record_identifier(match_category, assigned, value_start, coverage)
                 else:
                     record_identifier(match_category, assigned, value_start, coverage)
-                queue_edit(match.start("value"), match.end("value"))
-                return match.group("prefix") + MARKER
+                graphql_close = graphql_type and match.group("value").endswith(")")
+                queue_edit(match.start("value"), match.end("value") - int(graphql_close))
+                return match.group("prefix") + MARKER + (")" if graphql_close else "")
 
             pieces: list[str] = []
             offset = 0
@@ -819,7 +972,8 @@ def sanitize(
                             and not any(credential_authorization(match.group())
                                         for match in authorization_matches)
                         )
-                        if not ambiguous_authorization:
+                        expired_only = not candidates and expired_signed_value(child, captured_at)
+                        if not ambiguous_authorization and not expired_only:
                             if candidates:
                                 header = (
                                     bool(authorization_matches)

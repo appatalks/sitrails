@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
@@ -638,6 +639,64 @@ def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
     assert store.objects.get(event.payload_ref)["arguments"]["command"] == command
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+
+
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("redact_local", [True, False])
+def test_shell_prompt_empty_assignment_does_not_hide_neighboring_secret(
+    tmp_path, kind, retain_audit, redact_local,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
+    })
+    prompt = "host:~ user$ GITHUB_TOKEN= git status"
+    payload = {"messages": [{"parts": [{"response": prompt + "\n" + prompt}]}]}
+    clean = store.append(tool_event(kind), payload)
+    store.scan_threats()
+    assert clean.redactions["secret_assignment"] == 2
+    assert not clean.redactions.get("verified_secret_assignment")
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    if retain_audit and redact_local:
+        assert "GITHUB_TOKEN= git" not in json.dumps(store.objects.get(clean.payload_ref))
+
+    secret = "synthetic-neighbor-password"
+    payload["messages"][0]["parts"][0]["response"] += "\npassword=" + secret
+    recorded = store.append(tool_event(kind), payload)
+    store.scan_threats()
+    assert recorded.redactions["secret_assignment"] == 3
+    assert recorded.redactions["verified_secret_assignment"] == 1
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
+    if retain_audit and redact_local:
+        assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("complete_ignore", [True, False])
+def test_shell_prompt_does_not_expand_secret_ignore_coverage(
+    tmp_path, kind, retain_audit, complete_ignore,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    secret = "synthetic-neighbor-password"
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(
+            rule_id="secret-in-both", conditions=[],
+            pattern={
+                "mode": "literal", "text": secret if complete_ignore else "synthetic-neighbor",
+            },
+        ),
+    ]}), replace_ignores=True)
+    event = store.append(tool_event(kind), {"response": (
+        "$ GITHUB_TOKEN= git status\npassword=" + secret
+    )})
+    store.scan_threats()
+    assert event.redactions["verified_secret_assignment"] == 1
+    assert store.threat_alerts(AlertQuery())["total"] == int(not complete_ignore)
 
 
 @pytest.mark.parametrize("kind", ["tool.completed", "assistant.message"])
@@ -2417,15 +2476,14 @@ def test_secret_context_alert_browser(settings, request, width, kind):
 
 @pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
 @pytest.mark.parametrize("retain_audit", [True, False])
-@pytest.mark.parametrize("date", ["20260930", "20990930"])
-def test_aws_signed_url_is_contextual_and_never_ignored_by_expiry(
-    tmp_path, kind, retain_audit, date, aws_signed_url,
+def test_unexpired_aws_signed_url_is_contextual(
+    tmp_path, kind, retain_audit, aws_signed_url,
 ):
     store = Store(tmp_path / "data")
     store.save_preferences({"audit_trails_enabled": retain_audit})
     access_id = aws_signed_url["access_id"]
     signature = aws_signed_url["signature"]
-    url = aws_signed_url["url"].replace("20260930", date)
+    url = aws_signed_url["url"]
     event = store.append(tool_event(kind), {"content": url})
     store.scan_threats()
     report = store.threat_alerts(AlertQuery())
@@ -2441,6 +2499,132 @@ def test_aws_signed_url_is_contextual_and_never_ignored_by_expiry(
     for sensitive in (access_id, signature):
         assert sensitive not in json.dumps(store.objects.get(event.payload_ref))
         assert sensitive not in json.dumps(descriptor)
+
+
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("redact_local", [True, False])
+def test_expired_signed_url_recording_preserves_neighboring_credential(
+    tmp_path, kind, retain_audit, redact_local, aws_signed_url, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
+    })
+    url = aws_signed_url["url"].replace("20990930", "20260930").replace("&", "&amp;")
+    store.append(tool_event(kind), {"content": json.dumps(url)})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    other = "ghp_syntheticExpiredUrlNeighbor123456789"
+    recorded = store.append(tool_event(kind), {"content": json.dumps(url + " " + other)})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["severity"] == "high"
+    assert recorded.redactions["expired_aws_signed_url"] == 1
+    assert recorded.redactions["credential_format"] == 1
+    if redact_local:
+        for value in (aws_signed_url["access_id"], aws_signed_url["signature"],
+                      aws_signed_url["session"], other):
+            assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+def test_url_expiry_is_decided_at_capture_without_rewriting_history(
+    tmp_path, aws_signed_url, monkeypatch,
+):
+    clock = [datetime(2026, 9, 30, 16, tzinfo=UTC)]
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: clock[0])
+    store = Store(tmp_path / "data")
+    url = aws_signed_url["url"].replace("20990930", "20260930")
+    first = store.append(tool_event("model.request"), {"content": url})
+    store.scan_threats()
+    original = store.threat_alerts(AlertQuery())["items"][0]
+    assert first.redactions["aws_signed_url"] == 1
+    clock[0] = datetime(2026, 10, 29, tzinfo=UTC)
+    second = store.append(tool_event("model.request"), {"content": url})
+    store.scan_threats()
+    assert second.redactions["expired_aws_signed_url"] == 1
+    assert store.threat_alerts(AlertQuery())["items"] == [original]
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_expired_and_unexpired_url_occurrences_are_separate(
+    tmp_path, retain_audit, aws_signed_url, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    active = aws_signed_url["url"]
+    expired = active.replace("20990930", "20260930")
+    event = store.append(tool_event("model.request"), {
+        "content": expired + " " + active + " " + expired,
+    })
+    store.scan_threats()
+    assert event.redactions["expired_aws_signed_url"] == 2
+    assert event.redactions["aws_signed_url"] == 1
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_ignoring_expired_url_does_not_cover_unexpired_occurrence(
+    tmp_path, retain_audit, aws_signed_url, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    active = aws_signed_url["url"]
+    expired = active.replace("20990930", "20260930")
+    pattern = {"mode": "sha256", "text": hashlib.sha256(expired.encode()).hexdigest()}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[], pattern=pattern),
+    ]}), replace_ignores=True)
+    event = store.append(tool_event("tool.completed"), {"content": expired + " " + active})
+    store.scan_threats()
+    assert event.redactions["expired_aws_signed_url"] == 1
+    assert event.redactions["aws_signed_url"] == 1
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("separator", ["&", "&amp;"])
+def test_expired_url_query_ignore_covers_only_exact_neighbor(
+    tmp_path, kind, retain_audit, separator, aws_signed_url, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    first, second = "synthetic-first-password", "synthetic-second-token"
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[],
+                    pattern={"mode": "literal", "text": first}),
+    ]}), replace_ignores=True)
+    url = aws_signed_url["url"].replace("20990930", "20260930").replace("&", separator)
+    recorded = store.append(tool_event(kind), {
+        "content": url + separator + "password=" + first + separator + "access_token=" + second,
+    })
+    store.scan_threats()
+    assert recorded.redactions["expired_aws_signed_url"] == 1
+    assert recorded.redactions["verified_secret_assignment"] == 2
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    identifiers = store.event_payload(recorded.event_id)["context_identifiers"]
+    assert sorted(item["ignore_status"] for item in identifiers) == ["ignored", "not_ignored"]
+    for value in (first, second, aws_signed_url["signature"]):
+        assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+        assert value not in json.dumps(identifiers)
 
 
 @pytest.mark.parametrize("kind", [
@@ -2761,6 +2945,42 @@ def test_assignment_expressions_do_not_alert_without_ignores(
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["verified_secret_assignment"] == 1
     assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("redact_local", [True, False])
+@pytest.mark.parametrize("text", [
+    "mutation Example($id: ID!, $access_token: String!, $enabled: Boolean!) Result!",
+    "access_token: ***",
+])
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_graphql_and_masked_marker_recording_preserve_neighbors(
+    tmp_path, kind, retain_audit, redact_local, text, layers,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
+    })
+    rendered = text
+    for _ in range(layers):
+        rendered = json.dumps(rendered)
+    store.append(tool_event(kind), {"content": rendered})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    assert store.trails()["total"] == int(retain_audit)
+
+    rendered = text + "\npassword=synthetic-neighbor"
+    for _ in range(layers):
+        rendered = json.dumps(rendered)
+    recorded = store.append(tool_event(kind), {"content": rendered})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert recorded.redactions["verified_secret_assignment"] == 1
+    if redact_local:
+        assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("kind", [
