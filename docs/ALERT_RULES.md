@@ -26,6 +26,18 @@ evidence for review. Coverage counts describe retained evidence, not all activit
 inspected in this mode. New rules cannot rescan discarded benign history, and
 source/payload privacy restrictions still apply.
 
+The separate **Redact local audit trails** setting defaults to on. Turning it off
+retains original local content for investigation, without disabling detection:
+rules still evaluate a sanitized view and preserve candidate attribution. With
+local redaction off, Alerts shows available original candidate values and contexts
+automatically. Redaction-on mode uses masked previews and explicit session reveal.
+Previously erased values cannot be reconstructed; older raw records are matched
+conservatively rather than guessing candidate identities. Capture-time explanations
+are historical and may still contain redactions, separate from the current view.
+Local payloads/searches/exports may contain credentials; S3 copies remain
+independently redacted on a best-effort basis. This applies to newly captured
+content and does not reconstruct or rewrite historical evidence.
+
 ## Confidence and Alert Noise
 
 Secret findings distinguish masking from credential evidence. Redaction remains
@@ -48,11 +60,74 @@ and confidence rather than inheriting this secret-specific mapping.
 
 Generic assignment identifiers are labeled **Possible secret assignment**. Extraction
 respects enclosing quoted strings and code delimiters, including escaped quotes,
-so neighboring list entries are not treated as one value. This remains a heuristic,
-not a programming-language parser or credential validator. Short or incomplete
-assignments can still be candidates; no minimum length or documentation-word
+so neighboring list entries are not treated as one value. This remains a bounded
+heuristic, not a general programming-language parser or credential validator.
+Short or incomplete assignments can still be candidates; no minimum length or documentation-word
 allowlist is used to exempt potentially real credentials. Revealed values show
 the captured candidate, not proof of a valid credential.
+
+Complete, unquoted Python-style reference expressions such as
+`password=client.get_token()`, `password=settings.password`, and
+`password=os.getenv("SERVICE_PASSWORD")` remain masked but do not by themselves
+create secret-assignment findings. A bounded tokenizer checks the complete
+right-hand side, including nested call arguments and enclosing quote/bracket
+context, before expressions are parsed. Nothing is executed. Values and preceding
+context are limited to 4,096 characters, with at most 128 expression syntax nodes.
+Calls must contain only references;
+environment lookups may use a single literal variable name, without a fallback.
+Quoted values, bare words, literal call arguments or fallbacks, malformed syntax,
+and unsupported or incomplete expressions remain candidates. Comma continuations
+are not exempted because they can introduce literal tuple values; commas inside
+balanced calls are supported. Attached hash characters, ambiguous multiline or
+quoted continuations, unavailable bounded context, and parser/resource failures
+remain alertable. Structured credential
+fields containing string values do not receive this expression exception.
+Recognized credential formats inside expressions and neighboring assignments still
+alert independently. This is syntax-based, not proof of a value's meaning: an
+unquoted credential that happens to look like a supported expression can be missed.
+The classification applies to newly captured text; it does not erase historical
+findings or reconstruct already-redacted values.
+
+Complete boolean comparison expressions and conditionals whose returned branches
+are references or `None` also remain masked without assignment findings. Literal
+string-valued fallbacks, incomplete syntax, and recognized credential formats
+inside comparisons remain eligible. These bounded syntax checks reduce code
+metadata noise; they do not exempt test files or whole conversations.
+
+An assignment value consisting of exactly four letters, digits, or underscores
+followed only by at least eight asterisks is treated as an already-masked value:
+it is still redacted, but does not itself generate a secret-assignment finding.
+This exception also requires a complete value, not the first fragment of a
+concatenation, adjacent string literals, or a tuple.
+A real credential with exactly that shape would also be missed by this heuristic.
+Other credential signals in the same event remain eligible for alerts.
+
+A complete quoted regular-expression alternation ending in
+`authorization:|bearer ` is also masked without treating `|bearer` as an
+assigned secret. Malformed or incomplete patterns, literal continuations, and
+neighboring credentials remain alertable. This narrow syntax check cannot prove
+the meaning of arbitrary text.
+
+Complete GraphQL operation variable declarations with built-in scalar types
+are masked without treating the type as a credential. The bounded check requires
+a complete declaration without default values; unsupported syntax, malformed
+declarations, and literal continuations remain alertable. A complete unquoted
+`***` assignment value is also masked without a finding. This is a representation
+heuristic: a real credential equal to `***` would be missed. Quoted values and
+attached continuations are not exempted. Neighboring credentials remain eligible.
+
+Already-redacted diagnostic values also include `[REDACTED]` followed only by
+closing punctuation or escaped quote delimiters, and the canonical four-character
+prefix/suffix preview `ghp_...[REDACTED]...6789`. Reading these masked representations
+back through a capture source does not create new credential evidence. Additional
+substantive text before or after a marker remains eligible, as do neighboring
+credentials. Complete JSON-encoded strings are decoded with the existing JSON
+parser before inspection and re-encoded afterward, so escaped newlines and quotes
+are not mistaken for credential material. Malformed or partial JSON still uses
+the conservative text scanner, and the existing nesting limit applies.
+This is a narrow representation check, not an exemption for test
+files, documentation, diagnostic commands, or whole conversations. Literal
+synthetic credentials can still alert. Existing findings are not removed.
 
 **Captured candidates** and **Secret context** omit candidates excluded by current
 text-ignore rules. **Alert candidate** means the candidate is not
@@ -134,6 +209,13 @@ formats remain detectable regardless of the enclosing field name.
 Model-request history is still context even when it contains a
 previous assistant response or tool result.
 
+A bounded shell-prompt line such as `$ GITHUB_TOKEN= git status` has an empty
+assignment followed by a command, not a token value. It is still masked, but
+does not create a verified assignment receipt. Recognition is deliberately
+conservative: populated assignments such as `GITHUB_TOKEN=git`, incomplete or
+ambiguous lines, and neighboring credentials remain alertable. It does not
+establish that a command was executed.
+
 For newly captured context and output, the alert includes a likely provider/type and a
 SHA-256 comparison fingerprint for sufficiently long recognized values. API-key
 formats of at least 16 characters also show the first four and last four characters,
@@ -169,6 +251,57 @@ Metadata-only capture, omitted bodies, or sources without those counts can leave
 findings is not proof that no secrets were passed. Review, resolve, and suppress
 these findings like other alerts. Custom text rules remain limited to supported
 recorded tool arguments.
+
+### AWS signing material
+
+Complete HTTP(S) AWS SigV4 query URLs are classified as **AWS SigV4 signed URL
+(not validated)** rather than treating their access key ID alone as a secret key.
+Recognition requires the supported algorithm, a key-ID credential scope, date,
+expiry parameter, and a 64-character hexadecimal signature, without duplicate query
+parameters. Classification is bounded to 64 KiB URLs and 100 query fields.
+HTML-escaped query separators (`&amp;`, `&#38;`, and `&#x26;`) are recognized
+without changing their representation in the recorded text. Ambiguous or
+unsupported URLs keep the conservative format-detection behavior, and recognizable
+signature and session-token parameters are still masked.
+
+For supported URLs, the credential scope, signature, and optional session token
+are masked together. The resulting finding is medium severity/confidence unless
+other strong credential evidence is present. Separate AWS signature/session-token
+query fragments and structured fields are also masked and remain alertable.
+Standalone AWS-shaped key IDs retain their existing format-based detection.
+Signing material can authorize access even though an access key ID alone cannot;
+this distinction does not establish whether a URL is valid or safe.
+
+No URL is fetched, and issuer, permissions, and signature validity are not
+verified. At capture time, a complete supported URL whose consistent signing
+date and 1-to-604800-second expiry put its nominal expiration strictly before
+the recorder's current UTC clock is still masked, but does not itself produce
+an alert or secret identifier. A URL exactly at the expiry boundary, or with
+invalid, inconsistent, missing, or unsupported expiry data, remains alertable.
+This clock-based calculation does not prove that the URL was valid or safely
+handled before expiry; an incorrect system clock can suppress a still-valid URL.
+New captures use the recorder's processing time, not the source event timestamp.
+Historical alerts and review decisions are not changed when a URL later expires.
+Other credentials in or near a URL remain independently alertable.
+For example, a separate `token=1` parameter can still trigger an
+assignment finding; short values are not automatically exempted.
+
+Signed-URL fingerprints cover the complete original URL, not just its key ID.
+A value ignore must cover
+that complete capability; ignoring only its key ID or signature does not suppress it.
+Use SHA-256 mode for complete URLs exceeding the 200-character text-pattern limit.
+URL query parameter boundaries also keep neighboring credential assignments and
+their ignore coverage separate.
+
+New candidate excerpts are centered on each candidate's own occurrence, after all
+redactions are applied, rather than reusing the first redaction's excerpt. Sensitive
+structured fields still show only a masked field label. Repeated candidates retain
+their per-occurrence ignore attribution and the first available local context.
+
+These changes apply to new captures. Historical evidence and review decisions are
+not rewritten, and old receipts cannot reconstruct missing URL context or erase
+previously retained signature fragments. Protect existing evidence and exports;
+upgrading alone does not sanitize historical data.
 
 ## Secret patterns in recorded output
 
@@ -354,6 +487,21 @@ values in the same event. They affect newly captured observations; an original
 value cannot be retroactively matched against redacted history. Existing alerts
 and review decisions are retained. Treat fingerprints as potentially sensitive
 comparison data, especially for short or easily guessed values.
+
+For assignments such as `Token: example-value` or `password="example-value"`,
+an ignore matching the complete captured value does not need the field name,
+separator, or surrounding quote delimiters. Full-assignment patterns still work.
+Partial-value or field-name-only matches do not suppress a candidate. The same
+value-span matching applies to contextual key assignments and signature parameters.
+Structured fields containing only supported authorization headers preserve each
+credential occurrence's ignore coverage; a neighboring credential, uncovered repeat,
+or unexpected extra field text remains eligible for alerts. Other sensitive-field
+strings continue to require conservative coverage of the field value.
+
+These corrections apply to new captures. Older findings without matching
+capture-time coverage remain historical evidence and may still show **Alert
+candidate**; the corrected matcher cannot reconstruct erased originals or alter
+past review decisions.
 
 ### Manage the ignore list
 

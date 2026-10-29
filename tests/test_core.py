@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
@@ -152,6 +153,277 @@ def test_contextual_secret_redaction_preserves_safe_context(template, category):
     assert not again.identifiers
 
 
+def test_aws_signed_url_redacts_capability_parameters(aws_signed_url):
+    access_id = aws_signed_url["access_id"]
+    signature = aws_signed_url["signature"]
+    session = aws_signed_url["session"]
+    original = aws_signed_url["url"]
+    clean = sanitize(original, identify=True)
+    assert access_id not in str(clean.value)
+    assert signature not in str(clean.value)
+    assert session not in str(clean.value)
+    assert "X-Amz-Date=20990930T153305Z" in str(clean.value)
+    assert clean.counts.get("aws_signed_url") == 1
+    assert not clean.counts.get("credential_format")
+    assert len(clean.identifiers) == 1
+    assert clean.identifiers[0]["provider"] == "AWS SigV4 signed URL (not validated)"
+    assert signature not in json.dumps(clean.identifiers)
+    again = sanitize(clean.value, identify=True)
+    assert again.value == clean.value
+    assert not again.counts and not again.identifiers
+
+
+@pytest.mark.parametrize("separator", ["&", "&amp;", "&#38;", "&#x26;"])
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_nominally_expired_aws_url_is_masked_without_credential_finding(
+    aws_signed_url, separator, layers, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 10, 29, tzinfo=UTC,
+    ))
+    original = aws_signed_url["url"].replace("20990930", "20260930").replace("&", separator)
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert clean.counts.get("expired_aws_signed_url") == 1
+    assert not clean.counts.get("aws_signed_url")
+    assert not clean.identifiers
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_expired_signed_url_in_sensitive_field_without_neighbor(
+    aws_signed_url, layers, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    url = aws_signed_url["url"].replace("20990930", "20260930")
+    for _ in range(layers):
+        url = json.dumps(url)
+    clean = sanitize({"access_token": url}, identify=True)
+    assert clean.value == {"access_token": "[REDACTED]"}
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert not clean.counts.get("credential_field")
+    assert not clean.identifiers
+
+
+def test_expired_signed_url_does_not_exempt_other_sensitive_field_content(
+    aws_signed_url, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    url = aws_signed_url["url"].replace("20990930", "20260930")
+    clean = sanitize({"access_token": url + " synthetic-neighbor"}, identify=True)
+    assert clean.counts.get("credential_field")
+    assert clean.value == {"access_token": "[REDACTED]"}
+
+
+def test_expired_signed_url_keeps_embedded_credential_alertable(aws_signed_url, monkeypatch):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    neighbor = "ghp_syntheticUrlNeighbor123456789"
+    url = aws_signed_url["url"].replace("20990930", "20260930") + "&other=" + neighbor
+    clean = sanitize({"access_token": url}, identify=True)
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert clean.counts["credential_format"] == 1
+    assert clean.counts["credential_field"] == 1
+    assert neighbor not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("separator", ["&", "&amp;"])
+def test_expired_signed_url_preserves_query_parameter_boundaries(
+    aws_signed_url, separator, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    url = aws_signed_url["url"].replace("20990930", "20260930").replace("&", separator)
+    clean = sanitize(url + separator + "other=synthetic-safe", identify=True)
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+    secret = "synthetic-neighbor-password"
+    clean = sanitize(url + separator + "password=" + secret, identify=True)
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert len(clean.identifiers) == 1
+    assert secret not in json.dumps(clean.value)
+    assert secret not in json.dumps(clean.identifiers)
+
+
+def test_expired_signed_url_does_not_exempt_short_token_parameter(aws_signed_url, monkeypatch):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    url = aws_signed_url["url"].replace("20990930", "20260930") + "&token=1"
+    clean = sanitize(url, identify=True)
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert clean.identifiers
+    assert "token=[REDACTED]" in str(clean.value)
+
+
+@pytest.mark.parametrize("separator", ["&", "&amp;"])
+def test_empty_url_credential_parameter_does_not_consume_neighbor(
+    aws_signed_url, separator, monkeypatch,
+):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(2026, 10, 29, tzinfo=UTC))
+    url = aws_signed_url["url"].replace("20990930", "20260930").replace("&", separator)
+    secret = "synthetic-neighbor-password"
+    captured = []
+    clean = sanitize(
+        url + separator + "token=" + separator + "password=" + secret,
+        identify=True, on_secret=lambda _, value: captured.append(value),
+    )
+    assert clean.counts["expired_aws_signed_url"] == 1
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert captured == [secret]
+    assert secret not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("variant", [
+    "future", "boundary", "invalid-date", "invalid-expiry", "excessive-expiry", "scope-mismatch",
+])
+def test_aws_url_expiry_ambiguity_remains_alertable(aws_signed_url, variant, monkeypatch):
+    monkeypatch.setattr("sitrails.redaction.utc_now", lambda: datetime(
+        2026, 9, 30, 16, 33, 5, tzinfo=UTC,
+    ))
+    url = aws_signed_url["url"].replace("20990930", "20260930")
+    if variant == "future":
+        url = url.replace("X-Amz-Expires=3600", "X-Amz-Expires=3601")
+    elif variant == "invalid-date":
+        url = url.replace("20260930T153305Z", "20261330T153305Z")
+    elif variant == "invalid-expiry":
+        url = url.replace("X-Amz-Expires=3600", "X-Amz-Expires=0")
+    elif variant == "excessive-expiry":
+        url = url.replace("X-Amz-Expires=3600", "X-Amz-Expires=604801")
+    elif variant == "scope-mismatch":
+        url = url.replace("%2F20260930%2F", "%2F20260929%2F")
+    clean = sanitize(url, identify=True)
+    assert clean.counts.get("aws_signed_url") == 1
+    assert not clean.counts.get("expired_aws_signed_url")
+    assert clean.identifiers
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("separator", ["&amp;", "&#38;", "&#x26;"])
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_html_escaped_aws_signed_url_redacts_capability(aws_signed_url, separator, layers):
+    original = aws_signed_url["url"].replace("&", separator)
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert clean.counts.get("aws_signed_url") == 1
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+    assert separator in str(clean.value) or layers > 0
+
+
+@pytest.mark.parametrize("separator", ["&amp;", "&#38;", "&#x26;"])
+def test_html_escaped_partial_aws_parameters_stay_masked(aws_signed_url, separator):
+    original = aws_signed_url["url"].replace("&", separator).replace(
+        "AWS4-HMAC-SHA256", "unsupported-algorithm",
+    )
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    assert clean.counts.get("aws_session_token")
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+
+
+def test_html_escaped_duplicate_signed_url_remains_conservative(aws_signed_url):
+    original = (aws_signed_url["url"] + "&X-Amz-Credential=" + aws_signed_url["access_id"])
+    clean = sanitize(original.replace("&", "&amp;"), identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("variant", ["duplicate", "malformed", "missing", "fragment"])
+def test_aws_signed_url_ambiguous_values_are_still_redacted(aws_signed_url, variant):
+    original = aws_signed_url["url"]
+    if variant == "duplicate":
+        original += "&X-Amz-Credential=" + aws_signed_url["access_id"]
+    elif variant == "malformed":
+        original = original.replace("AWS4-HMAC-SHA256", "unsupported-algorithm")
+    elif variant == "missing":
+        original = original.replace("X-Amz-Expires=3600&", "")
+    else:
+        original = original.split("?", 1)[1]
+        original = "?" + original
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    for key in ("signature", "session", "access_id"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+
+
+@pytest.mark.parametrize("field,category", [
+    ("X-Amz-Signature", "aws_signature"), ("X-Amz-Security-Token", "aws_session_token"),
+])
+def test_aws_signing_structured_fields_are_masked(field, category):
+    secret = "SyntheticSigningMaterial0123456789"
+    clean = sanitize({field: secret}, identify=True)
+    assert clean.value == {field: "[REDACTED]"}
+    assert clean.counts[category] == 1
+    assert secret not in json.dumps(clean.identifiers)
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_aws_signed_url_keeps_neighboring_credentials(aws_signed_url, encoded):
+    other = "ghp_syntheticSignedUrlNeighbor123456789"
+    original = aws_signed_url["url"] + "&unrelated=" + other
+    if encoded:
+        original = json.dumps(original.replace("X-Amz-Signature", "%58-Amz-Signature"))
+    clean = sanitize(original, identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert clean.counts["aws_signed_url"] == 1
+    assert other not in json.dumps(clean.value)
+    assert other not in json.dumps(clean.identifiers)
+
+
+def test_aws_session_with_other_recognized_key_is_not_downgraded(aws_signed_url):
+    other = "ghp_syntheticSessionLiteral123456789"
+    original = aws_signed_url["url"].replace(aws_signed_url["session"], other)
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts["credential_format"] >= 2
+    assert other not in json.dumps(clean.value)
+
+
+def test_candidate_context_maps_across_redaction_passes(aws_signed_url):
+    original = "first-label password=synthetic-local-password\n" + "safe context\n" * 40
+    original += "second-label " + aws_signed_url["url"] + "\n" + "safe context\n" * 40
+    original += "third-label token=ghp_syntheticContextThird123456789"
+    clean = sanitize(original, identify=True)
+    contexts = {item["provider"]: item["context"] for item in clean.identifiers}
+    assert "first-label" in contexts["Possible secret assignment (provider unknown)"]
+    signed_context = contexts["AWS SigV4 signed URL (not validated)"]
+    assert "X-Amz-Credential=[REDACTED]" in signed_context
+    assert "X-Amz-Date=20990930T153305Z" in signed_context
+    assert "third-label" in contexts["GitHub personal access token"]
+    assert all(len(context) <= 240 for context in contexts.values())
+    for secret in ("synthetic-local-password", "ghp_syntheticContextThird123456789",
+                   aws_signed_url["signature"], aws_signed_url["session"]):
+        assert secret not in json.dumps(clean.identifiers)
+
+
+def test_candidate_context_tracks_its_own_redaction():
+    original = "first-secret password=synthetic-first\n" + "safe context\n" * 40
+    original += "second-secret token=synthetic-second"
+    clean = sanitize(original, identify=True)
+    assert len(clean.identifiers) == 2
+    assert "first-secret" in clean.identifiers[0]["context"]
+    assert "second-secret" in clean.identifiers[1]["context"]
+    assert clean.identifiers[0]["context"] != clean.identifiers[1]["context"]
+    assert "synthetic-first" not in json.dumps(clean.identifiers)
+    assert "synthetic-second" not in json.dumps(clean.identifiers)
+
+
 @pytest.mark.parametrize("value", [
     "AbCd0123" * 10 + "ABCD==",
     "https://fixture.blob.core.windows.net/c?sv=2023-11-03&sp=r",
@@ -176,6 +448,39 @@ def test_structured_secret_identifier_context_is_bounded():
     assert len(clean.identifiers) == 1
     assert len(clean.identifiers[0]["context"]) <= 240
     assert "synthetic-long-field-secret" not in json.dumps(clean.identifiers)
+
+
+async def test_local_redaction_setting_is_explicit_persistent_and_backward_compatible(client):
+    http, app = client
+    current = (await http.get("/api/settings")).json()["preferences"]
+    assert current["redaction_enabled"] is True
+    updated = {**current, "redaction_enabled": False}
+    response = await http.put("/api/settings", json=updated)
+    assert response.status_code == 200
+    assert app.state.store.redaction_enabled is False
+    assert (await http.get("/api/status")).json()["redaction_enabled"] is False
+    secret = "ghp_syntheticRawApiCredential123456789"
+    event = Event(trail_id=uuid4(), source=Source(type="fixture", name="Fixture", instance="local"),
+                  actor=Actor(type="human", name="Fixture"), kind="user.message",
+                  subject="Local retention check")
+    app.state.store.append(event, {"password": secret})
+    descriptor = (await http.get(f"/api/events/{event.event_id}/payload")).json()
+    assert descriptor["redaction_enabled"] is False
+    payload = await http.get(f"/api/objects/{descriptor['payload_ref']}")
+    assert payload.status_code == 200 and secret in payload.text
+    assert payload.headers["cache-control"] == "no-store"
+    legacy = {key: value for key, value in updated.items() if key != "redaction_enabled"}
+    assert (await http.put("/api/settings", json=legacy)).status_code == 200
+    assert app.state.store.redaction_enabled is False
+    assert (await http.put("/api/settings", json={**updated, "redaction_enabled": "false"}
+                          )).status_code == 422
+    assert app.state.store.redaction_enabled is False
+    assert (await http.put("/api/settings", json={**updated, "s3_redaction_enabled": False}
+                          )).status_code == 422
+    response = await http.put("/api/settings", json=current)
+    assert response.status_code == 200
+    assert app.state.store.redaction_enabled is True
+    assert secret in (await http.get(f"/api/objects/{descriptor['payload_ref']}")).text
 
 
 @pytest.mark.parametrize("field", [
@@ -247,6 +552,76 @@ def test_review_assignment_placeholders_preserve_punctuation(original):
     assert not clean.identifiers
 
 
+@pytest.mark.parametrize("original", [
+    r'token=[REDACTED]\"', r'token=[REDACTED]\\\"',
+    r"token=[REDACTED]\'", r'api-key: [REDACTED]\"}',
+    r'password=\"[REDACTED]\"',
+    "token=ghp_...[REDACTED]...6789",
+    r'token=ghp_...[REDACTED]...6789\"',
+])
+def test_masked_diagnostic_values_do_not_create_secret_candidates(original):
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    "[REDACTED]synthetic-secret", "synthetic-secret[REDACTED]",
+    "ghp_...[REDACTED]...6789synthetic-secret", r'[REDACTED]\"synthetic-secret',
+    "[REDACTED]')=='route/path'",
+])
+def test_mask_marker_does_not_exempt_other_credential_text(value):
+    clean = sanitize(f"token={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    "token=[REDACTED]\nnext_line()",
+    "assert normalize('https://example.invalid/?token=[REDACTED]')=='route/path'\n",
+    "token=[REDACTED]\n]",
+])
+@pytest.mark.parametrize("layers", [1, 2])
+def test_json_quoted_masked_diagnostics_do_not_alert(text, layers):
+    original = text
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert clean.value == original
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+def test_json_quoted_diagnostics_preserve_neighboring_credentials(layers):
+    secret = "ghp_syntheticQuotedDiagnostic123456789"
+    original = f"token=[REDACTED]\npassword={secret}"
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert secret not in str(clean.value)
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    '"token=synthetic-secret', '"token=synthetic-secret" trailing',
+    r'"token=synthetic\qsecret"',
+])
+def test_invalid_json_diagnostics_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_json_escaped_assignment_name_still_alerts():
+    original = r'"\u0070assword=synthetic-secret"'
+    clean = sanitize(original, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+    assert "synthetic-secret" not in str(clean.value)
+
+
 @pytest.mark.parametrize("original,secret", [
     ('password=")"', ")"), ("password=')'", ")"), ("password=)))", ")))"),
     ('password="synthetic-unclosed', '"synthetic-unclosed'),
@@ -282,6 +657,109 @@ def test_assignment_code_lists_do_not_cross_quoted_boundaries(original):
     assert not clean.counts and not clean.identifiers and not originals
 
 
+def test_regex_authorization_alternative_is_masked_without_a_finding():
+    text = r'r"(?i)^.*(?:password|access.token|client.secret|authorization:|bearer ).*$"'
+    clean = sanitize(text, identify=True)
+    assert clean.counts["secret_assignment"]
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+    assert "[REDACTED]" in str(clean.value)
+
+
+def test_repeated_regex_authorization_alternatives_preserve_neighbor():
+    text = r'r"(?i)^.*(?:password|authorization:|bearer ).*$"'
+    secret = "ghp_syntheticRegexNeighbor123456789"
+    clean = sanitize(text + " " + text + " " + secret, identify=True)
+    assert clean.counts["secret_assignment"] == 2
+    assert not clean.counts.get("verified_secret_assignment")
+    assert clean.counts["credential_format"] == 1
+    assert len(clean.identifiers) == 1
+    assert secret not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("text", [
+    "mutation Example($id: ID!, $access_token: String!, $enabled: Boolean!) Result!",
+    "query Example($access_token: String, $values: [String!]!) { viewer { id } }",
+    "mutation Example($id: ID!, $access_token: String!) Result!",
+])
+def test_graphql_variable_type_is_masked_without_secret_finding(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts["secret_assignment"]
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+    assert "[REDACTED]" in str(clean.value)
+
+
+@pytest.mark.parametrize("text", [
+    "access_token: String!",
+    "mutation Example($access_token: String!suffix) Result!",
+    "mutation Example($access_token: String! = \"synthetic-password\") Result!",
+    "mutation Example($access_token: String!",
+    'mutation Example($access_token: "String!") Result!',
+    'mutation Example($access_token: String!) + "synthetic-password"',
+    'mutation Example($access_token: String!) = "synthetic-password"',
+    'mutation Example($access_token: String!) "synthetic-password"',
+    'mutation Example($access_token: String!), "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!) + "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!) = "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!) "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!), "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!)'
+    + " " * 4097 + '+ "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!) Result!'
+    + " " * 4097 + '+ "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!)\n'
+    '    + "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!)\n'
+    '    or "synthetic-password"',
+    'mutation Example($access_token: String!, $enabled: Boolean!)\n'
+    '    "synthetic-password"',
+])
+def test_graphql_type_ambiguity_remains_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_graphql_default_with_recognized_credential_stays_alertable():
+    secret = "ghp_syntheticGraphqlDefaultCredential123456789"
+    text = f'mutation Example($access_token: String! = "{secret}") Result!'
+    clean = sanitize(text, identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+    assert secret not in json.dumps(clean.value)
+
+
+def test_complete_three_star_marker_is_masked_without_a_finding():
+    clean = sanitize("access_token: ***", identify=True)
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+    assert clean.value == "access_token: [REDACTED]"
+
+
+@pytest.mark.parametrize("value", [
+    "***literal", "*** + 'synthetic-password'", "***, 'synthetic-password'",
+    "'***'", '"***"', "***#synthetic-password",
+])
+def test_three_star_marker_continuations_remain_alertable(value):
+    clean = sanitize("access_token: " + value, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    'authorization:|bearer', '"authorization:|bearer"',
+    'r"(?:password|authorization:|bearer',
+    'r"(?:password|authorization:|bearer-synthetic-secret )"',
+    'r"(?:password|authorization:|bearer )" password=synthetic-neighbor',
+])
+def test_regex_alternative_ambiguity_and_neighbor_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
 @pytest.mark.parametrize("original,expected,originals", [
     ("cases=[('token: documentation',1),('password=synthetic-neighbor',1)]",
      "cases=[('token: [REDACTED]',1),('password=[REDACTED]',1)]",
@@ -315,6 +793,223 @@ def test_review_format_assignment_has_one_identifier():
     clean = sanitize(f"token={secret})", identify=True)
     assert clean.value == "token=[REDACTED])"
     assert len(clean.identifiers) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "$ GITHUB_TOKEN= git status",
+    "host:~ user$ GITHUB_TOKEN= git -C . status",
+    "$ SERVICE_PASSWORD= python --version",
+    "Output:\n$ GITHUB_TOKEN=\tgit status\nFinished.",
+    json.dumps("$ GITHUB_TOKEN= git status"),
+])
+def test_shell_prompt_empty_assignment_masks_without_credential_evidence(text):
+    clean = sanitize({"response": text}, identify=True)
+    assert "[REDACTED]" in clean.value["response"]
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    "$ GITHUB_TOKEN=git status",
+    '$ GITHUB_TOKEN="git" status',
+    '$ GITHUB_TOKEN= "git" status',
+    "$ GITHUB_TOKEN= git",
+    "$ GITHUB_TOKEN= git status\\",
+    "$ GITHUB_TOKEN= git 'unterminated",
+    "$ GITHUB_TOKEN= git$(synthetic) status",
+    "$ GITHUB_TOKEN= git status; echo done",
+    "A price $ GITHUB_TOKEN= git status",
+    "example: $ GITHUB_TOKEN= git status",
+    "$ GITHUB_TOKEN = git status",
+    r"$ GITHUB_TOKEN= git status\ncontinuation",
+    "$ GITHUB_TOKEN= git " + "x" * 4097,
+    "x" * 513 + "$ GITHUB_TOKEN= git status",
+])
+def test_ambiguous_shell_prompt_assignments_remain_candidates(text):
+    clean = sanitize({"response": text}, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_shell_prompt_empty_assignment_preserves_neighbor_and_repetition():
+    text = (
+        "$ GITHUB_TOKEN= git status\n"
+        "$ GITHUB_TOKEN= git status\n"
+        "GITHUB_TOKEN=git\n"
+        "password=synthetic-neighbor-secret"
+    )
+    clean = sanitize({"response": text}, identify=True, include_originals=True)
+    assert clean.counts["secret_assignment"] == 4
+    assert clean.counts["verified_secret_assignment"] == 2
+    assert {item["secret_value"] for item in clean.identifiers} == {
+        "git", "synthetic-neighbor-secret",
+    }
+
+
+def test_shell_prompt_with_recognized_credential_argument_remains_detectable():
+    credential = "ghp_syntheticShellArgument123456789"
+    clean = sanitize({"response": "$ GITHUB_TOKEN= git show " + credential}, identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert len(clean.identifiers) == 1
+    assert credential not in json.dumps(clean.value)
+
+
+def test_shell_prompt_preserves_embedded_assignment():
+    secret = "synthetic-argument-password"
+    clean = sanitize({"response": "$ GITHUB_TOKEN= git show password=" + secret}, identify=True)
+    assert clean.counts["secret_assignment"] == 2
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert len(clean.identifiers) == 1
+    assert secret not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("expression", [
+    "client.get_token()", "load_token(config)", "build_token(config=current.config)",
+    "settings.password", 'os.environ["SERVICE_PASSWORD"]',
+    'os.getenv("SERVICE_PASSWORD")', 'os.environ.get("SERVICE_PASSWORD")',
+    "credentials[password_field]", "load_token(build_config(settings))",
+])
+def test_assignment_expressions_are_masked_without_credential_evidence(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.value == "password=[REDACTED]"
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
+    "(left == right)", "(enabled is True)", "(category == 'credential_field')",
+    "(category == 'credential_field' and enabled is True)",
+    "self._remember_secret if retain_secrets else None",
+    "get_value() if enabled else config.password",
+])
+def test_boolean_and_conditional_reference_assignments_do_not_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
+    "(enabled and 'synthetic-fallback')", "(lookup() or 'synthetic-fallback')",
+    "get_value() if enabled else 'synthetic-fallback'", "(left == right",
+])
+def test_boolean_or_conditional_literal_values_still_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_boolean_comparison_keeps_recognized_credential_evidence():
+    secret = "ghp_syntheticComparisonCredential123456789"
+    clean = sanitize(f"password=(value == '{secret}')", identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+    assert secret not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("value", [
+    '"client.get_token()"', 'load_token("synthetic-literal-password")',
+    'load_token(password="synthetic-literal-password")', "load_token(", "d",
+    '"settings.password"', '"load_token(config)"',
+    'load_token(value=1234)', 'load_token(**options)',
+    'load_token(' + "config" + ".value" * 80 + ')',
+    'load_token(' + "x" * 4096 + ')',
+])
+def test_ambiguous_or_literal_assignment_expressions_remain_candidates(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.value == "password=[REDACTED]"
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("value", [
+    'client.get_token() + "synthetic-literal-password"',
+    'client.get_token() if enabled else "synthetic-literal-password"',
+    'client.get_token() or "synthetic-literal-password"',
+    'client.get_token() ["synthetic-literal-password"]',
+    'client.get_token(), "synthetic-literal-password"',
+    'settings.password,"synthetic-literal-password"',
+    'os.getenv("SERVICE_PASSWORD", "synthetic-literal-password")',
+    'os.getenv("SERVICE_PASSWORD",default="synthetic-literal-password")',
+    'os.environ.get("SERVICE_PASSWORD","synthetic-literal-password")',
+    r'\"client.get_token()\"',
+])
+def test_assignment_expression_prefix_does_not_exempt_literals(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_assignment_expression_preserves_recognized_credentials():
+    credential = "ghp_syntheticExpressionCredential123456789"
+    clean = sanitize(f'password=os.getenv("{credential}")', identify=True)
+    assert credential not in str(clean.value)
+    assert clean.counts["credential_format"] == 1
+    assert any("GitHub" in identifier["provider"] for identifier in clean.identifiers)
+
+
+@pytest.mark.parametrize("text", [
+    "password=Synthetic.Pass#2024!",
+    "token=client.get_token()#synthetic-literal",
+    'password=client.get_token() "synthetic-literal-password"',
+    'connect(password=client.get_token()\n    or "synthetic-fallback")',
+    'password="abcd********" + "synthetic-cleartext"',
+    'password="abcd********" "synthetic-cleartext"',
+    'password="abcd********", "synthetic-cleartext"',
+    'connect(password="abcd********"\n    "synthetic-cleartext")',
+    'connect(password="abcd********"\n    or "synthetic-cleartext")',
+    'connect(password=client.get_token()\n    "synthetic-cleartext")',
+    'password=(client.get_token()\n    or "synthetic-fallback")',
+    'password=load_token(config, "synthetic-literal-password")',
+    'connect(password=load_token(config, "synthetic-literal-password"))',
+    'password=client.get_token()\\\n or "synthetic-fallback"',
+])
+def test_review_complete_assignment_values_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("text", [
+    "password=load_token(config, current.config)",
+    "connect(password=settings.password)",
+    "connect(password=load_token(config, current.config))",
+    "password=load_token(config,\n    current.config)",
+    "password=client.get_token() # ordinary comment",
+    '`password=load_token(config, current.config)`',
+    'text = "password=settings.password"',
+])
+def test_review_balanced_assignment_expressions_do_not_alert(text):
+    clean = sanitize(text, identify=True)
+    assert "[REDACTED]" in str(clean.value)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+def test_review_assignment_parser_memory_error_remains_alertable(monkeypatch):
+    def exhausted_parser(*args, **kwargs):
+        raise MemoryError("Synthetic parser exhaustion")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sitrails.redaction.ast.parse", exhausted_parser)
+        clean = sanitize("password=client.get_token()", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_review_assignment_parser_resource_limit_remains_alertable():
+    value = "(" * 120 + "~" * 3000 + "config.password" + ")" * 120
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_review_complete_assignment_context_limit_remains_alertable():
+    clean = sanitize("prefix " * 600 + "password=client.get_token()", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
 
 
 def test_live_redaction_can_preserve_engine_reported_reasoning():

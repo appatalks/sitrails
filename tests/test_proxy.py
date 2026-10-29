@@ -142,6 +142,27 @@ async def test_roundtrip_api_search_export_and_security(client):
     assert app.state.recorder.active == 0
 
 
+async def test_cross_site_dashboard_navigation_preserves_api_boundary(client):
+    http, _ = client
+    navigation = {
+        "sec-fetch-site": "cross-site",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+    }
+    page = await http.get("/", headers=navigation)
+    assert page.status_code == 200
+    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    for path, headers in [
+        ("/api/status", navigation),
+        ("/assets/app.js", navigation),
+        ("/", {**navigation, "sec-fetch-dest": "iframe"}),
+        ("/", {**navigation, "sec-fetch-mode": "cors"}),
+        ("/", {**navigation, "origin": "https://example.invalid"}),
+    ]:
+        assert (await http.get(path, headers=headers)).status_code == 403
+    assert (await http.post("/", headers=navigation)).status_code == 403
+
+
 async def test_stream_bytes_passthrough_secrets_usage_and_tools(settings):
     raw = b"".join(
         [

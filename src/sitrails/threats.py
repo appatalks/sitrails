@@ -89,6 +89,7 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
 
 SECRET_SIGNAL_CATEGORIES = (
     "credential_format", "private_key", "jwt", "verified_authorization",
+    "aws_signed_url", "aws_signature", "aws_session_token",
     "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
     "verified_secret_assignment", "credential_field", *SECRET_PATTERNS,
 )
@@ -147,6 +148,9 @@ def detect_context_secrets(
         "azure_shared_key": "Azure shared access key field",
         "azure_api_key": "Azure service key field",
         "sas_signature": "SAS signature parameter",
+        "aws_signed_url": "AWS SigV4 signed URL",
+        "aws_signature": "AWS signing signature parameter",
+        "aws_session_token": "AWS session token parameter",
         "verified_secret_assignment": "secret assignment",
         "credential_field": "sensitive credential value",
     }
@@ -190,6 +194,13 @@ def detect_context_secrets(
         basis = (
             "Medium confidence from credential-like syntax or an explicit sensitive field; "
             "this may be example text. "
+        )
+    if any(redactions.get(category, 0) for category in (
+        "aws_signed_url", "aws_signature", "aws_session_token",
+    )):
+        basis += (
+            "AWS signing material is not an AWS secret access key. URL validity, expiry, "
+            "permissions, and successful access are not verified; no URL is fetched. "
         )
     if output:
         return [Finding(

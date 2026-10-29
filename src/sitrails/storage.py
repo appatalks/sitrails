@@ -38,7 +38,13 @@ from sitrails.models import (
     TrailQuery,
     now,
 )
-from sitrails.redaction import parse_json, pattern_signature, sanitize, validate_ignore_pattern
+from sitrails.redaction import (
+    parse_json,
+    pattern_signature,
+    retain_unredacted,
+    sanitize,
+    validate_ignore_pattern,
+)
 from sitrails.threat_sequences import (
     MAX_HISTORY,
     WINDOW,
@@ -240,6 +246,9 @@ class Store:
         self.audit_trails_enabled = (
             not isinstance(preferences, dict)
             or preferences.get("audit_trails_enabled") is not False
+        )
+        self.redaction_enabled = (
+            not isinstance(preferences, dict) or preferences.get("redaction_enabled") is not False
         )
         resumed = self.preferences("audit-resume-after")
         self.audit_resume_after = (
@@ -821,6 +830,8 @@ class Store:
                     tool_count += 1
                     try:
                         payload = self.objects.get(event.payload_ref) if event.payload_ref else None
+                        if event.attributes.get("local_redaction") == "disabled":
+                            payload = sanitize(payload).value
                     except (OSError, ValueError):
                         unavailable += 1
                     else:
@@ -887,6 +898,7 @@ class Store:
 
     def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
         reference = event.payload_ref
+        unredacted = event.attributes.get("local_redaction") == "disabled"
         if reference is None:
             recovered = db.execute(
                 "SELECT envelope FROM events WHERE kind='capture.payload' AND "
@@ -894,9 +906,12 @@ class Store:
                 "ORDER BY seq DESC LIMIT 1", (str(event.event_id),),
             ).fetchone()
             if recovered is not None:
-                reference = Event.model_validate_json(recovered["envelope"]).payload_ref
+                recovered_event = Event.model_validate_json(recovered["envelope"])
+                reference = recovered_event.payload_ref
+                unredacted = recovered_event.attributes.get("local_redaction") == "disabled"
         try:
-            return self.objects.get(reference) if reference else None
+            payload = self.objects.get(reference) if reference else None
+            return sanitize(payload).value if unredacted else payload
         except (OSError, ValueError):
             return None
 
@@ -983,6 +998,7 @@ class Store:
         items: list[JsonValue] = [dict(row) for row in rows]
         return {
             "items": items, "total": total, "coverage": coverage, "sources": sources,
+            "redaction_enabled": self.redaction_enabled,
             "rule_version": RULE_VERSION,
             "notice": "Recorded evidence only; no blocking or independent filesystem/network "
             "observation. Secret findings use recognized-format redaction counts, "
@@ -1049,6 +1065,7 @@ class Store:
 
     def _sanitize_event(
         self, event: Event, payload: JsonValue, *, retain_secrets: bool = False,
+        local: bool = False,
     ) -> tuple[Event, JsonValue]:
         preserve_reasoning = (
             event.source.type == "copilot_session"
@@ -1086,6 +1103,7 @@ class Store:
                 },
                 on_secret=self._remember_secret if retain_secrets else None,
                 ignore_patterns=patterns,
+                include_originals=local and not self.redaction_enabled,
             )
             counts.update(body.counts)
             body_value = body.value
@@ -1093,11 +1111,21 @@ class Store:
                 attributes = dict(clean.attributes)
                 attributes["context_identifiers"] = [dict(item) for item in body.identifiers]
                 clean = clean.model_copy(update={"attributes": attributes})
+        if local and not self.redaction_enabled:
+            retained = Event.model_validate(retain_unredacted(
+                event.model_dump(mode="json"), omit_reasoning=not preserve_reasoning,
+            ))
+            attributes = dict(retained.attributes)
+            if "context_identifiers" in clean.attributes:
+                attributes["context_identifiers"] = clean.attributes["context_identifiers"]
+            attributes["local_redaction"] = "disabled"
+            clean = retained.model_copy(update={"attributes": attributes})
+            body_value = retain_unredacted(payload, omit_reasoning=not preserve_reasoning)
         clean = clean.model_copy(update={"payload_ref": None, "redactions": dict(counts)})
         return clean, body_value
 
     def _prepare(self, event: Event, payload: JsonValue) -> Event:
-        clean, body = self._sanitize_event(event, payload, retain_secrets=True)
+        clean, body = self._sanitize_event(event, payload, retain_secrets=True, local=True)
         if payload is not None and (
             not self.audit_trails_enabled
             or self.audit_resume_after is not None and event.timestamp < self.audit_resume_after
@@ -1205,8 +1233,9 @@ class Store:
                 is None for identity in (relationship.source_event_id, relationship.target_event_id)
             ):
                 continue
+            document = relationship.model_dump(mode="json")
             clean = Relationship.model_validate(
-                sanitize(relationship.model_dump(mode="json")).value
+                sanitize(document).value if self.redaction_enabled else retain_unredacted(document)
             )
             db.execute(
                 "INSERT INTO relationships VALUES (?,?,?,?)",
@@ -1785,10 +1814,50 @@ class Store:
                 if isinstance(item, dict) else item
                 for item in identifiers
             ]
+            if self.redaction_enabled:
+                identifiers = [
+                    {key: value for key, value in item.items()
+                     if key not in {"secret_value", "secret_context"}}
+                    if isinstance(item, dict) else item for item in identifiers
+                ]
+            else:
+                regenerated: list[dict[str, str]] = []
+                if (selected.attributes.get("local_redaction") == "disabled"
+                        and selected.payload_ref and any(
+                            isinstance(item, dict) and ("secret_value" not in item
+                                                        or "secret_context" not in item)
+                            for item in identifiers
+                        )):
+                    try:
+                        payload = self.objects.get(selected.payload_ref)
+                        regenerated = sanitize(
+                            payload, omit_reasoning=False, identify=True, include_originals=True,
+                        ).identifiers
+                    except (OSError, ValueError, RecursionError):
+                        pass
+                for item in identifiers:
+                    if not isinstance(item, dict):
+                        continue
+                    with self._session_secrets_lock:
+                        cached = self._session_secrets.get(str(item.get("reveal_id", "")))
+                    if "secret_value" not in item and cached is not None:
+                        item["secret_value"] = cached
+                    identity = ("provider", "location", "fingerprint") if item.get(
+                        "fingerprint",
+                    ) else ("provider", "location", "mask", "context")
+                    matches = [candidate for candidate in regenerated
+                               if all(candidate.get(key) == item.get(key) for key in identity)
+                               and (cached is None or candidate.get("secret_value") == cached)]
+                    if len(matches) == 1:
+                        for key in ("secret_value", "secret_context"):
+                            if key in matches[0]:
+                                item.setdefault(key, matches[0][key])
         return {
             "event_id": str(event_id),
             "evidence_event_id": str(selected.event_id),
             "payload_ref": selected.payload_ref,
+            "redaction_enabled": selected.attributes.get("local_redaction") != "disabled",
+            "local_redaction_enabled": self.redaction_enabled,
             "redactions": {key: count for key, count in selected.redactions.items()},
             "context_identifiers": identifiers,
             "recovered": selected.event_id != original.event_id,
@@ -2013,6 +2082,7 @@ class Store:
                 )
         if key == "user-settings" and isinstance(value, dict):
             self.audit_trails_enabled = value.get("audit_trails_enabled") is not False
+            self.redaction_enabled = value.get("redaction_enabled") is not False
 
     def events(
         self,

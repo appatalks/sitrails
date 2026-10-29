@@ -10,6 +10,7 @@ import anyio
 from pydantic import JsonValue
 
 from sitrails.config import Settings
+from sitrails.redaction import sanitize
 from sitrails.s3_credentials import KeyringUnavailable, S3CredentialStore
 from sitrails.storage import Store, canonical
 
@@ -97,9 +98,19 @@ class S3Forwarder:
             if stop is not None and stop.is_set():
                 break
             payload = self.store.objects.get(event.payload_ref) if event.payload_ref else None
+            payload = sanitize(payload, omit_reasoning=False).value
+            document = sanitize(event.model_dump(mode="json", exclude={"redactions"}),
+                                omit_reasoning=False).value
+            assert isinstance(document, dict)
+            document["redactions"] = {
+                str(sanitize(key).value): value for key, value in event.redactions.items()
+            }
+            document["payload_ref"] = (
+                hashlib.sha256(canonical(payload)).hexdigest() if payload is not None else None
+            )
             body = canonical({
                 "schema_version": 1,
-                "event": event.model_dump(mode="json"),
+                "event": document,
                 "payload": payload,
             })
             key = "/".join(filter(None, (
@@ -122,6 +133,7 @@ class S3Forwarder:
             pending = db.execute("SELECT count(*) FROM events WHERE seq>?", (after,)).fetchone()[0]
         return {
             "enabled": True, "bucket": self.bucket, "prefix": self.prefix,
+            "redaction_enabled": True,
             "pending_events": pending, "last_error": self.last_error,
         }
 

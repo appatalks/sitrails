@@ -74,9 +74,14 @@ class LocalBoundary:
                 scope, receive, send
             )
             return
-        if (origin is not None and origin != f"http://{host}") or headers.get(
-            "sec-fetch-site"
-        ) == "cross-site":
+        dashboard_navigation = (
+            scope["method"] == "GET" and scope["path"] == "/" and origin is None
+            and headers.get("sec-fetch-mode") == "navigate"
+            and headers.get("sec-fetch-dest") == "document"
+        )
+        if (origin is not None and origin != f"http://{host}") or (
+            headers.get("sec-fetch-site") == "cross-site" and not dashboard_navigation
+        ):
             await JSONResponse({"detail": "Cross-origin access is not allowed"}, 403)(
                 scope, receive, send
             )
@@ -119,6 +124,7 @@ def create_app(
     preferences = UserPreferences.model_validate(saved) if saved is not None else defaults
     capabilities = {
         "audit_trails_enabled": True,
+        "redaction_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "vscode_usage_enabled": settings.copilot_auto_discover,
@@ -304,6 +310,13 @@ def create_app(
             otel_metrics.record_rejection("Recorder storage failed during metric export")
         return JSONResponse({"detail": "Database operation failed; check recorder storage"}, 503)
 
+    @app.get("/api/ready")
+    async def ready() -> dict[str, JsonValue]:
+        return {
+            "service": "sitrails", "version": __version__,
+            "ready": not startup.shutting_down and not startup.restarting,
+        }
+
     @app.get("/api/status")
     async def status() -> dict[str, JsonValue]:
         degraded = (
@@ -344,6 +357,7 @@ def create_app(
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
             "audit_trails_enabled": store.audit_trails_enabled,
+            "redaction_enabled": store.redaction_enabled,
             "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
             if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
@@ -729,6 +743,10 @@ def create_app(
                 })
             if "retention_days" not in desired.model_fields_set:
                 desired = desired.model_copy(update={"retention_days": preferences.retention_days})
+            if "redaction_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "redaction_enabled": preferences.redaction_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"

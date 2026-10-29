@@ -59,6 +59,12 @@ your AI tools. For assisted setup and optional Copilot content export, follow
 the [VS Code setup guide](docs/VSCODE_SETUP.md). Review
 [benefits and coverage gaps](docs/BENEFITS_AND_GAPS.md) before relying on capture.
 
+The desktop launcher checks lightweight HTTP readiness separately from detailed
+capture and forwarding health. If it reports that the recorder is still starting,
+the background process remains running; try opening Sitrails again in a moment.
+An exited process is reported as a startup failure. Check `launcher.log` in the
+data directory if the recorder does not become ready.
+
 ### Desktop tray
 
 The one-command installer includes tray and S3 forwarding dependencies on macOS
@@ -86,6 +92,9 @@ alerts do not affect the color. See [confidence and alert noise](docs/ALERT_RULE
 **Quit Sitrails** cleanly stops the recorder and tray without deleting evidence. If model requests are
 active or shutdown fails, the tray stays open so you can retry. Quitting does
 not change your login-startup preferences.
+The shutdown request runs outside the tray UI thread. While it is pending, the
+tooltip reports **quitting** and repeated Quit clicks do not send extra requests.
+Other menu actions remain available; failed requests return to the retryable state.
 
 ### Start at login
 
@@ -121,6 +130,9 @@ Tray diagnostics are saved in `tray.log` in the Sitrails data directory.
 Evidence stays on your workstation unless you explicitly enable optional S3
 forwarding. Review recording settings and purge local logs when needed.
 Redaction is best-effort; recorded evidence can still be sensitive.
+Local redaction can be disabled explicitly in Settings for investigation; local
+records and exports can then contain plaintext credentials. S3 forwarding still
+sanitizes its own copy. See the [privacy disclosure](docs/PRIVACY.md).
 
 ## Documentation
 

@@ -88,8 +88,11 @@ No bucket creation or remote deletion is performed.
 **Enabling forwarding uploads all retained captured events, including history,
 not only events recorded after enabling it.** Every capture source goes through
 the same persisted-event reader: Copilot sessions, EVA, LM Studio, proxy, and
-OTLP trace/usage events. Only already-redacted, committed event envelopes and
-their integrity-checked payloads are uploaded. Metadata-only events have a null
+OTLP trace/usage events. Committed event envelopes and their integrity-checked
+payloads are independently sanitized immediately before upload, including raw
+historical records captured with local redaction disabled. Local evidence is not
+rewritten; the outbound payload reference describes the sanitized copy.
+Metadata-only events have a null
 payload. Existing recorded bodies remain eligible even if new recording is now
 metadata-only. Redaction is best-effort; remote copies can contain sensitive data.
 
@@ -181,6 +184,11 @@ selection are needed. The model proxy is disabled unless explicitly configured.
 **Redacted payload capture is on by default**, including saved message content,
 tool arguments/results, and supported model input/output. Earlier metadata-only
 records can recover available source payloads without overwriting original evidence.
+For local investigation, **Settings > Recording > Redact local audit trails** can
+be turned off explicitly. New local content and exports can then contain plaintext
+credentials. Detection still uses a sanitized view, S3 forwarding remains redacted,
+and source/body/reasoning restrictions still apply. Re-enabling redaction does not
+rewrite raw history. See the [privacy disclosure](PRIVACY.md).
 
 Sitrails automatically discovers native VS Code/Insiders workspace sessions
 and Copilot SDK sessions under the standard local stores. It watches files

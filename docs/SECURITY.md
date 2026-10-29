@@ -4,7 +4,9 @@ The workstation owner and local processes are trusted. Sitrails is not a
 multi-user server, network service, or hardened isolation boundary.
 
 - Listener is fixed to `127.0.0.1`; no configurable public bind.
-- Host and browser Origin/Fetch-Site checks reject remote and cross-site use.
+- Host and browser Origin/Fetch-Site checks reject remote and cross-site API use.
+  Cross-site top-level GET navigation to the dashboard is allowed; cross-site
+  requests to APIs, assets, and embedded frames remain blocked.
   CORS is disabled. UI and API are same-origin. No external scripts or fonts.
   Cross-origin browser applications cannot call this proxy directly; use a
   backend client. This is intentional protection, not configurable permissive CORS.
