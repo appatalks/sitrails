@@ -124,6 +124,8 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
 
     pytest.importorskip("PIL.Image")
     updated = threading.Event()
+    quit_result = threading.Event()
+    stopped_result = threading.Event()
     opened = []
     icons = []
     shutdown_requests = []
@@ -190,6 +192,8 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
             assert platform != "darwin" or threading.get_ident() == main_thread
             self._title = value
             updated.set()
+            if "quit failed" in value:
+                quit_result.set()
 
         @property
         def icon(self):
@@ -228,13 +232,24 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
             ]
             self.menu.items[3].action()
             if quit_mode in {"busy-then-retry", "timeout-then-retry"}:
-                drain_ui()
+                if platform == "darwin":
+                    while not quit_result.is_set():
+                        queued.get(timeout=3)()
+                else:
+                    assert quit_result.wait(3)
                 assert not self.stopped
                 assert "quit failed" in self.title
                 self.menu.items[3].action()
+            if platform == "darwin":
+                while not stopped_result.is_set():
+                    queued.get(timeout=3)()
+            else:
+                assert stopped_result.wait(3)
 
         def stop(self):
+            assert platform != "darwin" or threading.get_ident() == main_thread
             self.stopped = True
+            stopped_result.set()
 
     backend = SimpleNamespace(
         Icon=Icon, Menu=Menu,
@@ -256,6 +271,95 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
     assert icons[0].stopped
     assert len(shutdown_requests) == (2 if quit_mode.endswith("retry") else 1)
     assert not any(thread.name == "sitrails-tray" for thread in threading.enumerate())
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_quit_menu_stays_responsive_during_shutdown_request(monkeypatch, tmp_path, platform):
+    import sys
+    import threading
+    from queue import Empty, Queue
+    from types import ModuleType
+
+    pytest.importorskip("PIL.Image")
+    queued = Queue()
+    release = threading.Event()
+    timed_out = threading.Event()
+    shutdown_started = threading.Event()
+    stopped = threading.Event()
+    shutdown_requests = []
+    opened = []
+    main_thread = threading.get_ident()
+    helpers = ModuleType("PyObjCTools.AppHelper")
+    helpers.callAfter = queued.put
+    monkeypatch.setitem(sys.modules, "PyObjCTools", ModuleType("PyObjCTools"))
+    monkeypatch.setitem(sys.modules, "PyObjCTools.AppHelper", helpers)
+    monkeypatch.setattr("sitrails.tray.sys.platform", platform)
+    original_client = httpx.Client
+
+    def handle(request):
+        shutdown_requests.append(request)
+        shutdown_started.set()
+        if not release.wait(0.5):
+            timed_out.set()
+            raise httpx.ReadTimeout("Synthetic delayed shutdown", request=request)
+        return httpx.Response(200, json={"shutting_down": True})
+
+    monkeypatch.setattr("sitrails.tray.httpx.Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    monkeypatch.setattr("sitrails.tray.alert_status", lambda client: TrayStatus("green", "Ready"))
+    monkeypatch.setattr("sitrails.tray.webbrowser.open", opened.append)
+
+    class Menu:
+        SEPARATOR = object()
+
+        def __init__(self, *items):
+            self.items = items
+
+    class Icon:
+        HAS_MENU = True
+
+        def __init__(self, name, image, title, menu):
+            self.menu = menu
+            self.icon = image
+            self.title = title
+
+        def run(self, setup):
+            setup(self)
+            while True:
+                try:
+                    queued.get_nowait()()
+                except Empty:
+                    break
+            try:
+                self.menu.items[3].action()
+                assert not timed_out.is_set(), "Quit blocked the menu on the HTTP request"
+                assert not stopped.is_set()
+                assert shutdown_started.wait(3)
+                self.menu.items[3].action()
+                assert len(shutdown_requests) == 1
+                self.menu.items[1].action()
+                assert opened == ["http://127.0.0.1:8765"]
+                release.set()
+                if platform == "darwin":
+                    while not stopped.is_set():
+                        queued.get(timeout=3)()
+                else:
+                    assert stopped.wait(3)
+            finally:
+                release.set()
+
+        def stop(self):
+            if platform == "darwin":
+                assert threading.get_ident() == main_thread
+            stopped.set()
+
+    monkeypatch.setitem(sys.modules, "pystray", SimpleNamespace(
+        Icon=Icon, Menu=Menu,
+        MenuItem=lambda text, action, **kwargs: SimpleNamespace(text=text, action=action),
+    ))
+    run_tray("http://127.0.0.1:8765", state_directory=tmp_path / "tray-state")
+    assert stopped.is_set()
 
 
 def test_tray_missing_dependencies_are_actionable(monkeypatch, tmp_path):

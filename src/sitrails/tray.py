@@ -94,6 +94,8 @@ def _run_tray(base: str) -> None:
 
     stopped = threading.Event()
     quit_failed = threading.Event()
+    quitting = threading.Event()
+    shutdown_worker: threading.Thread | None = None
 
     def dispatch(action: Callable[[], None]) -> None:
         if sys.platform == "darwin":
@@ -109,7 +111,7 @@ def _run_tray(base: str) -> None:
             icon.title = status.title
 
     def display_polled(status: TrayStatus) -> None:
-        if not quit_failed.is_set():
+        if not quit_failed.is_set() and not quitting.is_set():
             display(status)
 
     def open_alerts() -> None:
@@ -122,22 +124,40 @@ def _run_tray(base: str) -> None:
         stopped.set()
         icon.stop()
 
-    def quit_sitrails() -> None:
+    def show_quit_failure() -> None:
+        if stopped.is_set():
+            return
+        quit_failed.set()
+        quitting.clear()
+        display(TrayStatus(
+            "gray", "Sitrails: quit failed; recorder is busy or unavailable. Try again.",
+        ))
+
+    def request_shutdown() -> None:
         try:
             with httpx.Client(
                 base_url=base, timeout=3, trust_env=False, follow_redirects=False,
             ) as client:
                 client.post("/api/shutdown").raise_for_status()
         except httpx.ConnectError:
-            quit_tray()
+            dispatch(quit_tray)
             return
         except httpx.HTTPError:
-            quit_failed.set()
-            dispatch(lambda: display(TrayStatus(
-                "gray", "Sitrails: quit failed; recorder is busy or unavailable. Try again.",
-            )))
+            dispatch(show_quit_failure)
             return
-        quit_tray()
+        dispatch(quit_tray)
+
+    def quit_sitrails() -> None:
+        nonlocal shutdown_worker
+        if stopped.is_set() or quitting.is_set():
+            return
+        quitting.set()
+        quit_failed.clear()
+        dispatch(lambda: display(TrayStatus("gray", "Sitrails: quitting...")))
+        shutdown_worker = threading.Thread(
+            target=request_shutdown, name="sitrails-tray-shutdown", daemon=True,
+        )
+        shutdown_worker.start()
 
     icon = pystray.Icon(
         "sitrails", images["gray"], UNAVAILABLE.title,
@@ -182,3 +202,5 @@ def _run_tray(base: str) -> None:
         stopped.set()
         if worker.ident is not None:
             worker.join(timeout=7)
+        if shutdown_worker is not None and shutdown_worker.ident is not None:
+            shutdown_worker.join(timeout=4)

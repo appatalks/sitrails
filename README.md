@@ -92,6 +92,9 @@ alerts do not affect the color. See [confidence and alert noise](docs/ALERT_RULE
 **Quit Sitrails** cleanly stops the recorder and tray without deleting evidence. If model requests are
 active or shutdown fails, the tray stays open so you can retry. Quitting does
 not change your login-startup preferences.
+The shutdown request runs outside the tray UI thread. While it is pending, the
+tooltip reports **quitting** and repeated Quit clicks do not send extra requests.
+Other menu actions remain available; failed requests return to the retryable state.
 
 ### Start at login
 
