@@ -12,6 +12,49 @@ from sitrails.app import create_app
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_cross_site_dashboard_link_opens_without_exposing_api(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        def origin_factory(port):
+            app = FastAPI()
+
+            @app.get("/")
+            def index():
+                return HTMLResponse(f'<a href="{base}">Open recorder</a>')
+
+            return app
+
+        with serve(origin_factory) as (_, source), sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                navigation = []
+                page.on("request", lambda req: navigation.append(req.all_headers())
+                        if req.url == base + "/" else None)
+                page.goto(source.replace("127.0.0.1", "localhost"))
+                assert page.evaluate(
+                    """async url => {
+                        try { return (await fetch(url)).status; }
+                        catch { return "blocked"; }
+                    }""",
+                    base + "/api/status",
+                ) == "blocked"
+                with page.expect_navigation() as response:
+                    page.get_by_role("link", name="Open recorder").click()
+                assert response.value.status == 200
+                assert navigation[0]["sec-fetch-site"] == "cross-site"
+                assert navigation[0]["sec-fetch-dest"] == "document"
+                expect(page.get_by_role("heading", name="Your AI, in the open.")).to_be_visible()
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, width, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

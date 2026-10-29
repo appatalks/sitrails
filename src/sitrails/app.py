@@ -74,9 +74,14 @@ class LocalBoundary:
                 scope, receive, send
             )
             return
-        if (origin is not None and origin != f"http://{host}") or headers.get(
-            "sec-fetch-site"
-        ) == "cross-site":
+        dashboard_navigation = (
+            scope["method"] == "GET" and scope["path"] == "/" and origin is None
+            and headers.get("sec-fetch-mode") == "navigate"
+            and headers.get("sec-fetch-dest") == "document"
+        )
+        if (origin is not None and origin != f"http://{host}") or (
+            headers.get("sec-fetch-site") == "cross-site" and not dashboard_navigation
+        ):
             await JSONResponse({"detail": "Cross-origin access is not allowed"}, 403)(
                 scope, receive, send
             )
