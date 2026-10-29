@@ -172,6 +172,45 @@ def test_aws_signed_url_redacts_capability_parameters(aws_signed_url):
     assert not again.counts and not again.identifiers
 
 
+@pytest.mark.parametrize("separator", ["&amp;", "&#38;", "&#x26;"])
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_html_escaped_aws_signed_url_redacts_capability(aws_signed_url, separator, layers):
+    original = aws_signed_url["url"].replace("&", separator)
+    for _ in range(layers):
+        original = json.dumps(original)
+    clean = sanitize(original, identify=True)
+    assert clean.counts.get("aws_signed_url") == 1
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+    assert separator in str(clean.value) or layers > 0
+
+
+@pytest.mark.parametrize("separator", ["&amp;", "&#38;", "&#x26;"])
+def test_html_escaped_partial_aws_parameters_stay_masked(aws_signed_url, separator):
+    original = aws_signed_url["url"].replace("&", separator).replace(
+        "AWS4-HMAC-SHA256", "unsupported-algorithm",
+    )
+    clean = sanitize(original, identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    assert clean.counts.get("aws_session_token")
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+        assert aws_signed_url[key] not in json.dumps(clean.identifiers)
+
+
+def test_html_escaped_duplicate_signed_url_remains_conservative(aws_signed_url):
+    original = (aws_signed_url["url"] + "&X-Amz-Credential=" + aws_signed_url["access_id"])
+    clean = sanitize(original.replace("&", "&amp;"), identify=True)
+    assert not clean.counts.get("aws_signed_url")
+    assert clean.counts.get("credential_format")
+    assert clean.counts.get("aws_signature")
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(clean.value)
+
+
 @pytest.mark.parametrize("variant", ["duplicate", "malformed", "missing", "fragment"])
 def test_aws_signed_url_ambiguous_values_are_still_redacted(aws_signed_url, variant):
     original = aws_signed_url["url"]
@@ -486,6 +525,38 @@ def test_assignment_code_lists_do_not_cross_quoted_boundaries(original):
     clean = sanitize(original, identify=True, on_secret=lambda key, value: originals.append(value))
     assert clean.value == original
     assert not clean.counts and not clean.identifiers and not originals
+
+
+def test_regex_authorization_alternative_is_masked_without_a_finding():
+    text = r'r"(?i)^.*(?:password|access.token|client.secret|authorization:|bearer ).*$"'
+    clean = sanitize(text, identify=True)
+    assert clean.counts["secret_assignment"]
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+    assert "[REDACTED]" in str(clean.value)
+
+
+def test_repeated_regex_authorization_alternatives_preserve_neighbor():
+    text = r'r"(?i)^.*(?:password|authorization:|bearer ).*$"'
+    secret = "ghp_syntheticRegexNeighbor123456789"
+    clean = sanitize(text + " " + text + " " + secret, identify=True)
+    assert clean.counts["secret_assignment"] == 2
+    assert not clean.counts.get("verified_secret_assignment")
+    assert clean.counts["credential_format"] == 1
+    assert len(clean.identifiers) == 1
+    assert secret not in json.dumps(clean.value)
+
+
+@pytest.mark.parametrize("text", [
+    'authorization:|bearer', '"authorization:|bearer"',
+    'r"(?:password|authorization:|bearer',
+    'r"(?:password|authorization:|bearer-synthetic-secret )"',
+    'r"(?:password|authorization:|bearer )" password=synthetic-neighbor',
+])
+def test_regex_alternative_ambiguity_and_neighbor_remain_alertable(text):
+    clean = sanitize(text, identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
 
 
 @pytest.mark.parametrize("original,expected,originals", [

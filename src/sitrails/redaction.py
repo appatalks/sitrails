@@ -89,10 +89,12 @@ ASSIGNMENT = re.compile(
 )
 CONTEXTUAL_PATTERNS = [
     ("aws_signature", re.compile(
-        r"(?P<prefix>[?&]X-Amz-Signature=)(?P<value>[A-Za-z0-9%+/=_-]+)", re.I,
+        r"(?P<prefix>(?:[?&]|&amp;|&#0*38;|&#x0*26;)X-Amz-Signature=)"
+        r"(?P<value>[A-Za-z0-9%+/=_-]+)", re.I,
     )),
     ("aws_session_token", re.compile(
-        r"(?P<prefix>[?&]X-Amz-Security-Token=)(?P<value>[A-Za-z0-9%+/=_-]+)", re.I,
+        r"(?P<prefix>(?:[?&]|&amp;|&#0*38;|&#x0*26;)X-Amz-Security-Token=)"
+        r"(?P<value>[A-Za-z0-9%+/=_-]+)", re.I,
     )),
     ("azure_storage_key", re.compile(
         r"(?P<prefix>(?<![^\W_])account[_-]?key[ \t]*[:=][ \t]*)"
@@ -122,8 +124,24 @@ FIELD_CATEGORIES = {
 def aws_signed_parameters(value: str) -> list[tuple[int, int]] | None:
     if len(value) > 65536:
         return None
+    decoded: list[str] = []
+    offsets = [0]
+    position = 0
+    for entity in re.finditer(r"&(?:amp;|#0*38;|#x0*26;)", value, re.I):
+        while position < entity.start():
+            decoded.append(value[position])
+            position += 1
+            offsets.append(position)
+        decoded.append("&")
+        position = entity.end()
+        offsets.append(position)
+    while position < len(value):
+        decoded.append(value[position])
+        position += 1
+        offsets.append(position)
+    normalized = "".join(decoded)
     try:
-        parts = urlsplit(value)
+        parts = urlsplit(normalized)
         pairs = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100)
     except ValueError:
         return None
@@ -141,14 +159,35 @@ def aws_signed_parameters(value: str) -> list[tuple[int, int]] | None:
     if any(pattern.search(session) for category, pattern in PATTERNS
            if category in {"credential_format", "private_key", "jwt"}):
         return None
-    query_start = value.index("?") + 1
+    query_start = normalized.index("?") + 1
     spans = []
     for match in re.finditer(r"(?:^|&)([^=&]+)=([^&]*)", parts.query):
         if unquote_plus(match.group(1)) in {
             "X-Amz-Credential", "X-Amz-Signature", "X-Amz-Security-Token",
         }:
-            spans.append((query_start + match.start(2), query_start + match.end(2)))
+            spans.append((offsets[query_start + match.start(2)],
+                          offsets[query_start + match.end(2)]))
     return spans
+
+
+def regex_authorization_alternative(match: re.Match[str]) -> bool:
+    if match.group("name").lower() != "authorization" or match.group("value") != "|bearer":
+        return False
+    source = match.string
+    if match.start() > 4096:
+        return False
+    for quoted in QUOTED_TEXT.finditer(source, 0, min(len(source), match.start() + 4097)):
+        if not (quoted.start() < match.start() < match.end() < quoted.end() - 1):
+            continue
+        group_start = source.rfind("(?:", quoted.start() + 1, match.start())
+        group_end = source.find(")", match.end(), quoted.end() - 1)
+        if group_start < 0 or group_end < 0:
+            return False
+        return re.fullmatch(
+            r"(?:[A-Za-z0-9_.\\-]+\|)*authorization:\|bearer[ \t]+",
+            source[group_start + 3:group_end], re.I,
+        ) is not None
+    return False
 
 
 def contextual_matches(source: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
@@ -714,6 +753,7 @@ def sanitize(
                                     and complete_value == match.group("value"))
                     if (credential_category(name) is not None
                             and not fingerprint and not shell_example and not masked_value
+                            and not regex_authorization_alternative(match)
                             and not assignment_expression(complete_value)):
                         counts["verified_secret_assignment"] += 1
                         coverage = record_match(

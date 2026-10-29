@@ -102,6 +102,12 @@ concatenation, adjacent string literals, or a tuple.
 A real credential with exactly that shape would also be missed by this heuristic.
 Other credential signals in the same event remain eligible for alerts.
 
+A complete quoted regular-expression alternation ending in
+`authorization:|bearer ` is also masked without treating `|bearer` as an
+assigned secret. Malformed or incomplete patterns, literal continuations, and
+neighboring credentials remain alertable. This narrow syntax check cannot prove
+the meaning of arbitrary text.
+
 Already-redacted diagnostic values also include `[REDACTED]` followed only by
 closing punctuation or escaped quote delimiters, and the canonical four-character
 prefix/suffix preview `ghp_...[REDACTED]...6789`. Reading these masked representations
@@ -238,7 +244,10 @@ Complete HTTP(S) AWS SigV4 query URLs are classified as **AWS SigV4 signed URL
 Recognition requires the supported algorithm, a key-ID credential scope, date,
 expiry parameter, and a 64-character hexadecimal signature, without duplicate query
 parameters. Classification is bounded to 64 KiB URLs and 100 query fields.
-Ambiguous or unsupported URLs keep the conservative format-detection behavior.
+HTML-escaped query separators (`&amp;`, `&#38;`, and `&#x26;`) are recognized
+without changing their representation in the recorded text. Ambiguous or
+unsupported URLs keep the conservative format-detection behavior, and recognizable
+signature and session-token parameters are still masked.
 
 For supported URLs, the credential scope, signature, and optional session token
 are masked together. The resulting finding is medium severity/confidence unless

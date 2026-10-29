@@ -228,6 +228,28 @@ def test_s3_always_redacts_historical_raw_payloads(settings, enabled_after_captu
 
 
 @pytest.mark.parametrize("enabled_after_capture", [True, False])
+def test_s3_redacts_historical_html_escaped_signed_url(
+    settings, enabled_after_capture, aws_signed_url,
+):
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    url = aws_signed_url["url"].replace("&", "&amp;")
+    original = captured(store, payload={"content": json.dumps({"url": url})})
+    event = store.event(original.event_id)
+    before = store.objects.get(event["payload_ref"])
+    assert aws_signed_url["signature"] in json.dumps(before)
+    store.save_preferences({"redaction_enabled": enabled_after_capture})
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() == 1
+    upload = json.loads(client.uploads[0]["Body"])
+    for key in ("access_id", "signature", "session"):
+        assert aws_signed_url[key] not in json.dumps(upload)
+    assert store.objects.get(event["payload_ref"]) == before
+    assert store.event(original.event_id) == event
+
+
+@pytest.mark.parametrize("enabled_after_capture", [True, False])
 def test_s3_redacts_raw_candidate_metadata(settings, enabled_after_capture):
     store = Store(settings.home)
     store.save_preferences({"redaction_enabled": False})

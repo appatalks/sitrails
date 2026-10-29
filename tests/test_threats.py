@@ -2443,6 +2443,82 @@ def test_aws_signed_url_is_contextual_and_never_ignored_by_expiry(
         assert sensitive not in json.dumps(descriptor)
 
 
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("redact_local", [True, False])
+def test_html_escaped_signed_url_recording_and_neighbor(
+    tmp_path, kind, retain_audit, redact_local, aws_signed_url,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
+    })
+    url = aws_signed_url["url"].replace("&", "&amp;")
+    other = "ghp_syntheticSignedUrlNeighbor123456789"
+    recorded = store.append(tool_event(kind), {"content": json.dumps(url + " " + other)})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery())
+    assert report["total"] == 1
+    assert report["items"][0]["severity"] == "high"
+    assert recorded.redactions["aws_signed_url"] == 1
+    assert recorded.redactions["credential_format"] == 1
+    if redact_local:
+        for value in (aws_signed_url["access_id"], aws_signed_url["signature"],
+                      aws_signed_url["session"], other):
+            assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("mode,target", [
+    ("sha256", "url"), ("literal", "signature"), ("sha256", "signature"),
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_html_escaped_signed_url_ignore_requires_complete_coverage(
+    tmp_path, mode, target, retain_audit, aws_signed_url,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    url = aws_signed_url["url"].replace("&", "&amp;")
+    value = url if target == "url" else aws_signed_url[target]
+    pattern = {"mode": mode, "text": (
+        hashlib.sha256(value.encode()).hexdigest() if mode == "sha256" else value
+    )}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[], pattern=pattern),
+    ]}), replace_ignores=True)
+    store.append(tool_event("model.request"), {"content": url})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == int(target != "url")
+    recorded = store.append(tool_event("tool.completed"), {
+        "content": url + " password=synthetic-neighbor",
+    })
+    store.scan_threats()
+    finding = next(item for item in store.threat_alerts(AlertQuery())["items"]
+                   if item["event_id"] == str(recorded.event_id))
+    assert finding["confidence"] == "medium"
+    assert recorded.redactions["verified_secret_assignment"] == 1
+
+
+@pytest.mark.parametrize("retain_audit", [True, False])
+def test_html_escaped_signed_url_ignore_does_not_cover_other_occurrences(
+    tmp_path, retain_audit, aws_signed_url,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain_audit})
+    escaped = aws_signed_url["url"].replace("&", "&amp;")
+    pattern = {"mode": "sha256", "text": hashlib.sha256(escaped.encode()).hexdigest()}
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
+        ignore_rule(rule_id="secret-in-both", conditions=[], pattern=pattern),
+    ]}), replace_ignores=True)
+    recorded = store.append(tool_event("model.request"), {
+        "content": escaped + " " + aws_signed_url["url"] + " " + escaped,
+    })
+    store.scan_threats()
+    assert recorded.redactions["aws_signed_url"] == 3
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
 @pytest.mark.parametrize("mode,target", [
     ("sha256", "url"), ("literal", "access_id"), ("sha256", "access_id"),
     ("literal", "signature"), ("sha256", "signature"),
@@ -2685,6 +2761,32 @@ def test_assignment_expressions_do_not_alert_without_ignores(
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["verified_secret_assignment"] == 1
     assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+
+
+@pytest.mark.parametrize("kind", [
+    "user.message", "model.request", "model.response", "tool.completed",
+])
+@pytest.mark.parametrize("retain_audit", [True, False])
+@pytest.mark.parametrize("redact_local", [True, False])
+def test_regex_authorization_alternative_recording_preserves_neighbors(
+    tmp_path, kind, retain_audit, redact_local,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
+    })
+    text = r'r"(?i)^.*(?:password|access.token|authorization:|bearer ).*$"'
+    store.append(tool_event(kind), {"content": json.dumps(text)})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    recorded = store.append(tool_event(kind), {
+        "content": json.dumps(text + " password=synthetic-neighbor"),
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert recorded.redactions["verified_secret_assignment"] == 1
+    if redact_local:
+        assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("payload", [
