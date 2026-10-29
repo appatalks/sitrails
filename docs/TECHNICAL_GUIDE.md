@@ -207,6 +207,58 @@ and tool body content. Raw source files are read, never modified or copied.
 Their permissions are not changed. VS Code/SDK retention still controls the
 original source; Sitrails retains already imported evidence.
 
+### Desktop tray and login startup
+
+The one-command installer includes tray and S3 forwarding dependencies on macOS
+and Linux, including when reinstalling. It does not enable forwarding or change
+login-startup preferences. The launcher starts the tray when a graphical session
+and a menu-capable backend are available. For other installations, use
+`uv tool install --upgrade 'sitrails[tray]'` or `uv sync --extra tray` in a
+source checkout, then run `sitrails launch` in a graphical desktop session.
+
+The tray checks open alerts every five seconds and shows those with medium or
+higher confidence: **green** means none meet that threshold, **yellow** means
+medium-severity alerts, **red** means high-severity alerts, and **gray** means
+the recorder or its alert response is unavailable. Green does not guarantee
+safety or complete capture. **Open alerts** lets you review findings; resolved
+and suppressed alerts do not affect the color. Low-confidence history is
+available in Alerts with **All confidence levels** selected. See
+[confidence and alert noise](ALERT_RULES.md#confidence-and-alert-noise).
+
+**Quit Sitrails** stops the recorder and tray without deleting evidence or
+changing login-startup settings. If requests are active or shutdown fails, the
+tray remains open for retry. Shutdown runs outside the tray UI thread; while
+pending, the tooltip reports **quitting**, repeated Quit clicks do not send
+extra requests, and other menu actions remain available.
+
+In **Settings → Login startup**, enable **Start Sitrails at login** and save.
+Optionally enable **Start tray icon at login** if tray dependencies work. Both
+are off by default. Disabling them removes login entries but does not stop the
+current recorder or tray.
+
+Login startup uses per-user XDG autostart entries on Linux and LaunchAgents on
+macOS. Changes take effect at the next desktop login, need no administrator
+privileges, and do not open a browser or install a system-wide service. The
+saved Python installation, recorder configuration, and explicit privacy
+restrictions are used; keep the installation and configuration directory
+available, including source-checkout virtual environments at their original paths.
+
+Linux tray support requires a menu-capable pystray backend (GTK/AppIndicator with
+PyGObject). GNOME may also need an AppIndicator extension. The Xorg-only backend
+has no tray menu and is unsupported. Missing desktop support is reported without
+stopping the recorder. See [pystray's Linux setup](https://pystray.readthedocs.io/en/latest/usage.html#selecting-a-backend).
+On Debian/Ubuntu, install `python3-gi`, `gir1.2-gtk-3.0`, and
+`gir1.2-ayatanaappindicator3-0.1`; GNOME also needs an enabled AppIndicator
+extension, commonly `gnome-shell-extension-appindicator`. Rerun the installer
+after adding these prerequisites. It selects Python 3.11+ with GTK bindings and
+exposes its system packages to Sitrails, avoiding a PyGObject source build.
+Tray diagnostics are in `tray.log` in the data directory.
+
+The launcher checks HTTP readiness separately from capture and forwarding health.
+If it reports that the recorder is still starting, the process remains running;
+try opening Sitrails again. An exited process is a startup failure. Check
+`launcher.log` in the data directory if the recorder does not become ready.
+
 ### Set up with your VS Code assistant
 
 Use the [assisted setup prompt](VSCODE_SETUP.md#assisted-setup), or invoke
