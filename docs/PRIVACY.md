@@ -1,7 +1,9 @@
 # Privacy and recording disclosure
 
-Optional S3 forwarding explicitly sends already-redacted, committed event
-envelopes and payloads to your configured AWS bucket. It is off unless a bucket
+Optional S3 forwarding sanitizes a separate copy of committed event envelopes
+and payloads immediately before upload to your configured AWS bucket, even when
+local redaction is off or historical local records are unredacted. Local evidence
+is not rewritten by forwarding. It is off unless a bucket
 is configured through `SITRAILS_S3_BUCKET` or saved startup settings. Saved
 settings take precedence over environment defaults; unsetting the variable does
 not disable a saved destination. Clear the bucket in Settings and save/restart
@@ -24,8 +26,26 @@ With Copilot collection, persisted messages and
 session-reported tool arguments/results are also eligible for capture. Shell/MCP
 tools may appear in those reports, but are not independently observed.
 
-The wire copy is unchanged. The persisted evidence copy is sanitized **before** JSON
-serialization, SHA-256 hashing, object writing, or SQLite insertion.
+The wire copy is unchanged. With local redaction enabled (the default), the
+persisted evidence copy is sanitized **before** JSON serialization, SHA-256
+hashing, object writing, or SQLite insertion.
+
+**Settings > Recording > Redact local audit trails** is on by default. Turning
+it off retains captured payloads and event metadata without credential masking.
+Plaintext credentials can then appear in local objects, SQLite/search indexes,
+native capture working state, Trails, and local exports. Protect the whole data
+directory, backups, and exports accordingly. Threat detection and ignore matching
+still use a sanitized view; masked candidate previews and live Agent Glass remain
+separate from the raw local payload. Hidden-reasoning exclusions, visible-reasoning
+opt-in, body/source restrictions, and capture limits are not disabled by this switch.
+
+S3 forwarding always performs redaction independently; there is no S3 redaction-off
+setting. Redaction remains best-effort and cannot recognize every credential or
+sensitive value. Saving local redaction preferences affects new captures, not
+existing evidence or exported/forwarded copies. Re-enabling redaction does not
+rewrite raw history, and disabling it cannot recover originals already erased.
+API responses use `Cache-Control: no-store`, but plaintext local storage has no
+automatic reveal expiry and is not encrypted by this setting.
 
 **Settings > Recording > Retain audit trails** controls routine event retention.
 When off, selected capture sources continue inspecting available activity for
@@ -81,7 +101,7 @@ Context and output secret alerts additionally retain bounded reviewer-identifica
 for newly captured evidence: a format-based or contextual provider/type hint, the first four and
 last four characters of recognized API-key formats of at least 16 characters,
 and a SHA-256 comparison fingerprint of sufficiently long recognized values.
-Payload bodies remain fully redacted. JWT contents, private-key material,
+With local redaction enabled, payload bodies remain fully redacted. JWT contents, private-key material,
 Basic-auth values, and short values have no visible-character previews;
 Basic-auth and short values have no fingerprint. Secret assignments and observed
 structured credential values can also receive identification metadata; contextual
@@ -107,8 +127,10 @@ change redaction of recorded evidence.
 For newly captured context and output, the recorder additionally keeps up to 256 original
 secret matches of at most 4 KiB each in process memory for explicit click-to-reveal
 in Alert details. Older entries are evicted; stopping the recorder clears this
-cache. Only opaque reveal identifiers, never these original values, are written
-to evidence or included in event exports/S3 forwarding. Reveal uses a local-origin POST
+cache. With local redaction enabled, only opaque reveal identifiers, never these original
+values, are written to evidence or included in event exports. S3 copies are always
+independently sanitized. Raw local retention deliberately bypasses this at-rest protection.
+Reveal uses a local-origin POST
 endpoint with `Cache-Control: no-store`. Values are sent to the browser only on
 request, including when creating an ignore entry, and are not saved in browser
 storage. Revealed evidence values remask after 30 seconds, when details close,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from uuid import uuid4
@@ -11,7 +12,7 @@ import pytest
 from sitrails.app import create_app
 from sitrails.models import Actor, Event, Source
 from sitrails.s3_forwarding import S3Forwarder
-from sitrails.storage import Store
+from sitrails.storage import Store, canonical
 
 
 class FakeS3:
@@ -174,6 +175,56 @@ def test_forwarding_redaction_and_restart(settings):
     assert b"synthetic-payload-secret" not in upload["Body"]
     assert json.loads(upload["Body"])["payload"]["text"] == "hello"
     assert S3Forwarder(Store(settings.home), settings, client).forward_once() == 0
+
+
+def test_local_redaction_can_be_disabled_without_exposing_s3_payloads(settings):
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    secret = "ghp_syntheticLocalOnlyCredential123456789"
+    original = captured(store, payload={"password": secret, "text": "hello"})
+    event = store.event(original.event_id)
+    assert secret in json.dumps(store.objects.get(event["payload_ref"]))
+    assert "synthetic-envelope-secret" in event["subject"]
+
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.disclosure()["redaction_enabled"] is True
+    assert forwarder.forward_once() == 1
+    assert secret.encode() not in client.uploads[0]["Body"]
+    assert b"synthetic-envelope-secret" not in client.uploads[0]["Body"]
+    assert json.loads(client.uploads[0]["Body"])["payload"]["text"] == "hello"
+    assert secret in json.dumps(store.objects.get(event["payload_ref"]))
+    assert Store(settings.home).redaction_enabled is False
+
+
+@pytest.mark.parametrize("enabled_after_capture", [True, False])
+def test_s3_always_redacts_historical_raw_payloads(settings, enabled_after_capture):
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    secret = "ghp_syntheticNestedLocalCredential123456789"
+    original = captured(store, payload={
+        "arguments": json.dumps({"api_key": secret}),
+        "password": secret,
+        "reasoning_content": "synthetic-omitted-reasoning",
+        "text": "<think>synthetic-tagged-reasoning</think>visible content",
+    })
+    event = store.event(original.event_id)
+    before = store.objects.get(event["payload_ref"])
+    assert secret in json.dumps(before)
+    assert "synthetic-omitted-reasoning" not in json.dumps(before)
+    assert "synthetic-tagged-reasoning" not in json.dumps(before)
+    store.save_preferences({"redaction_enabled": enabled_after_capture})
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() == 1
+    upload = json.loads(client.uploads[0]["Body"])
+    assert secret not in json.dumps(upload)
+    assert "visible content" in json.dumps(upload)
+    expected_ref = hashlib.sha256(canonical(upload["payload"])).hexdigest()
+    assert upload["event"]["payload_ref"] == expected_ref
+    assert store.objects.get(event["payload_ref"]) == before
+    assert store.event(original.event_id) == event
+    assert "local_redaction" in event["attributes"]
 
 
 def test_failure_retries_without_losing_local_evidence(settings):

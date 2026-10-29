@@ -291,7 +291,9 @@
         <p>When off, selected sources are still inspected for threats. Only findings and their supporting evidence are retained; routine context and activity are not saved. Existing history is unchanged. Payload-capture restrictions still limit detection coverage.</p>
         <label>Log retention<select id="setting-retention" aria-describedby="retention-description"><option value="0">Unlimited</option><option value="1">1 day</option><option value="3">3 days</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option></select></label>
         <p id="retention-description">Inactive Trails expire after this many days without activity, including their alerts and unshared payloads. Saving deletes expired history immediately; cleanup also runs each minute. Active Trails and original source logs are preserved. Deletion cannot be undone.</p>
-        <label><input id="setting-payloads" type="checkbox"> Persist redacted payloads</label>
+        <label><input id="setting-payloads" type="checkbox"> Persist payloads</label>
+        <label><input id="setting-redaction" type="checkbox" aria-describedby="local-redaction-warning"> Redact local audit trails</label>
+        <p id="local-redaction-warning">With local redaction off, retained payloads, metadata, searches, and local exports can contain credentials. S3 forwarding remains redacted. Existing records are unchanged.</p>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
         <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>
         <p>Reads only token totals, Copilot credit units, and correlation IDs from the host's usage tables. No transcript, file, terminal, or credential tables are read; this works with body capture off.</p>
@@ -341,7 +343,7 @@
         <div class="startup-actions"><button id="s3-credentials-save" class="button secondary" type="button" disabled>Save / replace credentials</button><button id="s3-credentials-remove" class="button secondary" type="button" disabled>Remove credentials</button></div>
         <div id="s3-credentials-error" role="alert" hidden></div>
         <p>Credentials are stored only in the native system keyring for this data directory, never in startup settings. There is no plaintext fallback. Credential changes require a recorder restart; removing them does not revoke keys at AWS.</p>
-        <p>Enabling forwarding uploads all retained captured events, including history and stored payloads, to AWS S3. Redaction is best-effort; remote copies can contain sensitive data. AWS charges may apply.</p>
+        <p>Enabling forwarding uploads all retained captured events, including history and payloads, to AWS S3. Outbound copies always undergo best-effort redaction, even when local redaction is off. Remote copies can still contain sensitive data. AWS charges may apply.</p>
         <p>Requires the optional S3 SDK, an existing private bucket, and AWS credentials with s3:PutObject permission. Uploads request SSE-S3 encryption.</p>
         <p>Changes apply after saving startup changes and restarting the recorder.</p>
       </fieldset>
@@ -361,7 +363,7 @@
         <div class="startup-toggles">
           <label><input id="startup-proxy_enabled" type="checkbox"> Enable model proxy</label>
           <label><input id="startup-otel_enabled" type="checkbox"> Enable local OTLP receiver</label>
-          <label><input id="startup-capture_content" type="checkbox"> Allow redacted payload capture</label>
+          <label><input id="startup-capture_content" type="checkbox"> Allow payload capture</label>
           <label><input id="startup-copilot_auto_discover" type="checkbox"> Allow automatic Copilot discovery</label>
           <label><input id="startup-eva_enabled" type="checkbox"> Allow EVA capture</label>
           <label><input id="startup-lmstudio_enabled" type="checkbox"> Allow LM Studio capture</label>

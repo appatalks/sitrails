@@ -154,7 +154,7 @@ async function refreshStatus() {
   if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
   $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
-  $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? "PAYLOADS ON · REDACTED" : "METADATA ONLY";
+  $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? status.redaction_enabled === false ? "PAYLOADS ON · UNREDACTED" : "PAYLOADS ON · REDACTED" : "METADATA ONLY";
   $("audit-retention-banner").hidden = status.audit_trails_enabled !== false;
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
   $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
@@ -164,7 +164,7 @@ async function refreshStatus() {
   $("base-url").textContent = `${location.origin}/v1`;
   $("capture-help").textContent = "Continue using your AI clients normally. Select a Trail, focus on a turn, and inspect the evidence.";
   const panel = $("transparency");
-  panel.replaceChildren(node("p", status.capture_content ? `Redacted payloads enabled · ${Math.round(status.max_body_bytes / 1024)} KiB cap` : "Body capture disabled. Metadata only."));
+  panel.replaceChildren(node("p", status.capture_content ? `${status.redaction_enabled === false ? "Unredacted local" : "Redacted"} payloads enabled · ${Math.round(status.max_body_bytes / 1024)} KiB cap` : "Body capture disabled. Metadata only."));
   if (status.proxy_enabled) panel.append(node("p", `Proxy upstream: ${status.upstream}`));
   if (status.otel?.enabled) {
     panel.append(node("h3", "Copilot OpenTelemetry · local receiver"),
@@ -403,7 +403,7 @@ async function inspect(event) {
   locate.addEventListener("click", () => locateEvent(event).catch((e) => error(e.message))); panel.append(locate);
   const fields = {Kind: event.kind, Source: event.source.name, Actor: event.actor.name, Time: `${stamp(event.timestamp)} (${prefs().timezone})`, Evidence: `${event.evidence.type} · ${Math.round(event.evidence.confidence * 100)}%`, "Source location": event.source.instance};
   const dl = node("dl"); Object.entries(fields).forEach(([key, value]) => dl.append(node("dt", key), node("dd", value))); panel.append(dl);
-  if (Object.keys(event.redactions).length) panel.append(node("div", `Filtered before storage: ${Object.entries(event.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"));
+  if (Object.keys(event.redactions).length) panel.append(node("div", `${event.attributes?.local_redaction === "disabled" ? "Detected; local content retained unredacted" : "Filtered before storage"}: ${Object.entries(event.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"));
   panel.append(node("h3", "Follow evidence"));
   const links = node("div", undefined, "evidence-links"); panel.append(links);
   const edges = await api(`/api/trails/${event.trail_id}/relationships?ids=${event.event_id}`);
@@ -418,13 +418,14 @@ async function inspect(event) {
     button.title = `${edge.kind} · ${edge.evidence.type}`; button.addEventListener("click", () => openEvent(otherId).catch((e) => error(e.message))); links.append(button);
   }
   const metadata = node("details"); metadata.append(node("summary", "Source IDs and metadata"), node("pre", JSON.stringify({event_id: event.event_id, trace_id: event.trace_id, parent_span_id: event.parent_span_id, attributes: event.attributes}, null, 2))); panel.append(metadata);
-  panel.append(node("h3", "Sanitized payload"));
+  const payloadHeading = node("h3", "Sanitized payload"); panel.append(payloadHeading);
   const body = node("pre", "Loading evidence…"); panel.append(body);
   try {
-    const evidence = event.payload_ref ? {payload_ref: event.payload_ref} : await api(`/api/events/${event.event_id}/payload`);
+    const evidence = event.payload_ref ? {payload_ref: event.payload_ref, redaction_enabled: event.attributes?.local_redaction !== "disabled"} : await api(`/api/events/${event.event_id}/payload`);
     if (generation !== state.inspectGeneration) return;
+    payloadHeading.textContent = evidence.redaction_enabled === false ? "Unredacted local payload" : "Sanitized payload";
     if (evidence.recovered) panel.insertBefore(node("p", "Payload recovered from source evidence; original metadata is preserved.", "notice"), body);
-    if (evidence.redactions && Object.keys(evidence.redactions).length) panel.insertBefore(node("div", `Filtered before storage: ${Object.entries(evidence.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"), body);
+    if (evidence.redactions && Object.keys(evidence.redactions).length) panel.insertBefore(node("div", `${evidence.redaction_enabled === false ? "Detected; local content retained unredacted" : "Filtered before storage"}: ${Object.entries(evidence.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"), body);
     if (!evidence.payload_ref) body.textContent = `No body stored (${event.attributes.capture || "not supplied by source"}).`;
     else {const payload = await api(`/api/objects/${evidence.payload_ref}`); if (generation === state.inspectGeneration) body.textContent = JSON.stringify(payload, null, 2);}
   } catch (e) {if (generation === state.inspectGeneration) body.textContent = `Evidence unavailable: ${e.message}`;}
@@ -482,7 +483,7 @@ async function showSettings() {
   $("forwarding-health").textContent = "Checking forwarding status...";
   state.settings = await api("/api/settings");
   const preferences = prefs();
-  for (const [id, key] of [["setting-audit-trails", "audit_trails_enabled"], ["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+  for (const [id, key] of [["setting-audit-trails", "audit_trails_enabled"], ["setting-redaction", "redaction_enabled"], ["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
     $(id).checked = preferences[key];
     $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
@@ -583,6 +584,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     audit_trails_enabled: $("setting-audit-trails").checked,
+    redaction_enabled: $("setting-redaction").checked,
     retention_days: Number($("setting-retention").value),
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
     vscode_usage_enabled: $("setting-vscode-usage").checked,

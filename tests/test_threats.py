@@ -144,6 +144,21 @@ def test_custom_detection_rule_rejects_secret_pattern_conditions():
         }])]})
 
 
+def test_unredacted_local_payload_does_not_change_custom_rule_inputs(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"redaction_enabled": False})
+    value = "synthetic-sensitive-value"
+    store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [custom_rule(conditions=[{
+        "field": "command", "values": [value],
+    }])]}))
+    event = store.append(tool_event("tool.started"), {
+        "arguments": {"command": "password=" + value},
+    })
+    assert value in json.dumps(store.objects.get(event.payload_ref))
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 0
+
+
 @pytest.mark.parametrize("mode,text,ignored", [
     ("literal", "token: documentation", "token: documentation"),
     ("regex", r"token: example-[0-9]+", "token: example-123"),

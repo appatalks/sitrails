@@ -272,6 +272,10 @@ def assignment_expression(value: str | None) -> bool:
     def reference(node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
             return True
+        if isinstance(node, ast.IfExp):
+            return all(reference(branch) or (
+                isinstance(branch, ast.Constant) and branch.value is None
+            ) for branch in (node.body, node.orelse))
         if isinstance(node, ast.Attribute):
             return reference(node.value)
         if isinstance(node, ast.Subscript):
@@ -291,7 +295,19 @@ def assignment_expression(value: str | None) -> bool:
         return (isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", node.value) is not None)
 
-    supported = isinstance(expression, (ast.Call, ast.Attribute, ast.Subscript))
+    def boolean(node: ast.AST) -> bool:
+        if isinstance(node, ast.Compare):
+            return all(reference(operand) or isinstance(operand, ast.Constant)
+                       for operand in (node.left, *node.comparators))
+        if isinstance(node, ast.BoolOp):
+            return all(boolean(operand) for operand in node.values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return boolean(node.operand) or reference(node.operand)
+        return False
+
+    if boolean(expression):
+        return True
+    supported = isinstance(expression, (ast.Call, ast.Attribute, ast.Subscript, ast.IfExp))
     return supported and reference(expression)
 
 
@@ -300,6 +316,37 @@ def parse_json(raw: bytes | str) -> JsonValue:
         raise ValueError("Non-finite JSON numbers are not supported")
 
     return JSON.validate_python(json.loads(raw, parse_constant=reject_constant))
+
+
+def retain_unredacted(
+    value: JsonValue, *, omit_reasoning: bool = True, depth: int = 0,
+) -> JsonValue:
+    if depth > 64:
+        raise ValueError("Payload nesting exceeds 64 levels")
+    if isinstance(value, dict):
+        result: dict[str, JsonValue] = {}
+        for key, child in value.items():
+            normalized = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key).lower().replace("-", "_")
+            if omit_reasoning and normalized in REASONING:
+                continue
+            result[key] = retain_unredacted(child, omit_reasoning=omit_reasoning, depth=depth + 1)
+        return result
+    if isinstance(value, list):
+        return [retain_unredacted(child, omit_reasoning=omit_reasoning, depth=depth + 1)
+                for child in value]
+    if isinstance(value, str) and omit_reasoning:
+        if value.lstrip().startswith(("{", "[", '"')):
+            try:
+                nested = parse_json(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return json.dumps(retain_unredacted(nested, depth=depth + 1), ensure_ascii=True,
+                                  separators=(",", ":"))
+        for category, pattern in PATTERNS:
+            if category == "reasoning_omitted":
+                return pattern.sub(MARKER, value)
+    return value
 
 
 def credential_authorization(matched: str) -> bool:

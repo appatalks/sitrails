@@ -139,6 +139,7 @@ class EventQuery(StrictModel):
 
 class UserPreferences(StrictModel):
     audit_trails_enabled: bool = Field(default=True, strict=True)
+    redaction_enabled: bool = Field(default=True, strict=True)
     retention_days: Literal[0, 1, 3, 7, 14, 30, 90] = 0
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)

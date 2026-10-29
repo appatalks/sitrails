@@ -20,7 +20,7 @@ from pydantic import JsonValue
 from sitrails.capture import CaptureFormatError, object_value, relation, string_value, timestamp
 from sitrails.copilot import CopilotAdapter, reconstruct
 from sitrails.models import Actor, Event, Status, TrailImport
-from sitrails.redaction import parse_json, sanitize
+from sitrails.redaction import parse_json, retain_unredacted, sanitize
 from sitrails.sdk_tail import ANCHOR_BYTES, checkpoint_key, fingerprint
 from sitrails.storage import Store, canonical
 
@@ -215,7 +215,12 @@ def project_request(
     value: dict[str, JsonValue], adapter: CopilotAdapter, floor: float | None,
     oversized: bool = False,
     limit_diagnostics: dict[str, JsonValue] | None = None,
+    *, redaction_enabled: bool = True,
 ) -> dict[str, JsonValue]:
+    def retained(child: JsonValue, *, omit_reasoning: bool = True) -> JsonValue:
+        return (sanitize(child, omit_reasoning=omit_reasoning).value if redaction_enabled
+                else retain_unredacted(child, omit_reasoning=omit_reasoning))
+
     eligible = floor is None or timestamp(value.get("timestamp")).timestamp() >= floor
     string_value(value.get("requestId"))
     timestamp(value.get("timestamp"))
@@ -241,9 +246,9 @@ def project_request(
         if kind == "thinking":
             result = {"kind": kind}
             if bodies and adapter.capture_reasoning:
-                result["value"] = sanitize(
+                result["value"] = retained(
                     part.get("value"), omit_reasoning=False
-                ).value
+                )
         elif kind == "toolInvocationSerialized":
             result = {
                 key: part[key] for key in ("kind", "toolId", "toolCallId", "isComplete")
@@ -251,11 +256,11 @@ def project_request(
             }
             if part.get("resultError"):
                 result["resultError"] = (
-                    sanitize(part["resultError"]).value if bodies else True
+                    retained(part["resultError"]) if bodies else True
                 )
             if bodies:
                 result.update({
-                    key: sanitize(part[key]).value
+                    key: retained(part[key])
                     for key in (
                         "toolSpecificData", "resultDetails", "invocationMessage", "pastTenseMessage"
                     ) if key in part
@@ -263,17 +268,18 @@ def project_request(
         elif kind == "markdownContent":
             content = part.get("content")
             text = content.get("value", "") if isinstance(content, dict) else ""
-            result = {"kind": kind, "content": {"value": sanitize(text).value if bodies else ""}}
+            result = {"kind": kind, "content": {"value": retained(text) if bodies else ""}}
         elif kind is None and isinstance(part.get("value"), str):
-            result = {"value": sanitize(part["value"]).value if bodies else ""}
+            result = {"value": retained(part["value"]) if bodies else ""}
         else:
             result = {"kind": kind}
         projected.append(result)
     clean["response"] = projected
     if bodies and "result" in value:
-        clean["result"] = sanitize(value["result"]).value
+        clean["result"] = retained(value["result"])
     context = sanitize(clean["message"], identify=bodies)
-    clean["message"] = context.value
+    if redaction_enabled:
+        clean["message"] = context.value
     clean["_native_body_omitted"] = oversized or not bodies
     clean["_native_oversized"] = oversized
     previous_limits = value.get("_native_limit_diagnostics")
@@ -281,8 +287,8 @@ def project_request(
         **(previous_limits if isinstance(previous_limits, dict) else {}),
         **(limit_diagnostics or {}),
     }
-    projected_request = object_value(sanitize(clean, omit_reasoning=False).value)
-    if bodies and context.counts:
+    projected_request = object_value(retained(clean, omit_reasoning=False))
+    if redaction_enabled and bodies and context.counts:
         projected_request["_native_context_redactions"] = dict(context.counts)
         projected_request["_native_context_identifiers"] = [
             dict(item) for item in context.identifiers
@@ -317,6 +323,7 @@ class _EphemeralNativeState:
     def __init__(self, store: Store):
         self.evidence = store
         self.capture_after = store.capture_after
+        self.redaction_enabled = store.redaction_enabled
         self.database = sqlite3.connect(":memory:", check_same_thread=False)
         self.database.row_factory = sqlite3.Row
         self.database.execute("PRAGMA page_size=4096")
@@ -384,6 +391,7 @@ class NativeTailer:
                     self.store.capture_after.timestamp() if self.store.capture_after else None,
                     runtime.request.oversized,
                     runtime.request.limit_diagnostics,
+                    redaction_enabled=self.store.redaction_enabled,
                 )
                 if runtime.count >= MAX_REQUESTS:
                     raise CaptureFormatError("Native session exceeds 2000 requests")
@@ -557,6 +565,7 @@ class NativeTailer:
                         self.store.capture_after.timestamp() if self.store.capture_after else None,
                         runtime.operation.oversized,
                         runtime.operation.limit_diagnostics,
+                        redaction_enabled=self.store.redaction_enabled,
                     )
                     db.execute(
                         "UPDATE native_requests SET request=? "

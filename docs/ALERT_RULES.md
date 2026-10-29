@@ -26,6 +26,13 @@ evidence for review. Coverage counts describe retained evidence, not all activit
 inspected in this mode. New rules cannot rescan discarded benign history, and
 source/payload privacy restrictions still apply.
 
+The separate **Redact local audit trails** setting defaults to on. Turning it off
+retains original local content for investigation, without disabling detection:
+rules still evaluate a sanitized view and keep masked candidate attribution.
+Local payloads/searches/exports may contain credentials; S3 copies remain
+independently redacted on a best-effort basis. This applies to newly captured
+content and does not reconstruct or rewrite historical evidence.
+
 ## Confidence and Alert Noise
 
 Secret findings distinguish masking from credential evidence. Redaction remains
@@ -75,6 +82,12 @@ alert independently. This is syntax-based, not proof of a value's meaning: an
 unquoted credential that happens to look like a supported expression can be missed.
 The classification applies to newly captured text; it does not erase historical
 findings or reconstruct already-redacted values.
+
+Complete boolean comparison expressions and conditionals whose returned branches
+are references or `None` also remain masked without assignment findings. Literal
+string-valued fallbacks, incomplete syntax, and recognized credential formats
+inside comparisons remain eligible. These bounded syntax checks reduce code
+metadata noise; they do not exempt test files or whole conversations.
 
 An assignment value consisting of exactly four letters, digits, or underscores
 followed only by at least eight asterisks is treated as an already-masked value:

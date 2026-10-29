@@ -121,6 +121,8 @@ def test_settings_page_navigation_and_save(settings, request, width):
                 expect(page.locator("#settings-title")).to_be_focused()
                 expect(page.locator("#section-select")).to_have_value("settings")
                 assert page.locator("dialog[open]").count() == 0
+                expect(page.locator("#setting-redaction")).to_be_checked()
+                page.locator("#setting-redaction").uncheck()
                 page.locator("#setting-theme").select_option("dark")
                 page.locator("#settings-save").click()
                 expect(page.locator("#settings-saved")).to_be_visible()
@@ -132,6 +134,49 @@ def test_settings_page_navigation_and_save(settings, request, width):
                 page.reload()
                 expect(page.locator("#settings-section")).to_be_visible()
                 expect(page.locator("#setting-theme")).to_have_value("dark")
+                expect(page.locator("#setting-redaction")).not_to_be_checked()
+                expect(page.locator("#local-redaction-warning")).to_contain_text(
+                    "S3 forwarding remains redacted",
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_historical_raw_payload_is_labeled_after_redaction_reenabled(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from uuid import uuid4
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.models import Actor, Event, Source
+
+    secret = "ghp_syntheticHistoricalRawBrowser123456789"
+
+    def factory(port):
+        app = create_app(replace(settings, port=port))
+        store = app.state.store
+        store.save_preferences({"redaction_enabled": False})
+        event = Event(trail_id=uuid4(), kind="model.request", subject="Raw local fixture",
+                      source=Source(type="fixture", name="Fixture", instance="local"),
+                      actor=Actor(type="human", name="Fixture"))
+        store.append(event, {"password": secret})
+        store.save_preferences({"redaction_enabled": True})
+        store.scan_threats()
+        return app
+
+    with serve(factory) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#alerts")
+                page.locator(".alert-details > summary").first.click()
+                heading = page.get_by_role("heading", name="Unredacted recorded payload")
+                expect(heading).to_be_visible()
+                expect(page.locator(".alert-recorded-evidence pre")).to_contain_text(secret)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             finally:
                 browser.close()
@@ -544,6 +589,7 @@ def test_passive_gui_refreshes_fully_loaded_large_trails(settings, request, tmp_
             try:
                 page = browser.new_page()
                 page.goto(base)
+                expect(page.locator("#transparency")).to_contain_text("watching", timeout=30000)
                 page.locator(".trail-card").click()
                 expect(page.locator(".event-button")).to_have_count(25)
                 expect(page.locator("#detail-summary")).to_contain_text(

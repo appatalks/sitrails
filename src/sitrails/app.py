@@ -119,6 +119,7 @@ def create_app(
     preferences = UserPreferences.model_validate(saved) if saved is not None else defaults
     capabilities = {
         "audit_trails_enabled": True,
+        "redaction_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "vscode_usage_enabled": settings.copilot_auto_discover,
@@ -344,6 +345,7 @@ def create_app(
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
             "audit_trails_enabled": store.audit_trails_enabled,
+            "redaction_enabled": store.redaction_enabled,
             "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
             if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
@@ -729,6 +731,10 @@ def create_app(
                 })
             if "retention_days" not in desired.model_fields_set:
                 desired = desired.model_copy(update={"retention_days": preferences.retention_days})
+            if "redaction_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "redaction_enabled": preferences.redaction_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"

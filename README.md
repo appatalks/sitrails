@@ -121,6 +121,9 @@ Tray diagnostics are saved in `tray.log` in the Sitrails data directory.
 Evidence stays on your workstation unless you explicitly enable optional S3
 forwarding. Review recording settings and purge local logs when needed.
 Redaction is best-effort; recorded evidence can still be sensitive.
+Local redaction can be disabled explicitly in Settings for investigation; local
+records and exports can then contain plaintext credentials. S3 forwarding still
+sanitizes its own copy. See the [privacy disclosure](docs/PRIVACY.md).
 
 ## Documentation
 

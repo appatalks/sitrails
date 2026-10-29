@@ -65,3 +65,20 @@ def test_tagged_reasoning_is_removed_before_persistence(settings, sdk_source):
     exported = store.export(batch.trail_id)
     assert "synthetic-hidden-thought" not in json.dumps(exported)
     assert "Visible answer." in json.dumps(exported)
+
+
+def test_native_local_redaction_setting_preserves_original_content(settings, native_source):
+    path = native_source / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document()}])
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    collector = CopilotCollector(native_source, store, True, settings.max_body_bytes)
+    collector.scan()
+    batch, _ = collector.adapter.load(path)
+    user = next(event for event, _ in batch.events if event.kind == "user.message")
+    descriptor = store.event_payload(user.event_id)
+    payload = store.objects.get(descriptor["payload_ref"])
+    assert CANARY in json.dumps(payload)
+    assert "synthetic-hidden-reasoning" not in json.dumps(store.export(batch.trail_id))
+    store.scan_threats()
+    assert store.event(user.event_id)["redactions"].get("credential_format")

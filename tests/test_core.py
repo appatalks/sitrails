@@ -281,6 +281,39 @@ def test_structured_secret_identifier_context_is_bounded():
     assert "synthetic-long-field-secret" not in json.dumps(clean.identifiers)
 
 
+async def test_local_redaction_setting_is_explicit_persistent_and_backward_compatible(client):
+    http, app = client
+    current = (await http.get("/api/settings")).json()["preferences"]
+    assert current["redaction_enabled"] is True
+    updated = {**current, "redaction_enabled": False}
+    response = await http.put("/api/settings", json=updated)
+    assert response.status_code == 200
+    assert app.state.store.redaction_enabled is False
+    assert (await http.get("/api/status")).json()["redaction_enabled"] is False
+    secret = "ghp_syntheticRawApiCredential123456789"
+    event = Event(trail_id=uuid4(), source=Source(type="fixture", name="Fixture", instance="local"),
+                  actor=Actor(type="human", name="Fixture"), kind="user.message",
+                  subject="Local retention check")
+    app.state.store.append(event, {"password": secret})
+    descriptor = (await http.get(f"/api/events/{event.event_id}/payload")).json()
+    assert descriptor["redaction_enabled"] is False
+    payload = await http.get(f"/api/objects/{descriptor['payload_ref']}")
+    assert payload.status_code == 200 and secret in payload.text
+    assert payload.headers["cache-control"] == "no-store"
+    legacy = {key: value for key, value in updated.items() if key != "redaction_enabled"}
+    assert (await http.put("/api/settings", json=legacy)).status_code == 200
+    assert app.state.store.redaction_enabled is False
+    assert (await http.put("/api/settings", json={**updated, "redaction_enabled": "false"}
+                          )).status_code == 422
+    assert app.state.store.redaction_enabled is False
+    assert (await http.put("/api/settings", json={**updated, "s3_redaction_enabled": False}
+                          )).status_code == 422
+    response = await http.put("/api/settings", json=current)
+    assert response.status_code == 200
+    assert app.state.store.redaction_enabled is True
+    assert secret in (await http.get(f"/api/objects/{descriptor['payload_ref']}")).text
+
+
 @pytest.mark.parametrize("field", [
     "AZURE_KEY", "VITE_AZURE_MAPS_KEY", "REACT_APP_AZURE_SPEECH_KEY", "AZURE_STORAGE_KEY",
 ])
@@ -502,6 +535,36 @@ def test_assignment_expressions_are_masked_without_credential_evidence(expressio
     assert clean.counts["secret_assignment"] == 1
     assert not clean.counts.get("verified_secret_assignment")
     assert not clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
+    "(left == right)", "(enabled is True)", "(category == 'credential_field')",
+    "(category == 'credential_field' and enabled is True)",
+    "self._remember_secret if retain_secrets else None",
+    "get_value() if enabled else config.password",
+])
+def test_boolean_and_conditional_reference_assignments_do_not_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
+    "(enabled and 'synthetic-fallback')", "(lookup() or 'synthetic-fallback')",
+    "get_value() if enabled else 'synthetic-fallback'", "(left == right",
+])
+def test_boolean_or_conditional_literal_values_still_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+def test_boolean_comparison_keeps_recognized_credential_evidence():
+    secret = "ghp_syntheticComparisonCredential123456789"
+    clean = sanitize(f"password=(value == '{secret}')", identify=True)
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+    assert secret not in json.dumps(clean.value)
 
 
 @pytest.mark.parametrize("value", [

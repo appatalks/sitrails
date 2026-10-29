@@ -180,7 +180,8 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           container.append(extra);
         }
       }
-      container.append(node("h4", "Sanitized recorded payload"));
+      container.append(node("h4", descriptor.redaction_enabled === false
+        ? "Unredacted recorded payload" : "Sanitized recorded payload"));
       if (!descriptor.payload_ref) {
         container.append(node("p", "No payload available in the recorded evidence.")); return;
       }
