@@ -998,6 +998,7 @@ class Store:
         items: list[JsonValue] = [dict(row) for row in rows]
         return {
             "items": items, "total": total, "coverage": coverage, "sources": sources,
+            "redaction_enabled": self.redaction_enabled,
             "rule_version": RULE_VERSION,
             "notice": "Recorded evidence only; no blocking or independent filesystem/network "
             "observation. Secret findings use recognized-format redaction counts, "
@@ -1102,6 +1103,7 @@ class Store:
                 },
                 on_secret=self._remember_secret if retain_secrets else None,
                 ignore_patterns=patterns,
+                include_originals=local and not self.redaction_enabled,
             )
             counts.update(body.counts)
             body_value = body.value
@@ -1812,11 +1814,50 @@ class Store:
                 if isinstance(item, dict) else item
                 for item in identifiers
             ]
+            if self.redaction_enabled:
+                identifiers = [
+                    {key: value for key, value in item.items()
+                     if key not in {"secret_value", "secret_context"}}
+                    if isinstance(item, dict) else item for item in identifiers
+                ]
+            else:
+                regenerated: list[dict[str, str]] = []
+                if (selected.attributes.get("local_redaction") == "disabled"
+                        and selected.payload_ref and any(
+                            isinstance(item, dict) and ("secret_value" not in item
+                                                        or "secret_context" not in item)
+                            for item in identifiers
+                        )):
+                    try:
+                        payload = self.objects.get(selected.payload_ref)
+                        regenerated = sanitize(
+                            payload, omit_reasoning=False, identify=True, include_originals=True,
+                        ).identifiers
+                    except (OSError, ValueError, RecursionError):
+                        pass
+                for item in identifiers:
+                    if not isinstance(item, dict):
+                        continue
+                    with self._session_secrets_lock:
+                        cached = self._session_secrets.get(str(item.get("reveal_id", "")))
+                    if "secret_value" not in item and cached is not None:
+                        item["secret_value"] = cached
+                    identity = ("provider", "location", "fingerprint") if item.get(
+                        "fingerprint",
+                    ) else ("provider", "location", "mask", "context")
+                    matches = [candidate for candidate in regenerated
+                               if all(candidate.get(key) == item.get(key) for key in identity)
+                               and (cached is None or candidate.get("secret_value") == cached)]
+                    if len(matches) == 1:
+                        for key in ("secret_value", "secret_context"):
+                            if key in matches[0]:
+                                item.setdefault(key, matches[0][key])
         return {
             "event_id": str(event_id),
             "evidence_event_id": str(selected.event_id),
             "payload_ref": selected.payload_ref,
             "redaction_enabled": selected.attributes.get("local_redaction") != "disabled",
+            "local_redaction_enabled": self.redaction_enabled,
             "redactions": {key: count for key, count in selected.redactions.items()},
             "context_identifiers": identifiers,
             "recovered": selected.event_id != original.event_id,

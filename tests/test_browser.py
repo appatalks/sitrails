@@ -144,7 +144,10 @@ def test_settings_page_navigation_and_save(settings, request, width):
 
 
 @pytest.mark.parametrize("width", [1540, 390])
-def test_historical_raw_payload_is_labeled_after_redaction_reenabled(settings, request, width):
+@pytest.mark.parametrize("redaction_enabled", [True, False])
+def test_historical_raw_payload_is_labeled_after_redaction_reenabled(
+    settings, request, width, redaction_enabled,
+):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from uuid import uuid4
@@ -163,7 +166,7 @@ def test_historical_raw_payload_is_labeled_after_redaction_reenabled(settings, r
                       source=Source(type="fixture", name="Fixture", instance="local"),
                       actor=Actor(type="human", name="Fixture"))
         store.append(event, {"password": secret})
-        store.save_preferences({"redaction_enabled": True})
+        store.save_preferences({"redaction_enabled": redaction_enabled})
         store.scan_threats()
         return app
 
@@ -177,6 +180,32 @@ def test_historical_raw_payload_is_labeled_after_redaction_reenabled(settings, r
                 heading = page.get_by_role("heading", name="Unredacted recorded payload")
                 expect(heading).to_be_visible()
                 expect(page.locator(".alert-recorded-evidence pre")).to_contain_text(secret)
+                preview = page.locator(".alert-captured-secret")
+                captured_value = preview.get_by_role("textbox", name="Captured value")
+                context = page.locator(".alert-secret-metadata")
+                if redaction_enabled:
+                    expect(preview).not_to_contain_text(secret)
+                    expect(captured_value).to_have_count(0)
+                    expect(context).not_to_contain_text(secret)
+                else:
+                    expect(captured_value).to_have_value(secret)
+                    expect(context).to_contain_text(secret)
+                    expect(context).not_to_contain_text("[REDACTED]")
+                    assert preview.locator(".alert-secret-toggle").count() == 0
+                    expect(page.locator(".alert-capture-explanation")).not_to_have_attribute(
+                        "open", "",
+                    )
+                preferences = page.request.get(base + "/api/settings").json()["preferences"]
+                updated = page.request.put(base + "/api/settings", data={
+                    **preferences, "redaction_enabled": not redaction_enabled,
+                })
+                assert updated.status == 200
+                page.locator("#alerts-refresh").click()
+                if redaction_enabled:
+                    expect(captured_value).to_have_value(secret)
+                else:
+                    expect(captured_value).to_have_count(0)
+                    expect(preview.locator(".alert-secret-toggle")).to_have_count(1)
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             finally:
                 browser.close()

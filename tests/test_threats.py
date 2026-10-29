@@ -137,6 +137,91 @@ def test_pattern_ignore_rejects_unsupported_conditions(condition):
         })
 
 
+@pytest.mark.parametrize("value", ["synthetic-short", "ghp_syntheticRawCandidate123456789"])
+def test_unredacted_candidate_values_and_context_survive_restart(tmp_path, value):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"redaction_enabled": False})
+    event = store.append(tool_event("model.request"), {"password": value})
+    before = store.event(event.event_id)
+    reopened = Store(store.home)
+    descriptor = reopened.event_payload(event.event_id)
+    assert descriptor["local_redaction_enabled"] is False
+    candidate = descriptor["context_identifiers"][0]
+    assert candidate["secret_value"] == value
+    assert candidate["secret_context"] == "password: " + value
+    assert "[REDACTED]" not in candidate["secret_context"]
+    reopened.save_preferences({"redaction_enabled": True})
+    hidden = reopened.event_payload(event.event_id)["context_identifiers"][0]
+    assert "secret_value" not in hidden and "secret_context" not in hidden
+    assert hidden["mask"] == candidate["mask"]
+    assert reopened.event(event.event_id) == before
+
+
+@pytest.mark.parametrize("value", ["synthetic-short", "ghp_syntheticLegacyRaw123456789"])
+def test_legacy_raw_candidates_recover_from_retained_payload_without_cache(
+    tmp_path, value, monkeypatch,
+):
+    from sitrails.redaction import sanitize
+
+    def legacy_sanitize(payload, **options):
+        options.pop("include_originals", None)
+        return sanitize(payload, **options)
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"redaction_enabled": False})
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sitrails.storage.sanitize", legacy_sanitize)
+        event = store.append(tool_event("model.request"), {"password": value})
+    before = store.event(event.event_id)
+    assert "secret_value" not in before["attributes"]["context_identifiers"][0]
+    reopened = Store(store.home)
+    candidate = reopened.event_payload(event.event_id)["context_identifiers"][0]
+    assert candidate["secret_value"] == value
+    assert candidate["secret_context"] == "password: " + value
+    assert reopened.event(event.event_id) == before
+
+
+def test_redacted_historical_candidate_does_not_invent_originals(tmp_path):
+    store = Store(tmp_path / "data")
+    event = store.append(tool_event("model.request"), {"password": "synthetic-history"})
+    store.save_preferences({"redaction_enabled": False})
+    reopened = Store(store.home)
+    candidate = reopened.event_payload(event.event_id)["context_identifiers"][0]
+    assert "secret_value" not in candidate and "secret_context" not in candidate
+    assert candidate["context"] == "password: [REDACTED]"
+
+
+def test_legacy_ambiguous_raw_candidates_do_not_guess_value_attribution(tmp_path, monkeypatch):
+    from sitrails.redaction import sanitize
+
+    def legacy_sanitize(payload, **options):
+        options.pop("include_originals", None)
+        return sanitize(payload, **options)
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"redaction_enabled": False})
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sitrails.storage.sanitize", legacy_sanitize)
+        event = store.append(tool_event("model.request"), {
+            "content": "password=short-one token=short-two",
+        })
+    descriptor = Store(store.home).event_payload(event.event_id)
+    assert len(descriptor["context_identifiers"]) == 2
+    assert all("secret_value" not in item and "secret_context" not in item
+               for item in descriptor["context_identifiers"])
+
+
+def test_large_raw_candidate_value_stays_bounded(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"redaction_enabled": False})
+    value = "synthetic-long-value-" + "x" * 4096
+    event = store.append(tool_event("model.request"), {"password": value})
+    candidate = Store(store.home).event_payload(event.event_id)["context_identifiers"][0]
+    assert "secret_value" not in candidate
+    assert len(candidate["secret_context"]) <= 240
+    assert value in json.dumps(store.objects.get(event.payload_ref))
+
+
 def test_custom_detection_rule_rejects_secret_pattern_conditions():
     with pytest.raises(ValueError):
         AlertRuleBundle.model_validate({"rules": [custom_rule(conditions=[{

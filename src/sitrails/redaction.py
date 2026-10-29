@@ -424,6 +424,7 @@ def validate_ignore_pattern(pattern: IgnoreTextPattern) -> re.Pattern[str] | Non
 
 def sanitize(
     value: JsonValue, *, omit_reasoning: bool = True, identify: bool = False,
+    include_originals: bool = False,
     on_secret: Callable[[str, str], None] | None = None,
     ignore_patterns: list[IgnoreTextPattern] | None = None,
 ) -> Sanitized:
@@ -537,6 +538,8 @@ def sanitize(
             "provider": provider, "mask": MARKER, "location": location,
             "ignore_coverage": json.dumps([coverage]),
         }
+        if include_originals and len(matched.encode()) <= 4096:
+            identifier["secret_value"] = matched
         seen[category, matched] = identifier
         if len(value) >= 16:
             identifier["fingerprint"] = hashlib.sha256(value.encode()).hexdigest()
@@ -732,6 +735,9 @@ def sanitize(
             finish_pass()
         edit_starts = [start for start, end in edits]
         for identifier, position in anchors.values():
+            if include_originals:
+                beginning = max(0, position - 80)
+                identifier["secret_context"] = original[beginning:beginning + 240]
             index = bisect_right(edit_starts, position) - 1
             if index >= 0:
                 position = (working_starts[index] if position < edits[index][1]
@@ -798,6 +804,9 @@ def sanitize(
                     for identifier in identifiers[first_identifier:]:
                         identifier["context"] = f"{clean_key}: {MARKER}"[:240]
                         identifier["location"] = child_location
+                        if include_originals:
+                            original = child if isinstance(child, str) else json.dumps(child)
+                            identifier["secret_context"] = f"{key}: {original}"[:240]
                     result[clean_key] = MARKER
                     counts["sensitive_field"] += 1
                 else:

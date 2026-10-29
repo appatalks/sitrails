@@ -28,7 +28,12 @@ source/payload privacy restrictions still apply.
 
 The separate **Redact local audit trails** setting defaults to on. Turning it off
 retains original local content for investigation, without disabling detection:
-rules still evaluate a sanitized view and keep masked candidate attribution.
+rules still evaluate a sanitized view and preserve candidate attribution. With
+local redaction off, Alerts shows available original candidate values and contexts
+automatically. Redaction-on mode uses masked previews and explicit session reveal.
+Previously erased values cannot be reconstructed; older raw records are matched
+conservatively rather than guessing candidate identities. Capture-time explanations
+are historical and may still contain redactions, separate from the current view.
 Local payloads/searches/exports may contain credentials; S3 copies remain
 independently redacted on a best-effort basis. This applies to newly captured
 content and does not reconstruct or rewrite historical evidence.

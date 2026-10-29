@@ -35,14 +35,25 @@ it off retains captured payloads and event metadata without credential masking.
 Plaintext credentials can then appear in local objects, SQLite/search indexes,
 native capture working state, Trails, and local exports. Protect the whole data
 directory, backups, and exports accordingly. Threat detection and ignore matching
-still use a sanitized view; masked candidate previews and live Agent Glass remain
-separate from the raw local payload. Hidden-reasoning exclusions, visible-reasoning
+still use a sanitized view; live Agent Glass remains separately sanitized.
+Alerts automatically displays available original candidate values and contexts
+while local redaction is off, without a reveal click or timer. Raw captures retain
+candidate originals up to 4 KiB and raw context excerpts up to 240 characters in
+local event metadata; these fields are independently masked for S3 forwarding.
+Larger values remain available in the retained payload, subject to capture limits.
+Switching redaction on restores masked candidate display but does not erase raw
+historical content. Older raw records can supply originals when they can be matched
+unambiguously; erased values and ambiguous attribution are shown as unavailable,
+not guessed. Source-supplied redaction markers cannot be reversed. The original
+capture-time explanation remains available separately and may contain redactions.
+Hidden-reasoning exclusions, visible-reasoning
 opt-in, body/source restrictions, and capture limits are not disabled by this switch.
 
 S3 forwarding always performs redaction independently; there is no S3 redaction-off
 setting. Redaction remains best-effort and cannot recognize every credential or
-sensitive value. Saving local redaction preferences affects new captures, not
-existing evidence or exported/forwarded copies. Re-enabling redaction does not
+sensitive value. Saving local redaction preferences affects new captures and
+the display of originals that remain available, not existing evidence or
+exported/forwarded copies. Re-enabling redaction does not
 rewrite raw history, and disabling it cannot recover originals already erased.
 API responses use `Cache-Control: no-store`, but plaintext local storage has no
 automatic reveal expiry and is not encrypted by this setting.

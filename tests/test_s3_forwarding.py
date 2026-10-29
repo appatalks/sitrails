@@ -227,6 +227,32 @@ def test_s3_always_redacts_historical_raw_payloads(settings, enabled_after_captu
     assert "local_redaction" in event["attributes"]
 
 
+@pytest.mark.parametrize("enabled_after_capture", [True, False])
+def test_s3_redacts_raw_candidate_metadata(settings, enabled_after_capture):
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    value = "synthetic-raw-candidate-only"
+    event = Event(trail_id=uuid4(), kind="model.request", subject="Fixture",
+                  source=Source(type="fixture", name="Fixture", instance="local"),
+                  actor=Actor(type="human", name="Fixture"))
+    retained = store.append(event, {"content": "password=" + value})
+    before = store.event(event.event_id)
+    candidate = before["attributes"]["context_identifiers"][0]
+    assert candidate["secret_value"] == value
+    assert value in candidate["secret_context"]
+    store.save_preferences({"redaction_enabled": enabled_after_capture})
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() == 1
+    assert value.encode() not in client.uploads[0]["Body"]
+    remote = json.loads(client.uploads[0]["Body"])
+    remote_candidate = remote["event"]["attributes"]["context_identifiers"][0]
+    assert remote_candidate["secret_value"] == "[REDACTED]"
+    assert remote_candidate["secret_context"] == "[REDACTED]"
+    assert store.event(event.event_id) == before
+    assert value in json.dumps(store.objects.get(retained.payload_ref))
+
+
 def test_failure_retries_without_losing_local_evidence(settings):
     store = Store(settings.home)
     captured(store)

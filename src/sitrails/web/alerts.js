@@ -42,7 +42,15 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     if (document.hidden) maskSecrets();
   });
   window.addEventListener("hashchange", () => maskSecrets());
-  function secretField(parent, alert, identifier) {
+  function secretField(parent, alert, identifier, descriptor) {
+    if (descriptor.local_redaction_enabled === false) {
+      if (typeof identifier.secret_value === "string") {
+        detailField(parent, "Captured value", identifier.secret_value, true);
+      } else {
+        parent.append(node("p", "Original value unavailable in retained evidence or session cache. Previously redacted values cannot be reconstructed.", "alert-secret-status"));
+      }
+      return;
+    }
     const row = node("div", undefined, "alert-detail-field");
     const label = node("span", "Masked value", "alert-detail-label");
     row.append(label);
@@ -113,10 +121,14 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
     parent.append(group);
     return group;
   }
-  function candidateContext(parent, identifier) {
+  function candidateContext(parent, identifier, descriptor) {
     const group = candidateGroup(parent, identifier);
     if (typeof identifier.location === "string") detailField(group, "Field", identifier.location);
-    if (typeof identifier.context === "string") detailField(group, "Context", identifier.context);
+    if (descriptor.local_redaction_enabled === false && typeof identifier.secret_context === "string") {
+      detailField(group, "Context", identifier.secret_context);
+    } else if (typeof identifier.context === "string") {
+      detailField(group, descriptor.local_redaction_enabled === false ? "Retained context (redacted history)" : "Context", identifier.context);
+    }
     if (typeof identifier.fingerprint === "string" && /^[0-9a-f]{64}$/.test(identifier.fingerprint)) {
       detailField(group, "SHA-256", identifier.fingerprint, true);
     }
@@ -135,7 +147,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         container.append(node("p", "No non-ignored retained candidates under current text-ignore rules."));
       }
       for (const identifier of visible) {
-        secretField(candidateGroup(container, identifier), alert, identifier);
+        secretField(candidateGroup(container, identifier), alert, identifier, descriptor);
       }
     } catch {
       container.replaceChildren(node("p", "Secret identifiers unavailable."));
@@ -166,7 +178,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           captured.append(node("p", "No masked identifier was retained for this event. Original values cannot be recovered from redacted history."));
         }
         for (const identifier of retained.filter((item) => item.ignore_status !== "ignored")) {
-          candidateContext(captured, identifier);
+          candidateContext(captured, identifier, descriptor);
         }
         container.append(captured);
         const ignored = retained.filter((identifier) => identifier.ignore_status === "ignored");
@@ -174,7 +186,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           const extra = node("details", undefined, "alert-secret-metadata alert-ignored-evidence");
           extra.append(node("summary", `Ignored evidence (${ignored.length})`));
           for (const identifier of ignored) {
-            secretField(candidateContext(extra, identifier), alert, identifier);
+            secretField(candidateContext(extra, identifier, descriptor), alert, identifier, descriptor);
           }
           extra.addEventListener("toggle", () => {if (!extra.open) maskSecrets(extra);});
           container.append(extra);
@@ -227,7 +239,7 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       const nextAlerts = new Map();
       const items = [];
       for (const alert of report.items) {
-        const signature = JSON.stringify([alert, ruleSignature]);
+        const signature = JSON.stringify([alert, ruleSignature, report.redaction_enabled]);
         const previous = renderedAlerts.get(alert.alert_id);
         if (previous?.signature === signature) {
           nextAlerts.set(alert.alert_id, previous); items.push(previous.item); continue;
@@ -274,7 +286,12 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
         collapse.addEventListener("click", () => {
           identity.open = false; identity.querySelector("summary").focus();
         });
-        identity.append(node("p", alert.explanation, "alert-explanation"), fields, recorded, collapse);
+        const explanation = node("p", alert.explanation, "alert-explanation");
+        if (report.redaction_enabled === false) {
+          const archive = node("details", undefined, "alert-capture-explanation");
+          archive.append(node("summary", "Capture-time explanation (redacted)"), explanation);
+          identity.append(archive, fields, recorded, collapse);
+        } else identity.append(explanation, fields, recorded, collapse);
         item.append(identity);
         const controls = node("div", undefined, "alert-actions");
         if (alert.status === "open") {
