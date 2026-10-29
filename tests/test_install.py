@@ -311,6 +311,102 @@ def test_application_launch_reuses_recorder_and_reports_failure(
         notify.assert_not_called()
 
 
+def test_launcher_readiness_does_not_wait_for_database_backed_status(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    from sitrails.launcher import launch
+
+    actions = []
+
+    def handle(request):
+        if "start" not in actions:
+            raise httpx.ConnectError("Synthetic recorder not started")
+        if request.url.path == "/api/ready":
+            return httpx.Response(200, json={
+                "service": "sitrails", "ready": True, "version": "fixture",
+            })
+        raise httpx.ReadTimeout("Synthetic detailed status is busy")
+
+    client = httpx.Client(transport=httpx.MockTransport(handle), base_url="http://127.0.0.1:8000")
+
+    def start(command, **kwargs):
+        actions.append(command[-3])
+        process = Mock()
+        process.poll.return_value = None
+        return process
+
+    notifications = Mock()
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "darwin")
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", notifications)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: object())
+    monkeypatch.setattr("sitrails.launcher.time.monotonic", Mock(side_effect=[0, 20]))
+    monkeypatch.setattr("sitrails.launcher.webbrowser.open",
+                        lambda url: actions.append("browser") or True)
+    launch(str(settings.home))
+    assert actions == ["start", "tray", "browser"]
+    notifications.assert_not_called()
+
+
+def test_launcher_timeout_reports_still_starting_without_claiming_process_failed(
+    settings, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from sitrails.launcher import launch
+
+    def handle(request):
+        raise httpx.ConnectError("Synthetic startup pending")
+
+    client = httpx.Client(transport=httpx.MockTransport(handle), base_url="http://127.0.0.1:8000")
+    process = Mock()
+    process.poll.return_value = None
+    notify = Mock()
+    opened = Mock()
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "darwin")
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", Mock(return_value=process))
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", notify)
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
+    monkeypatch.setattr("sitrails.launcher.time.monotonic", Mock(side_effect=[0, 20]))
+    monkeypatch.setattr("sitrails.launcher.webbrowser.open", opened)
+    launch(str(settings.home))
+    message = notify.call_args.args[0][-1]
+    assert "still starting" in message.lower()
+    assert "startup failed" not in message.lower()
+    opened.assert_not_called()
+    process.terminate.assert_not_called()
+
+
+async def test_readiness_avoids_database_and_rejects_shutdown_or_restart(settings, monkeypatch):
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    startup = StartupManager(settings)
+    app = create_app(settings, startup=startup)
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("Readiness must not access the event database")
+
+    monkeypatch.setattr(app.state.store, "connection", unavailable)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+    ) as http:
+        response = await http.get("/api/ready")
+        assert response.status_code == 200
+        assert response.json()["service"] == "sitrails"
+        assert response.json()["ready"] is True
+        assert response.headers["cache-control"] == "no-store"
+        startup.shutting_down = True
+        assert (await http.get("/api/ready")).json()["ready"] is False
+        startup.shutting_down = False
+        startup.restarting = True
+        assert (await http.get("/api/ready")).json()["ready"] is False
+
+
 @pytest.mark.parametrize("entry", ["command", "desktop"])
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_one_launch_action_starts_recorder_and_tray(

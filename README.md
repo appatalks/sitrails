@@ -59,6 +59,12 @@ your AI tools. For assisted setup and optional Copilot content export, follow
 the [VS Code setup guide](docs/VSCODE_SETUP.md). Review
 [benefits and coverage gaps](docs/BENEFITS_AND_GAPS.md) before relying on capture.
 
+The desktop launcher checks lightweight HTTP readiness separately from detailed
+capture and forwarding health. If it reports that the recorder is still starting,
+the background process remains running; try opening Sitrails again in a moment.
+An exited process is reported as a startup failure. Check `launcher.log` in the
+data directory if the recorder does not become ready.
+
 ### Desktop tray
 
 The one-command installer includes tray and S3 forwarding dependencies on macOS

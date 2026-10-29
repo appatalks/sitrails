@@ -305,6 +305,13 @@ def create_app(
             otel_metrics.record_rejection("Recorder storage failed during metric export")
         return JSONResponse({"detail": "Database operation failed; check recorder storage"}, 503)
 
+    @app.get("/api/ready")
+    async def ready() -> dict[str, JsonValue]:
+        return {
+            "service": "sitrails", "version": __version__,
+            "ready": not startup.shutting_down and not startup.restarting,
+        }
+
     @app.get("/api/status")
     async def status() -> dict[str, JsonValue]:
         degraded = (

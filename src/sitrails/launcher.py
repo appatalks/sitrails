@@ -167,6 +167,18 @@ def launch(configuration_home: str) -> None:
         ) as client:
             def ready() -> bool:
                 try:
+                    response = client.get("/api/ready")
+                    if response.status_code != 404:
+                        response.raise_for_status()
+                        status = response.json()
+                        if isinstance(status, dict) and status.get("service") == "sitrails":
+                            return status.get("ready") is True and isinstance(
+                                status.get("version"), str,
+                            )
+                        if not isinstance(status, dict) or not {
+                            "version", "recording",
+                        }.issubset(status):
+                            return False
                     response = client.get("/api/status")
                     response.raise_for_status()
                     status = response.json()
@@ -180,9 +192,16 @@ def launch(configuration_home: str) -> None:
                 process = start_background("start")
                 deadline = time.monotonic() + 15
                 while not ready():
-                    if process.poll() is not None or time.monotonic() >= deadline:
+                    if process.poll() is not None:
                         raise RuntimeError(
-                            "Recorder startup failed; check launcher.log in the data directory"
+                            "Recorder startup failed: process exited; "
+                            "check launcher.log in the data directory"
+                        )
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            "Recorder is still starting. Try opening Sitrails again in a moment; "
+                            "the background process has been left running. "
+                            "Check launcher.log if it does not become ready."
                         )
                     threading.Event().wait(0.1)
         if all(find_spec(name) is not None for name in ("pystray", "PIL")):
