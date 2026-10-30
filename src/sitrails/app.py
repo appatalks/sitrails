@@ -49,9 +49,9 @@ from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.threats import (
-    SECRET_SIGNAL_CATEGORIES,
     candidate_ignore_status,
     effective_redactions,
+    secret_signal_categories,
 )
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
@@ -633,6 +633,8 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
+        categories = secret_signal_categories(preferences.experimental_secret_detection_enabled)
+
         def evaluate() -> dict[str, JsonValue]:
             matches = list(islice((match for match in compiled.finditer(preview.sample)
                                   if match.end() > match.start()), 257)) if compiled else []
@@ -642,8 +644,8 @@ def create_app(
                 == "ignored" for item in clean.identifiers
             ) if pattern.mode == "sha256" else 0
             effective = effective_redactions(clean.counts, [preview.entry], preview.entry.rule_id)
-            original = sum(clean.counts.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
-            remaining = sum(effective.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
+            original = sum(clean.counts.get(category, 0) for category in categories)
+            remaining = sum(effective.get(category, 0) for category in categories)
             return {
                 "match_count": min(len(matches), 256) + fingerprint_matches,
                 "limited": len(matches) > 256,

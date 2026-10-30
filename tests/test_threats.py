@@ -1325,8 +1325,39 @@ def test_masked_cli_value_ignore_records_correct_candidate_status(
     assert store.threat_alerts(AlertQuery(status="resolved"))["total"] == 1
 
 
+@pytest.mark.parametrize("scope", ["secret-in-context", "secret-in-output", "secret-in-both"])
+async def test_pattern_preview_respects_experimental_detection_preference(client, scope):
+    http, app = client
+    before = app.state.store.alert_rules()
+    entry = ignore_rule(rule_id=scope, conditions=[], pattern={"text": "synthetic"})
+    generic = "token=synthetic-neighbor"
+    recognized = "ghp_" + "syntheticKnownCredential1234567890"
+
+    for enabled in (False, True, False):
+        settings = (await http.get("/api/settings")).json()["preferences"]
+        settings["experimental_secret_detection_enabled"] = enabled
+        assert (await http.put("/api/settings", json=settings)).status_code == 200
+        samples = ((generic, int(enabled)), (generic + " " + recognized, 1 + int(enabled)))
+        for sample, expected in samples:
+            response = await http.post("/api/alert-pattern-preview", json={
+                "entry": entry, "sample": sample,
+            })
+            assert response.status_code == 200
+            result = response.json()
+            assert result["ignored_signals"] == 0
+            assert result["remaining_signals"] == expected
+            assert result["would_alert"] == bool(expected)
+            assert generic not in result["redacted"]
+            assert recognized not in result["redacted"]
+    assert app.state.store.alert_rules() == before
+    assert app.state.store.trails()["total"] == 0
+
+
 async def test_value_only_pattern_preview_keeps_neighboring_signal(client):
     http, app = client
+    settings = (await http.get("/api/settings")).json()["preferences"]
+    settings["experimental_secret_detection_enabled"] = True
+    assert (await http.put("/api/settings", json=settings)).status_code == 200
     before = app.state.store.alert_rules()
     entry = ignore_rule(conditions=[], pattern={"text": "synthetic-example"})
     response = await http.post("/api/alert-pattern-preview", json={
@@ -1346,6 +1377,9 @@ async def test_value_only_pattern_preview_keeps_neighboring_signal(client):
 
 async def test_text_pattern_preview_is_bounded_redacted_and_does_not_persist(client):
     http, app = client
+    settings = (await http.get("/api/settings")).json()["preferences"]
+    settings["experimental_secret_detection_enabled"] = True
+    assert (await http.put("/api/settings", json=settings)).status_code == 200
     before = app.state.store.alert_rules()
     entry = ignore_rule(conditions=[], pattern={"text": "token: documentation"})
     sample = "token: documentation password=synthetic-neighbor"
@@ -1837,7 +1871,8 @@ async def test_ignore_list_api_persistence_validation_and_export(client):
 
 
 @pytest.mark.parametrize("width", [1440, 390])
-def test_alert_ignore_editor_browser(settings, request, width):
+@pytest.mark.parametrize("experimental", [False, True])
+def test_alert_ignore_editor_browser(settings, request, width, experimental):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from dataclasses import replace
@@ -1847,6 +1882,7 @@ def test_alert_ignore_editor_browser(settings, request, width):
 
     from sitrails.app import create_app
 
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": experimental})
     with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -1885,10 +1921,12 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 expect(page.locator("#ignore-preview")).not_to_be_visible()
                 page.locator("#ignore-test").click()
                 expect(page.locator("#ignore-preview-summary")).to_have_text(
-                    "1 text match / 1 ignored signal / 1 remaining signal"
+                    "1 text match / 1 ignored signal / 1 remaining signal" if experimental
+                    else "1 text match / 0 ignored signals / 0 remaining signals"
                 )
                 expect(page.locator("#ignore-preview-outcome")).to_have_text(
-                    "A secret alert would still be raised."
+                    "A secret alert would still be raised." if experimental
+                    else "No secret alert for this sample."
                 )
                 expect(page.locator("#ignore-preview-redacted")).not_to_contain_text(
                     "synthetic-neighbor"
@@ -1924,7 +1962,8 @@ def test_alert_ignore_editor_browser(settings, request, width):
                 expect(page.locator("#ignore-editor-error")).not_to_be_visible()
                 page.locator("#ignore-test").click()
                 expect(page.locator("#ignore-preview-summary")).to_have_text(
-                    "1 text match / 1 ignored signal / 0 remaining signals"
+                    "1 text match / 1 ignored signal / 0 remaining signals" if experimental
+                    else "1 text match / 0 ignored signals / 0 remaining signals"
                 )
                 expect(page.locator("#ignore-preview-outcome")).to_have_text(
                     "No secret alert for this sample."

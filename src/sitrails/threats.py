@@ -101,6 +101,10 @@ SECRET_SIGNAL_CATEGORIES = (
 )
 
 
+def secret_signal_categories(experimental_enabled: bool) -> tuple[str, ...]:
+    return SECRET_SIGNAL_CATEGORIES if experimental_enabled else KNOWN_SECRET_SIGNAL_CATEGORIES
+
+
 def effective_redactions(
     redactions: dict[str, int], ignores: list[AlertIgnore], rule_id: str,
 ) -> dict[str, int]:
@@ -160,9 +164,7 @@ def detect_context_secrets(
         "verified_secret_assignment": "secret assignment",
         "credential_field": "sensitive credential value",
     }
-    enabled_categories = (
-        SECRET_SIGNAL_CATEGORIES if experimental_enabled else KNOWN_SECRET_SIGNAL_CATEGORIES
-    )
+    enabled_categories = secret_signal_categories(experimental_enabled)
     matched = [
         label for category, label in labels.items()
         if category in enabled_categories and redactions.get(category, 0) > 0

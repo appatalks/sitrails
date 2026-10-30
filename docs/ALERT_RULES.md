@@ -547,6 +547,8 @@ signals, and a redacted copy of the sample. A phrase that merely appears beside
 a credential does not suppress it: the pattern must cover the complete secret
 match. Multiple overlapping ignores cannot count the same covered signal twice.
 Signals are redaction classifications, not a verified count of credentials.
+Signal counts and the alert outcome follow the saved experimental secret-detection
+setting; redaction of the sample is independent of that setting.
 Changing a draft clears its old preview. Sample text is not saved or exported.
 
 **Regular expression (advanced)** supports bounded RE2 syntax for variable text.

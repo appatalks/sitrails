@@ -1110,7 +1110,7 @@ class Store:
                 "s.trail_id=a.trail_id AND s.rule_id=a.rule_id) THEN 'suppressed' "
                 "ELSE a.status END status FROM threat_alerts a) "
             )
-            filtered = "(SELECT * FROM alerts" + where + " LIMIT -1) a"
+            filtered = "(SELECT * FROM alerts" + where + (" LIMIT -1" if visibility else "") + ") a"
             original_join = " LEFT JOIN events o ON o.event_id=a.event_id" if visibility else ""
             visible_where = " WHERE " + visibility if visibility else ""
             total = db.execute(
