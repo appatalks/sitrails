@@ -323,6 +323,7 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                 failures = []
                 page.on("pageerror", lambda failure: failures.append(str(failure)))
                 page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Login", exact=True).click()
                 enabled = page.get_by_label("Start Sitrails at login", exact=True)
                 tray = page.get_by_label("Start tray icon at login", exact=True)
                 save = page.get_by_role("button", name="Save login settings", exact=True)
@@ -345,6 +346,7 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                 assert (config / "autostart/sitrails.desktop").exists()
                 assert (config / "autostart/sitrails-tray.desktop").exists()
                 page.reload()
+                page.get_by_role("tab", name="Login", exact=True).click()
                 expect(enabled).to_be_checked()
                 expect(tray).to_be_checked()
                 page.locator("#login-startup-form").scroll_into_view_if_needed()
@@ -363,6 +365,7 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                     "supported": True, "enabled": False, "tray": False, "tray_available": False,
                 }))
                 page.reload()
+                page.get_by_role("tab", name="Login", exact=True).click()
                 expect(enabled).to_be_enabled()
                 enabled.check()
                 expect(tray).to_be_disabled()
@@ -587,6 +590,205 @@ def test_cli_purge_follows_saved_storage_location(settings, tmp_path, monkeypatc
     assert purged == [destination]
 
 
+def test_cli_reset_alerts_follows_saved_storage_location(settings, tmp_path, monkeypatch):
+    import sys
+
+    from sitrails.cli import main
+
+    destination = tmp_path / "new-data"
+    destination.mkdir()
+    (destination / "sitrails.db").touch()
+    desired = StartupSettings.from_settings(replace(settings, home=destination))
+    save_startup(settings.home / "startup.json", desired, settings)
+    reset = []
+
+    class Store:
+        @classmethod
+        def reset_threat_alerts_offline(cls, home):
+            reset.append(home)
+            return {}
+
+    monkeypatch.setattr("sitrails.storage.Store", Store)
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["sitrails", "reset-alerts", "--confirm"])
+    main()
+    assert reset == [destination]
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_startup_tabs_share_edits_and_reveal_invalid_fields(settings, request, width, monkeypatch):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from unittest.mock import Mock
+
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    monkeypatch.setattr("sitrails.s3_forwarding.S3Forwarder.require_dependencies", lambda: None)
+    backend = Mock()
+    backend.get_password.return_value = None
+    monkeypatch.setattr("sitrails.s3_credentials.native_backend", lambda: backend)
+
+    def factory(port):
+        configured = replace(settings, port=port)
+        manager = StartupManager(configured)
+        manager.restart = lambda: None
+        return create_app(configured, startup=manager)
+
+    with serve(factory) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 1000})
+            writes = []
+            page.on("request", lambda req: writes.append(req.url)
+                    if req.method == "PUT" and req.url.endswith("/api/startup-settings") else None)
+            page.goto(base + "/#settings")
+            original = page.request.get(base + "/api/settings").json()["startup"]["pending"]
+            forwarding = page.get_by_role("tab", name="Forwarding", exact=True)
+            service = page.get_by_role("tab", name="Service", exact=True)
+            forwarding.click()
+            page.locator("#startup-s3_bucket").fill("audit-test-bucket")
+            service.click()
+            page.locator("#startup-max_body_bytes").fill("4096")
+            page.locator("#startup-port").fill("")
+            forwarding.click()
+            expect(page.locator("#startup-s3_bucket")).to_have_value("audit-test-bucket")
+            assert not writes
+            assert page.request.get(base + "/api/settings").json()["startup"]["pending"] == original
+
+            for button in ("#startup-save", "#startup-restart"):
+                page.locator(button).click()
+                expect(service).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#startup-port")).to_be_focused()
+                expect(page.locator("#startup-max_body_bytes")).to_have_value("4096")
+                assert not writes
+                forwarding.click()
+
+            service.click()
+            page.locator("#startup-port").fill(str(original["port"]))
+            forwarding.click()
+            page.locator("#startup-save").click()
+            expect(page.locator("#startup-status")).to_contain_text("pending a restart")
+            pending = page.request.get(base + "/api/settings").json()["startup"]["pending"]
+            assert pending["s3_bucket"] == "audit-test-bucket"
+            assert pending["max_body_bytes"] == 4096
+            assert len(writes) == 1
+            service.click()
+            expect(page.locator("#startup-max_body_bytes")).to_have_value("4096")
+            page.locator("#startup-discard").click()
+            expect(page.locator("#startup-max_body_bytes")).to_have_value(
+                str(original["max_body_bytes"])
+            )
+            forwarding.click()
+            expect(page.locator("#startup-s3_bucket")).to_have_value(original["s3_bucket"])
+            for field in ("s3-access-key-id", "s3-secret-access-key", "s3-session-token"):
+                page.locator(f"#{field}").fill("synthetic-unsaved-value")
+            service.click()
+            page.locator("#settings-close").click()
+            for field in ("s3-access-key-id", "s3-secret-access-key", "s3-session-token"):
+                expect(page.locator(f"#{field}")).to_have_value("")
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize(
+    "viewport",
+    [
+        {"width": 1440, "height": 900},
+        {"width": 390, "height": 900},
+        {"width": 320, "height": 480},
+    ],
+    ids=["desktop", "mobile", "compact-mobile"],
+)
+@pytest.mark.parametrize("action", ["restart", "purge"])
+@pytest.mark.parametrize("switch_during_reconnect", [False, True])
+def test_restart_and_purge_errors_remain_accessible(
+    settings, request, viewport, action, switch_during_reconnect,
+):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.app import create_app
+
+    def factory(port):
+        configured = replace(settings, port=port)
+        manager = StartupManager(configured)
+        manager.restart = lambda: None
+        return create_app(configured, startup=manager)
+
+    with serve(factory) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport=viewport)
+            page.clock.install()
+            state = {"fail_action": True, "reconnecting": False}
+
+            def action_route(route):
+                if state["fail_action"]:
+                    route.fulfill(status=409, json={"detail": "Synthetic restart failure"})
+                else:
+                    state["reconnecting"] = True
+                    route.fulfill(json={"url": base})
+
+            def settings_route(route):
+                if state["reconnecting"] and route.request.method == "GET":
+                    route.fulfill(status=503, json={"detail": "Synthetic reconnect failure"})
+                else:
+                    route.continue_()
+
+            page.route(f"**/api/{action}", action_route)
+            page.route("**/api/settings", settings_route)
+            page.goto(base + "/#settings")
+            page.get_by_role(
+                "tab", name="Service" if action == "restart" else "Storage", exact=True,
+            ).click()
+            page.locator("#startup-restart" if action == "restart" else "#purge-open").click()
+            dialog = page.locator(f"#{action}-confirm-dialog")
+            expect(dialog).to_be_visible()
+            page.locator(f"#{action}-confirm").click()
+            alert = dialog.locator(f"#{action}-error")
+            expect(alert).to_have_attribute("role", "alert")
+            expect(alert).to_be_visible()
+            expect(alert).to_contain_text("Synthetic restart failure")
+            expect(page.locator(f"#{action}-confirm")).to_be_enabled()
+
+            state["fail_action"] = False
+            page.locator(f"#{action}-confirm").click()
+            expect(dialog).to_be_hidden()
+            link = page.locator("#startup-reconnect")
+            expect(link).to_have_attribute("href", base + "/#settings")
+            expect(link).to_have_text("Open restarted recorder")
+            if switch_during_reconnect:
+                page.get_by_role("tab", name="Display", exact=True).click()
+            page.clock.fast_forward(31000)
+            error = page.locator("#startup-error")
+            expect(error).to_have_attribute("role", "alert")
+            expect(error).to_contain_text("Automatic reconnect timed out", timeout=10000)
+            expect(error).to_be_in_viewport()
+            expect(link).to_be_in_viewport()
+            selected_tab = "Display" if switch_during_reconnect else (
+                "Service" if action == "restart" else "Storage"
+            )
+            expect(page.get_by_role("tab", name=selected_tab, exact=True)).to_have_attribute(
+                "aria-selected", "true",
+            )
+            visible_on_current_tab = {
+                "timeout alert": error.is_visible(), "reconnect link": link.is_visible(),
+            }
+            page.get_by_role("tab", name="Service", exact=True).click()
+            expect(error).to_be_visible()
+            expect(link).to_be_visible()
+            assert visible_on_current_tab == {
+                "timeout alert": True, "reconnect link": True,
+            }
+        finally:
+            browser.close()
+
+
 def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
@@ -623,8 +825,10 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.on("pageerror", lambda error: failures.append(str(error)))
                 page.goto(base)
                 page.locator("#settings-open").click()
+                page.get_by_role("tab", name="Service", exact=True).click()
                 expect(page.locator("#startup-capture_content")).to_be_disabled()
                 expect(page.locator("#startup-restart")).to_be_enabled()
+                page.get_by_role("tab", name="Forwarding", exact=True).click()
                 expect(page.locator("#s3-keyring-status")).to_have_text(
                     "No credentials stored in the system keyring."
                 )
@@ -659,6 +863,7 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.locator("#startup-s3_region").fill("us-east-1")
                 page.locator("#startup-s3_profile").fill("audit")
                 page.locator("#startup-s3_use_keyring").check()
+                page.get_by_role("tab", name="Service", exact=True).click()
                 page.locator("#startup-max_body_bytes").fill("4096")
                 page.locator("#startup-save").click()
                 expect(page.locator("#startup-save")).to_be_enabled()
@@ -676,8 +881,10 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                 page.locator("#restart-cancel").click()
                 page.locator("#startup-discard").click()
                 expect(page.locator("#startup-status")).to_contain_text("pending a restart")
+                page.get_by_role("tab", name="Forwarding", exact=True).click()
                 expect(page.locator("#startup-s3_bucket")).to_have_value("")
                 expect(page.locator("#startup-s3_use_keyring")).not_to_be_checked()
+                page.get_by_role("tab", name="Service", exact=True).click()
                 expect(page.locator("#startup-max_body_bytes")).to_have_value(
                     str(settings.max_body_bytes)
                 )
@@ -691,6 +898,7 @@ def test_startup_settings_browser(settings, request, tmp_path, monkeypatch):
                     "element => element.scrollWidth <= element.clientWidth + 1"
                 )
                 page.screenshot(path=str(tmp_path / "startup-mobile.png"), full_page=True)
+                page.get_by_role("tab", name="Forwarding", exact=True).click()
                 page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#s3-credentials-remove").click()
                 expect(page.locator("#s3-keyring-status")).to_have_text(
@@ -760,10 +968,12 @@ def test_real_cli_restart_changes_port_and_keeps_process(tmp_path, request):
                         page = browser.new_page()
                         page.goto(old_url)
                         page.locator("#settings-open").click()
+                        page.get_by_role("tab", name="Service", exact=True).click()
                         page.locator("#startup-restart").click()
                         page.locator("#restart-confirm").click()
                         page.wait_for_url(new_url + "/#settings", timeout=15000)
                         page.locator("#settings-open").click()
+                        page.get_by_role("tab", name="Service", exact=True).click()
                         expect(page.locator("#startup-status")).to_contain_text("No pending")
                         expect(page.locator("#startup-port")).to_have_value(str(new_port))
                     finally:

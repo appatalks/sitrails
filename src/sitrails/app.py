@@ -125,6 +125,7 @@ def create_app(
     capabilities = {
         "audit_trails_enabled": True,
         "redaction_enabled": True,
+        "experimental_secret_detection_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "vscode_usage_enabled": settings.copilot_auto_discover,
@@ -747,6 +748,11 @@ def create_app(
                 desired = desired.model_copy(update={
                     "redaction_enabled": preferences.redaction_enabled,
                 })
+            if "experimental_secret_detection_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "experimental_secret_detection_enabled":
+                        preferences.experimental_secret_detection_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"
@@ -758,7 +764,8 @@ def create_app(
                 )
         async with collector_lock:
             recording_change = any(
-                getattr(desired, key) != getattr(preferences, key) for key in capabilities
+                getattr(desired, key) != getattr(preferences, key)
+                for key in capabilities if key != "experimental_secret_detection_enabled"
             )
             if recording_change and recorder.active:
                 raise HTTPException(

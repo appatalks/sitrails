@@ -106,6 +106,7 @@ def test_settings_update_check_button_is_manual_and_retryable(settings, request,
                 page.locator("#nav-settings").click()
                 expect(page.locator("#settings-section")).to_be_visible()
                 assert github["requests"] == []
+                page.get_by_role("tab", name="Updates", exact=True).click()
                 button = page.get_by_role("button", name="Check for updates", exact=True)
                 result = page.locator("#settings-update-result")
                 button.click()
@@ -130,6 +131,7 @@ def test_settings_update_check_button_is_manual_and_retryable(settings, request,
                 page.locator("#settings-close").click()
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.locator("#settings-open").click()
+                page.get_by_role("tab", name="Updates", exact=True).click()
                 expect(button).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
             finally:

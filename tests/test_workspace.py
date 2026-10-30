@@ -40,7 +40,12 @@ def test_audit_retention_banner_and_period_settings(settings, request, width):
                 banner.get_by_role("link", name="Recording settings").click()
                 expect(page.locator("#settings-section")).to_be_visible()
                 expect(banner).to_be_hidden()
+                expect(page.get_by_role("tab", name="Recording", exact=True)).to_have_attribute(
+                    "aria-selected", "true"
+                )
+                expect(page.locator("#settings-panel-recording")).to_be_visible()
                 period = page.locator("#setting-retention")
+                expect(period).to_be_visible()
                 expect(period).to_have_value("0")
                 assert period.locator("option").evaluate_all(
                     "options => options.map(option => option.value)"
@@ -50,6 +55,7 @@ def test_audit_retention_banner_and_period_settings(settings, request, width):
                 expect(page.locator("#settings-saved")).to_be_visible()
                 expect(banner).to_be_hidden()
                 page.reload()
+                page.get_by_role("tab", name="Recording", exact=True).click()
                 expect(period).to_have_value("7")
                 expect(banner).to_be_hidden()
                 page.screenshot(path=f"/tmp/sitrails-retention-settings-{width}.png")
@@ -127,6 +133,7 @@ def test_fixed_workspace_focus_columns_and_settings(settings, request):
                 assert page.locator("html").get_attribute("data-theme") == "dark"
                 page.locator("#setting-view").select_option("timeline")
                 page.locator("#setting-window").fill("-24h")
+                page.get_by_role("tab", name="Recording", exact=True).click()
                 page.locator("#setting-payloads").uncheck()
                 page.locator("#settings-save").click()
                 expect(page.locator("#settings-saved")).to_be_visible()

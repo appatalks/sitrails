@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections import Counter, OrderedDict
@@ -14,6 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 from threading import RLock
@@ -36,6 +38,7 @@ from sitrails.models import (
     Status,
     TrailImport,
     TrailQuery,
+    UserPreferences,
     now,
 )
 from sitrails.redaction import (
@@ -56,6 +59,8 @@ from sitrails.threats import (
     BUILTIN_RULES,
     DEFAULT_ALERT_IGNORES,
     DEFAULT_TEXT_PATTERNS,
+    EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES,
+    KNOWN_SECRET_SIGNAL_CATEGORIES,
     RULE_VERSION,
     Finding,
     candidate_ignore_status,
@@ -79,6 +84,89 @@ TRAIL_TYPE = """CASE
  THEN 'issues' ELSE 'activity' END"""
 
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
+EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
+SECRET_CONTEXT_SCAN_VERSION = "7"
+ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
+KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
+EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
+AUXILIARY_SECRET_RECEIPTS = frozenset({
+    "authorization", "unverified_authorization", "secret_assignment",
+    "sensitive_field", "reasoning_omitted", "expired_aws_signed_url",
+})
+
+
+def _experimental_secret_detection_enabled(db: sqlite3.Connection) -> bool:
+    row = db.execute("SELECT value FROM preferences WHERE key='user-settings'").fetchone()
+    value = parse_json(row["value"]) if row else {}
+    return UserPreferences.model_validate(value).experimental_secret_detection_enabled
+
+
+def _alert_reset_boundary(db: sqlite3.Connection) -> tuple[int, int] | None:
+    row = db.execute(
+        "SELECT checkpoint FROM source_cursors WHERE source=?", (ALERT_RESET_BOUNDARY,),
+    ).fetchone()
+    if row is None:
+        return None
+    value = parse_json(row["checkpoint"])
+    if not isinstance(value, dict):
+        raise ValueError("Invalid alert reset scan boundary")
+    start, end = value.get("last_seq"), value.get("pending_seq")
+    if (not isinstance(start, int) or isinstance(start, bool)
+            or not isinstance(end, int) or isinstance(end, bool)
+            or start < 0 or start > end):
+        raise ValueError("Invalid alert reset scan boundary")
+    return start, end
+
+
+def _secret_receipt_class(raw: str | None) -> int:
+    """Return 1 for experimental evidence, 2 for known or ambiguous evidence."""
+    if not isinstance(raw, str):
+        return 2
+    try:
+        counts = json.loads(raw)
+    except (ValueError, RecursionError):
+        return 2
+    if not isinstance(counts, dict):
+        return 2
+    result = 0
+    for key, value in counts.items():
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return 2
+        if not value:
+            continue
+        if key in KNOWN_SECRET_RECEIPTS:
+            return 2
+        if key in EXPERIMENTAL_SECRET_RECEIPTS:
+            result = 1
+        elif key not in AUXILIARY_SECRET_RECEIPTS and not key.startswith("literal_ignore."):
+            return 2
+    authorization = counts.get("authorization", 0)
+    verified = counts.get("verified_authorization", 0)
+    unverified = counts.get("unverified_authorization", 0)
+    if isinstance(authorization, int) and isinstance(verified, int) \
+            and isinstance(unverified, int) and authorization > verified + unverified:
+        return 2
+    fields = counts.get("sensitive_field", 0)
+    credential_fields = counts.get("credential_field", 0)
+    if (isinstance(fields, int) and isinstance(credential_fields, int)
+            and fields > credential_fields):
+        return 2
+    return result
+
+
+def _capture_secret_receipts(event: Event, default_enabled: bool) -> dict[str, int]:
+    enabled = event.attributes.get(EXPERIMENTAL_CAPTURE_ATTRIBUTE, default_enabled)
+    if enabled is not False:
+        return event.redactions
+    excluded = {*EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES, "authorization",
+                "unverified_authorization"}
+    return {
+        key: value for key, value in event.redactions.items()
+        if key not in excluded
+        and not (key.startswith("literal_ignore.") and key.rsplit(".", 1)[-1] in excluded)
+    }
+
+
 SUMMARY = """
 SELECT t.*, coalesce(t.title,t.agent || ' Trail ' || substr(t.trail_id,1,8)) display_name,
  {TRAIL_TYPE} trail_type,
@@ -179,6 +267,27 @@ def secure_file(path: Path) -> int:
     if path.is_symlink():
         raise OSError("Symlinked storage files are not permitted")
     return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+
+def _acquire_recorder_lock(home: Path) -> BinaryIO:
+    fd = secure_file(home / "recorder.lock")
+    handle = os.fdopen(fd, "r+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.write(b"0")
+            handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise OSError("Another recorder is using this data directory") from None
+    return handle
 
 
 class ObjectStore:
@@ -367,24 +476,7 @@ class Store:
         )
 
     def acquire(self) -> None:
-        fd = secure_file(self.home / "recorder.lock")
-        handle = os.fdopen(fd, "r+b")
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                handle.write(b"0")
-                handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            raise OSError("Another recorder is using this data directory") from None
-        self._lock = handle
+        self._lock = _acquire_recorder_lock(self.home)
 
     def release(self) -> None:
         with self._session_secrets_lock:
@@ -785,17 +877,20 @@ class Store:
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
-            if context_version is None or context_version["value"] != "7":
+            if context_version is None or context_version["value"] != SECRET_CONTEXT_SCAN_VERSION:
                 db.execute(
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
                 db.execute(
-                    "INSERT INTO preferences VALUES ('secret-context-scan-version','7') "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                    "INSERT INTO preferences VALUES ('secret-context-scan-version',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (SECRET_CONTEXT_SCAN_VERSION,),
                 )
             custom_rules = self._alert_rules(db)
             ignores = self._alert_ignores(db)
+            experimental_enabled = _experimental_secret_detection_enabled(db)
+            reset_boundary = _alert_reset_boundary(db)
             cursor = db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone()
             rows = db.execute(
                 "SELECT seq,envelope FROM events WHERE seq>? ORDER BY seq LIMIT ?",
@@ -805,22 +900,32 @@ class Store:
             for row in rows:
                 event = Event.model_validate_json(row["envelope"])
                 target = event
+                target_seq = row["seq"]
                 if event.kind == "capture.payload":
                     original = db.execute(
-                        "SELECT envelope FROM events WHERE event_id=?",
+                        "SELECT seq,envelope FROM events WHERE event_id=?",
                         (str(event.attributes.get("enriches_event_id", "")),),
                     ).fetchone()
                     if original is not None:
                         target = Event.model_validate_json(original["envelope"])
+                        target_seq = original["seq"]
                 context_target = target
                 if event.kind == "capture.payload" and "context_identifiers" in event.attributes:
                     context_target = target.model_copy(update={"attributes": {
                         **target.attributes,
                         "context_identifiers": event.attributes["context_identifiers"],
                     }})
-                redactions = Counter(context_target.redactions)
+                redactions: Counter[str] = Counter()
+                old_receipts = (
+                    event.event_id != context_target.event_id and reset_boundary is not None
+                    and target_seq <= reset_boundary[0] < row["seq"] <= reset_boundary[1]
+                )
+                if not old_receipts:
+                    redactions.update(_capture_secret_receipts(
+                        context_target, experimental_enabled,
+                    ))
                 if event.event_id != context_target.event_id:
-                    redactions.update(event.redactions)
+                    redactions.update(_capture_secret_receipts(event, experimental_enabled))
                 findings = []
                 matches = []
                 payload: JsonValue = None
@@ -847,7 +952,7 @@ class Store:
                                 db, target, payload, recovered=event.kind == "capture.payload",
                             )
                 findings += detect_context_secrets(
-                    context_target, dict(redactions), ignores, payload,
+                    context_target, dict(redactions), ignores, payload, experimental_enabled=True,
                 )
                 matches.extend((target, finding) for finding in findings)
                 for matched_target, finding in matches:
@@ -973,18 +1078,47 @@ class Store:
                 conditions.append(f"timestamp{operator}?")
                 values.append(bound)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        query = (
-            "WITH alerts AS (SELECT a.alert_id,a.event_id,a.trail_id,a.rule_id,a.rule_version,"
-            "a.category,a.severity,a.confidence,a.title,a.explanation,a.timestamp,a.source,"
-            "CASE WHEN EXISTS(SELECT 1 FROM threat_suppressions s WHERE "
-            "s.trail_id=a.trail_id AND s.rule_id=a.rule_id) THEN 'suppressed' "
-            "ELSE a.status END status FROM threat_alerts a) "
-        )
         with self.connection() as db:
-            total = db.execute(query + "SELECT count(*) FROM alerts" + where, values).fetchone()[0]
+            db.execute("BEGIN")
+            experimental_enabled = _experimental_secret_detection_enabled(db)
+            visibility = ""
+            if not experimental_enabled:
+                db.create_function(
+                    "secret_receipt_class", 1, lru_cache(maxsize=256)(_secret_receipt_class),
+                    deterministic=True,
+                )
+                # Removing TEXT affinity lets SQLite search the enrichment expression index.
+                enrichment = (
+                    "SELECT 1 FROM events e INDEXED BY events_enrichment "
+                    "WHERE e.kind='capture.payload' "
+                    "AND json_extract(e.envelope,'$.attributes.enriches_event_id')=+a.event_id "
+                    "AND e.trail_id=a.trail_id AND "
+                    "secret_receipt_class(json_extract(e.envelope,'$.redactions'))={}"
+                )
+                visibility = (
+                    "(CASE WHEN a.rule_id NOT IN ('secret-in-context','secret-in-output') THEN 1 "
+                    "ELSE CASE (CASE WHEN o.event_id IS NULL THEN 0 ELSE "
+                    "secret_receipt_class(json_extract(o.envelope,'$.redactions')) END) "
+                    f"WHEN 2 THEN 1 WHEN 1 THEN EXISTS({enrichment.format(2)}) "
+                    f"ELSE EXISTS({enrichment.format(2)}) "
+                    f"OR NOT EXISTS({enrichment.format(1)}) END END)"
+                )
+            query = (
+                "WITH alerts AS (SELECT a.alert_id,a.event_id,a.trail_id,a.rule_id,a.rule_version,"
+                "a.category,a.severity,a.confidence,a.title,a.explanation,a.timestamp,a.source,"
+                "CASE WHEN EXISTS(SELECT 1 FROM threat_suppressions s WHERE "
+                "s.trail_id=a.trail_id AND s.rule_id=a.rule_id) THEN 'suppressed' "
+                "ELSE a.status END status FROM threat_alerts a) "
+            )
+            filtered = "(SELECT * FROM alerts" + where + " LIMIT -1) a"
+            original_join = " LEFT JOIN events o ON o.event_id=a.event_id" if visibility else ""
+            visible_where = " WHERE " + visibility if visibility else ""
+            total = db.execute(
+                query + "SELECT count(*) FROM " + filtered + original_join + visible_where, values,
+            ).fetchone()[0]
             rows = db.execute(
-                query + "SELECT * FROM alerts" + where
-                + " ORDER BY timestamp DESC,alert_id LIMIT ? OFFSET ?",
+                query + "SELECT a.* FROM " + filtered + original_join + visible_where
+                + " ORDER BY a.timestamp DESC,a.alert_id LIMIT ? OFFSET ?",
                 [*values, options.limit, options.offset],
             ).fetchall()
             coverage = dict(db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone())
@@ -992,9 +1126,26 @@ class Store:
             coverage["pending"] = db.execute(
                 "SELECT count(*) FROM events WHERE seq>?", (coverage["last_seq"],)
             ).fetchone()[0]
-            sources = [row[0] for row in db.execute(
-                "SELECT DISTINCT source FROM threat_alerts ORDER BY source LIMIT 200"
-            )]
+            sources: list[str] = []
+            if options.include_sources and visibility:
+                # Materialize source candidates so SQLite can index the global facet probes.
+                sources_query = (
+                    "WITH source_alerts AS (SELECT source,event_id,trail_id,rule_id,severity "
+                    "FROM threat_alerts LIMIT -1 OFFSET 0) "
+                    "SELECT source FROM (SELECT DISTINCT source FROM source_alerts "
+                    "LIMIT -1 OFFSET 0) s "
+                    "WHERE EXISTS (SELECT 1 FROM source_alerts a " + original_join + " "
+                    "WHERE a.source=s.source AND a.severity='high' AND " + visibility + ") "
+                    "OR EXISTS (SELECT 1 FROM source_alerts a " + original_join + " "
+                    "WHERE a.source=s.source AND a.severity!='high' AND "
+                    + visibility + ") ORDER BY source LIMIT 200"
+                )
+            elif options.include_sources:
+                sources_query = (
+                    "SELECT DISTINCT source FROM threat_alerts ORDER BY source LIMIT 200"
+                )
+            if options.include_sources:
+                sources = [row[0] for row in db.execute(sources_query)]
         items: list[JsonValue] = [dict(row) for row in rows]
         return {
             "items": items, "total": total, "coverage": coverage, "sources": sources,
@@ -1031,6 +1182,99 @@ class Store:
                 )
             else:
                 raise ValueError("Unknown alert action")
+
+    def reset_threat_alerts(self) -> dict[str, int]:
+        if self._lock is not None:
+            raise OSError("Stop the recorder before resetting alerts")
+        self.acquire()
+        try:
+            return self._reset_threat_alerts_locked()
+        finally:
+            self.release()
+
+    @classmethod
+    def reset_threat_alerts_offline(cls, home: Path) -> dict[str, int]:
+        if home.resolve() in {Path(home.resolve().anchor), Path.home().resolve()}:
+            raise ValueError("Recorder storage requires a dedicated directory")
+        if home.is_symlink():
+            raise OSError("Symlinked data directories are not permitted")
+        database = home / "sitrails.db"
+        if database.is_symlink():
+            raise OSError("Symlinked storage files are not permitted")
+        if not database.is_file():
+            raise ValueError("No recorder database found; no alerts were reset")
+        handle = _acquire_recorder_lock(home)
+        try:
+            if database.is_symlink():
+                raise OSError("Symlinked storage files are not permitted")
+            for suffix in ("-wal", "-shm"):
+                if Path(str(database) + suffix).is_symlink():
+                    raise OSError("Symlinked SQLite sidecars are not permitted")
+            fd = os.open(database, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode):
+                    raise OSError("Recorder database is not a regular file")
+                db = sqlite3.connect(database.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+                db.row_factory = sqlite3.Row
+                try:
+                    current = database.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+                        raise OSError("Recorder database changed while opening")
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA busy_timeout=5000")
+                    with db:
+                        return cls._reset_threat_alerts_in_connection(db)
+                finally:
+                    db.close()
+            finally:
+                os.close(fd)
+        finally:
+            handle.close()
+
+    def _reset_threat_alerts_locked(self) -> dict[str, int]:
+        with self.connection() as db:
+            return self._reset_threat_alerts_in_connection(db)
+
+    @staticmethod
+    def _reset_threat_alerts_in_connection(db: sqlite3.Connection) -> dict[str, int]:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            raise ValueError("Recorder schema is unsupported or requires migration")
+        required = {
+            "events": {"seq"}, "threat_alerts": {"alert_id"},
+            "threat_suppressions": {"trail_id", "rule_id"},
+            "threat_scan": {"id", "last_seq"}, "preferences": {"key", "value"},
+            "source_cursors": {"source", "checkpoint"},
+        }
+        for table, columns in required.items():
+            available = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if not columns.issubset(available):
+                raise ValueError("Recorder schema is incomplete or requires migration")
+        scan = db.execute("SELECT last_seq FROM threat_scan WHERE id=1").fetchone()
+        if scan is None:
+            raise ValueError("Recorder schema has no threat scan state")
+        version = db.execute(
+            "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
+        ).fetchone()
+        if scan["last_seq"] and (
+            version is None or version["value"] != SECRET_CONTEXT_SCAN_VERSION
+        ):
+            raise ValueError("Complete the threat scan upgrade before resetting alerts")
+        last_event = db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
+        alerts = db.execute("DELETE FROM threat_alerts").rowcount
+        suppressions = db.execute("DELETE FROM threat_suppressions").rowcount
+        if 0 < scan["last_seq"] < last_event:
+            db.execute(
+                "INSERT INTO source_cursors VALUES (?,?) "
+                "ON CONFLICT(source) DO UPDATE SET checkpoint=excluded.checkpoint",
+                (ALERT_RESET_BOUNDARY, canonical({
+                    "last_seq": scan["last_seq"], "pending_seq": last_event,
+                }).decode()),
+            )
+        else:
+            db.execute("DELETE FROM source_cursors WHERE source=?", (ALERT_RESET_BOUNDARY,))
+        return {"alerts": alerts, "suppressions": suppressions}
 
     def receipt_baseline(self, key: str) -> str | None:
         with self.connection() as db:
@@ -1126,6 +1370,15 @@ class Store:
 
     def _prepare(self, event: Event, payload: JsonValue) -> Event:
         clean, body = self._sanitize_event(event, payload, retain_secrets=True, local=True)
+        if clean.kind in {
+            "model.request", "user.message", "eva.turn.user", "capture.payload",
+            "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
+        }:
+            with self.connection() as db:
+                experimental_enabled = _experimental_secret_detection_enabled(db)
+            clean = clean.model_copy(update={"attributes": {
+                **clean.attributes, EXPERIMENTAL_CAPTURE_ATTRIBUTE: experimental_enabled,
+            }})
         if payload is not None and (
             not self.audit_trails_enabled
             or self.audit_resume_after is not None and event.timestamp < self.audit_resume_after
@@ -1165,9 +1418,13 @@ class Store:
         with self.connection() as db:
             ignores = self._alert_ignores(db)
             rules = self._alert_rules(db)
+            experimental_enabled = _experimental_secret_detection_enabled(db)
             excluded = ignored_rules(target, body, ignores)
             findings = (
-                detect_context_secrets(target, clean.redactions, ignores, body)
+                detect_context_secrets(
+                    target, clean.redactions, ignores, body,
+                    experimental_enabled=experimental_enabled,
+                )
                 + detect(target, body)
                 + detect_custom(target, body, rules)
             )

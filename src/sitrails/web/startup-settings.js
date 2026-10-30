@@ -1,4 +1,4 @@
-export function createStartupSettings({api, node}) {
+export function createStartupSettings({api, node, showSettingsTab}) {
   const $ = (id) => document.getElementById(id);
   const fields = ["home", "upstream", "port", "max_body_bytes", "timeout_seconds", "max_concurrent", "capture_content", "proxy_enabled", "otel_enabled", "copilot_sessions", "copilot_auto_discover", "eva_enabled", "eva_db", "lmstudio_enabled", "lmstudio_port", "s3_bucket", "s3_prefix", "s3_region", "s3_profile", "s3_use_keyring"];
   const toggles = new Set(["capture_content", "proxy_enabled", "otel_enabled", "copilot_auto_discover", "eva_enabled", "lmstudio_enabled", "s3_use_keyring"]);
@@ -75,8 +75,10 @@ export function createStartupSettings({api, node}) {
     for (const id of secretFields) $(id).value = "";
   }
   function credentialError(message) {
+    showSettingsTab("forwarding");
     $("s3-credentials-error").textContent = message;
     $("s3-credentials-error").hidden = false;
+    $("s3-credentials-error").scrollIntoView({block: "center"});
   }
   async function loadCredentials() {
     try {

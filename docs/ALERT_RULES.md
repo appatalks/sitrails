@@ -40,6 +40,14 @@ content and does not reconstruct or rewrite historical evidence.
 
 ## Confidence and Alert Noise
 
+**Experimental generic secret detection** in Settings is off by default. Recognized
+credential formats remain eligible for alerts; generic heuristic assignment,
+credential-field, and authorization signals require opt-in. Turning it off hides
+historical experimental-only alerts without deleting their evidence or review
+status. Turning it back on cannot reconstruct history that was not captured.
+This is local heuristic detection, not credential validation or complete coverage.
+Local redaction and outbound S3 sanitization are unchanged by this setting.
+
 Secret findings distinguish masking from credential evidence. Redaction remains
 conservative: ordinary authorization-related prose and short or obvious placeholder
 values can still be masked without producing a finding or a retained secret identifier.
@@ -48,8 +56,8 @@ For example, a request for a basic curl command is not credential evidence.
 | Secret evidence | Confidence | Severity | Default visibility |
 | --- | --- | --- | --- |
 | Recognized API/access-key format, private-key block, or JWT shape | High | High | Included |
-| Credential-like authorization syntax or an explicit sensitive field/assignment | Medium | Medium | Included |
-| Historical broad authorization count without a qualified receipt | Low | Medium | Excluded; available with all confidence levels |
+| Credential-like authorization syntax or an explicit sensitive field/assignment | Medium | Medium | Experimental opt-in |
+| Broad authorization count without a qualified receipt | Low | Medium | All confidence levels; new findings require experimental opt-in |
 | Newly captured ambiguous authorization prose or obvious placeholder | No credential finding | None | Masked without an alert |
 
 These are heuristic evidence tiers, not measured probabilities or proof that a
@@ -57,6 +65,11 @@ credential is valid. Synthetic keys and realistic documentation examples can
 still match. The built-in rule library shows the maximum secret-rule severity;
 individual findings use their evidence tier. Other rules retain their own severity
 and confidence rather than inheriting this secret-specific mapping.
+
+Existing alerts with ambiguous historical receipts remain visible when experimental
+detection is off; their original classification cannot be reconstructed reliably.
+Alerts with both recognized and generic signals also remain visible, and their
+captured candidate lists can still include generic values as historical evidence.
 
 Generic assignment identifiers are labeled **Possible secret assignment**. Extraction
 respects enclosing quoted strings and code delimiters, including escaped quotes,
@@ -73,17 +86,21 @@ create secret-assignment findings. A bounded tokenizer checks the complete
 right-hand side, including nested call arguments and enclosing quote/bracket
 context, before expressions are parsed. Nothing is executed. Values and preceding
 context are limited to 4,096 characters, with at most 128 expression syntax nodes.
-Calls must contain only references;
-environment lookups may use a single literal variable name, without a fallback.
-Quoted values, bare words, literal call arguments or fallbacks, malformed syntax,
-and unsupported or incomplete expressions remain candidates. Comma continuations
+Reference calls may also use `True` or `False` as named keyword values, as in
+`client.get_token(config, force_refresh=True)`; positional arguments must be
+references, other keyword values must be references, and keyword unpacking is not
+supported. Environment lookups remain limited to a single literal variable name,
+without keywords or a fallback. These expressions remain masked. Quoted values,
+bare words, other literal call arguments or fallbacks, malformed syntax, and
+unsupported or incomplete expressions remain candidates. Comma continuations
 are not exempted because they can introduce literal tuple values; commas inside
 balanced calls are supported. Attached hash characters, ambiguous multiline or
 quoted continuations, unavailable bounded context, and parser/resource failures
 remain alertable. Structured credential
 fields containing string values do not receive this expression exception.
-Recognized credential formats inside expressions and neighboring assignments still
-alert independently. This is syntax-based, not proof of a value's meaning: an
+Recognized credential formats inside expressions still alert independently;
+neighboring generic assignments remain eligible with experimental detection on.
+This is syntax-based, not proof of a value's meaning: an
 unquoted credential that happens to look like a supported expression can be missed.
 The classification applies to newly captured text; it does not erase historical
 findings or reconstruct already-redacted values.
@@ -131,7 +148,8 @@ synthetic credentials can still alert. Existing findings are not removed.
 
 **Captured candidates** and **Secret context** omit candidates excluded by current
 text-ignore rules. **Alert candidate** means the candidate is not
-excluded by current text-ignore rules. **Ignored by text rule** means every
+excluded by current text-ignore rules; it does not mean that candidate caused
+the alert or that experimental detection is enabled. **Ignored by text rule** means every
 represented occurrence is covered by an enabled pattern in the applicable scope.
 Ignored candidates remain available in a collapsed **Ignored evidence** section
 under **Alert details**, not alongside the active finding. They stay masked until
@@ -156,6 +174,9 @@ The API uses the same default: `/api/alerts?min_confidence=high` selects high
 confidence; `min_confidence=low` or an empty `min_confidence` includes every tier.
 Tray polling excludes low-confidence findings and still uses the highest severity
 among open medium/high-confidence alerts. A green icon is not proof of safety.
+API clients that do not need source facets can pass `include_sources=false`; the
+response then contains an empty `sources` list while alert results and counts
+remain unchanged.
 
 On upgrade, a bounded rescan reclassifies historical secret findings in place,
 preserving their IDs, review decisions, and Trail-scoped suppressions. Broad-only
@@ -191,9 +212,10 @@ Storage `AccountKey` and Service Bus/Event Hubs-style `SharedAccessKey` assignme
 explicit `AZURE_KEY`/`AZURE_*_KEY` variables (including prefixes such as `VITE_`),
 `Ocp-Apim-Subscription-Key` headers, `api-key`
 assignments, and URL/query `sig` parameters used by SAS tokens. Signature parameters
-are not verified as Azure-issued. Structured credential fields and generic secret
-assignments create findings when nonempty credential values are observed, even
-without a provider-specific key format. Detection uses redaction category counts;
+are not verified as Azure-issued. With experimental generic detection enabled,
+structured credential fields and generic secret assignments can create findings
+when nonempty credential values are observed, even without a provider-specific
+key format. Detection uses redaction category counts;
 the finding never includes the full credential value. It does not validate credentials
 or establish that a model received them. Synthetic examples can also match.
 Assistant-output events, omitted reasoning, empty or already-redacted credential
@@ -846,6 +868,12 @@ are limited to 120 nonblank characters; condition/value limits are identical.
 - Disabling or deleting a rule does not delete or resolve previous findings.
   Rule definitions survive restarts and evidence purge; evidence purge removes
   findings and suppressions, not your custom library.
+
+With the recorder stopped, `sitrails reset-alerts --confirm` permanently deletes
+local alerts, their review decisions, and Trail-scoped suppressions. It preserves
+recorded evidence, patterns, ignores, and the scan cursor. New captures and
+explicit rescans or rule changes may recreate findings, so this is not a
+guaranteed permanent clean state. It has no effect on S3.
 
 ## Troubleshooting
 

@@ -87,11 +87,17 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
 ]
 
 
-SECRET_SIGNAL_CATEGORIES = (
-    "credential_format", "private_key", "jwt", "verified_authorization",
+KNOWN_SECRET_SIGNAL_CATEGORIES = (
+    "credential_format", "private_key", "jwt",
     "aws_signed_url", "aws_signature", "aws_session_token",
     "azure_storage_key", "azure_shared_key", "azure_api_key", "sas_signature",
+)
+EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES = (
+    "verified_authorization",
     "verified_secret_assignment", "credential_field", *SECRET_PATTERNS,
+)
+SECRET_SIGNAL_CATEGORIES = (
+    *KNOWN_SECRET_SIGNAL_CATEGORIES, *EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES,
 )
 
 
@@ -132,7 +138,7 @@ def candidate_ignore_status(raw: JsonValue, active: set[str]) -> str:
 
 def detect_context_secrets(
     event: Event, redactions: dict[str, int], ignores: list[AlertIgnore] | None = None,
-    payload: JsonValue = None,
+    payload: JsonValue = None, *, experimental_enabled: bool = False,
 ) -> list[Finding]:
     output = event.kind in {
         "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
@@ -154,14 +160,20 @@ def detect_context_secrets(
         "verified_secret_assignment": "secret assignment",
         "credential_field": "sensitive credential value",
     }
-    matched = [label for category, label in labels.items() if redactions.get(category, 0) > 0]
-    for pattern, name in SECRET_PATTERNS.items():
+    enabled_categories = (
+        SECRET_SIGNAL_CATEGORIES if experimental_enabled else KNOWN_SECRET_SIGNAL_CATEGORIES
+    )
+    matched = [
+        label for category, label in labels.items()
+        if category in enabled_categories and redactions.get(category, 0) > 0
+    ]
+    for pattern, name in (SECRET_PATTERNS.items() if experimental_enabled else ()):
         if not redactions.get(pattern, 0):
             continue
         fields = condition_fields(event, payload) or {"command": "", "path": "", "tool": ""}
         fields["secret_pattern"] = pattern
         excluded = any(
-            item.enabled and item.rule_id == rule_id
+            item.enabled and item.applies_to(rule_id)
             and any(condition.field == "secret_pattern" for condition in item.conditions)
             and conditions_match(fields, item.conditions)
             for item in ignores or []
@@ -169,7 +181,7 @@ def detect_context_secrets(
         if not excluded:
             matched.append(name)
     legacy_authorization = (
-        redactions.get("authorization", 0) > 0
+        experimental_enabled and redactions.get("authorization", 0) > 0
         and not redactions.get("verified_authorization", 0)
         and not redactions.get("unverified_authorization", 0)
     )

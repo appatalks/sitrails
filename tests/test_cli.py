@@ -36,6 +36,55 @@ def test_cli_launch_uses_configuration_home_without_foreground_start(settings, m
     assert calls == [str(home)]
 
 
+def test_reset_alerts_requires_confirmation(settings, monkeypatch):
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["sitrails", "reset-alerts"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 2
+    assert not (settings.home / "sitrails.db").exists()
+
+
+def test_reset_alerts_rejects_missing_database(settings, monkeypatch, capsys):
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["sitrails", "reset-alerts", "--confirm"])
+    with pytest.raises(SystemExit) as failure:
+        main()
+    assert failure.value.code == 1
+    assert "No recorder database found" in capsys.readouterr().err
+    assert not (settings.home / "sitrails.db").exists()
+
+
+def test_reset_alerts_clears_findings_without_removing_evidence(settings, monkeypatch, capsys):
+    from uuid import uuid4
+
+    from sitrails.models import Actor, Event, Source
+    from sitrails.storage import Store
+
+    store = Store(settings.home)
+    store.append(
+        Event(
+            trail_id=uuid4(), source=Source(type="test", name="Test", instance="local"),
+            actor=Actor(type="agent", name="Test"), kind="model.request",
+            subject="Synthetic input",
+        ),
+        {"content": "ghp_syntheticResetCredential123456789"},
+    )
+    store.scan_threats()
+    with store.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM threat_alerts").fetchone()[0] == 1
+        before = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        cursor = tuple(db.execute("SELECT * FROM threat_scan").fetchone())
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["sitrails", "reset-alerts", "--confirm"])
+    main()
+    assert "Audit evidence and rules preserved" in capsys.readouterr().out
+    with store.connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM threat_alerts").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == before
+        assert tuple(db.execute("SELECT * FROM threat_scan").fetchone()) == cursor
+
+
 def test_bare_command_starts_recorder(settings, monkeypatch, capsys):
     app = object()
     started = {}

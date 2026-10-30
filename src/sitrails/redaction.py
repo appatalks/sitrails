@@ -78,8 +78,9 @@ PATTERNS = [
 ]
 QUOTED_TEXT = re.compile(r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\\r\n])*`''')
 ASSIGNMENT_VALUE = (
-    r'''(?P<value>(?P<escaped_quote>\\["'])(?:\\\\.|'''
-    r'''(?!(?P=escaped_quote))[^\r\n])*+(?P=escaped_quote)|'''
+    # Atomic grouping avoids Python 3.11's possessive-repeat lookahead bug.
+    r'''(?P<value>(?P<escaped_quote>\\["'])(?>(?:\\\\.|'''
+    r'''(?!(?P=escaped_quote))[^\r\n])*)(?P=escaped_quote)|'''
     r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|'''
     r'''[^\s,;}\r\n]+)'''
 )
@@ -467,7 +468,11 @@ def assignment_expression(value: str | None) -> bool:
                 return (len(node.args) == 1 and not node.keywords
                         and environment_name(node.args[0]))
             return (reference(node.func) and all(reference(argument) for argument in node.args)
-                    and all(keyword.arg is not None and reference(keyword.value)
+                    and all(keyword.arg is not None and (
+                        reference(keyword.value)
+                        or (isinstance(keyword.value, ast.Constant)
+                            and isinstance(keyword.value.value, bool))
+                    )
                             for keyword in node.keywords))
         return False
 

@@ -54,7 +54,7 @@ For a package installation, install `sitrails[s3]` instead of `sitrails`.
 The bucket must already exist. Use the AWS SDK's standard credential chain
 (for example an AWS profile selected with `AWS_PROFILE`, or a workload role).
 Sitrails does not store AWS credentials in its settings or captured evidence.
-Alternatively, open **Settings > Audit-log forwarding** to configure the bucket,
+Alternatively, open **Settings > Forwarding** to configure the bucket,
 object prefix, AWS region, and an optional local AWS profile name. Click **Save
 and restart**, then confirm the restart to apply them. Leave the bucket blank, save,
 and restart to disable uploads. Saved startup settings take precedence over the
@@ -231,7 +231,7 @@ tray remains open for retry. Shutdown runs outside the tray UI thread; while
 pending, the tooltip reports **quitting**, repeated Quit clicks do not send
 extra requests, and other menu actions remain available.
 
-In **Settings → Login startup**, enable **Start Sitrails at login** and save.
+In **Settings → Login**, enable **Start Sitrails at login** and save.
 Optionally enable **Start tray icon at login** if tray dependencies work. Both
 are off by default. Disabling them removes login entries but does not stop the
 current recorder or tray.
@@ -554,9 +554,15 @@ documented last-activity semantics.
 Open Settings from the sidebar or the top-bar button. Both open the same
 full-page view at `/#settings`; it is also available in the mobile section menu.
 Browser back/forward navigation and refreshing the page preserve the selected
-section. Saving display preferences keeps Settings open.
+app section. Within Settings, use the Display, Recording, Updates, Login,
+Forwarding, Service, and Storage tabs; arrow keys, Home, and End also navigate
+the tabs. Switching tabs preserves unsaved edits while Settings stays open.
+Saving display or recording preferences keeps Settings open and saves both
+groups. Forwarding and Service share startup changes and their save/restart
+controls. Leaving Settings reloads saved values the next time it opens; refreshing
+starts on Display, except that a newly reported purge result opens Storage.
 
-**Check for updates** contacts GitHub only when clicked and compares the running
+**Updates > Check for updates** contacts GitHub only when clicked and compares the running
 version with the latest stable release. It shows the release link, an update
 command when needed, or a visible failure if the check cannot complete. It never
 installs software or restarts the recorder automatically; no recorded activity
@@ -597,7 +603,7 @@ gracefully stops collectors and the listener, and reconnects the browser. Active
 proxy requests block restart; retry when they finish. Embedded launches without
 managed restart display manual restart guidance instead.
 
-**Local storage > Purge local logs...** opens a confirmation before permanently
+**Storage > Purge local logs...** opens a confirmation before permanently
 removing all local Trails, events, relationships, and captured payloads. Cancel
 leaves evidence unchanged. Confirming briefly stops the recorder, runs the purge,
 restarts capture with a fresh boundary, and returns to Settings with removal
@@ -844,7 +850,7 @@ See [the supported session formats, recovery behavior, and limits](ADAPTERS.md).
 
 There is no automatic retention deletion. Storage grows with usage.
 To permanently clear recorded evidence and captured payloads without deleting
-settings or source archives, use **Settings > Local storage > Purge local logs...**
+settings or source archives, use **Settings > Storage > Purge local logs...**
 and confirm. Alternatively, stop the app and run:
 
 ```sh

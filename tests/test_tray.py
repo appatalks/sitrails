@@ -20,6 +20,7 @@ def test_tray_uses_highest_open_severity(high, medium, color):
     def respond(request):
         assert request.url.params["status"] == "open"
         assert request.url.params["limit"] == "1"
+        assert request.url.params["include_sources"] == "false"
         total = high if request.url.params["severity"] == "high" else medium
         return httpx.Response(200, json={"total": total, "items": []})
 
@@ -70,6 +71,13 @@ def test_tray_tracks_acknowledgement_and_remaining_alerts(settings):
             assert alert_status(client).color == "red"
             report = client.get("/api/alerts", params={"status": "open"}).json()
             assert {item["severity"] for item in report["items"]} == {"high", "medium"}
+            assert report["sources"] == ["test"]
+            no_sources = client.get("/api/alerts", params={
+                "status": "open", "include_sources": "false",
+            }).json()
+            assert no_sources["total"] == report["total"]
+            assert no_sources["items"] == report["items"]
+            assert no_sources["sources"] == []
             for severity, expected in (("high", "yellow"), ("medium", "green")):
                 for item in report["items"]:
                     if item["severity"] == severity:
@@ -81,6 +89,9 @@ def test_tray_tracks_acknowledgement_and_remaining_alerts(settings):
 
 
 def test_tray_ignores_low_confidence_legacy_secret_findings(settings):
+    from sitrails.storage import Store
+
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": True})
     with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
         event = Event(
             trail_id=uuid4(), source=Source(type="test", name="Test", instance="local"),

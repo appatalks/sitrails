@@ -140,6 +140,7 @@ class EventQuery(StrictModel):
 class UserPreferences(StrictModel):
     audit_trails_enabled: bool = Field(default=True, strict=True)
     redaction_enabled: bool = Field(default=True, strict=True)
+    experimental_secret_detection_enabled: bool = Field(default=False, strict=True)
     retention_days: Literal[0, 1, 3, 7, 14, 30, 90] = 0
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
@@ -182,6 +183,7 @@ class AlertQuery(StrictModel):
     before: str = Field(default="", max_length=100)
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0, le=1000000)
+    include_sources: bool = True
 
 
 class AlertReview(StrictModel):

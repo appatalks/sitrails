@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import sqlite3
+import time
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -51,6 +54,895 @@ def ignore_rule(**changes):
     }
 
 
+def test_reset_threat_alerts_preserves_evidence_rules_and_scan_cursor(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    known = store.append(tool_event("user.message"), {
+        "content": "ghp_syntheticResetKnown123456789",
+    })
+    generic = store.append(tool_event("assistant.message"), {
+        "content": "password=synthetic-reset-value",
+    })
+    store.scan_threats()
+    alerts = store.threat_alerts(AlertQuery(min_confidence=""))["items"]
+    store.review_alert(UUID(next(
+        alert["alert_id"] for alert in alerts if alert["event_id"] == str(known.event_id)
+    )), "resolved")
+    store.review_alert(UUID(next(
+        alert["alert_id"] for alert in alerts if alert["event_id"] == str(generic.event_id)
+    )), "suppress")
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    pending = store.append(tool_event("user.message"), {
+        "content": "ghp_syntheticResetPending123456789",
+    })
+    with store.connection() as db:
+        before = {
+            table: [tuple(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in ("events", "trails", "relationships", "threat_scan")
+        }
+    objects = sorted(path.name for path in store.objects.path.iterdir())
+    rules = store.alert_rules()
+    settings = store.preferences()
+
+    assert store.reset_threat_alerts() == {"alerts": 2, "suppressions": 1}
+    with store.connection() as db:
+        for table, rows in before.items():
+            assert [tuple(row) for row in db.execute(
+                f"SELECT * FROM {table} ORDER BY rowid"
+            )] == rows
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM threat_suppressions").fetchone()[0] == 0
+    assert sorted(path.name for path in store.objects.path.iterdir()) == objects
+    assert store.alert_rules() == rules
+    assert store.preferences() == settings
+    store.scan_threats()
+    items = store.threat_alerts(AlertQuery(min_confidence=""))["items"]
+    assert [item["event_id"] for item in items] == [str(pending.event_id)]
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
+    with store.connection() as db:
+        db.execute("UPDATE threat_scan SET last_seq=0")
+    store.scan_threats()
+    assert str(known.event_id) in {
+        item["event_id"] for item in store.threat_alerts(AlertQuery(min_confidence=""))["items"]
+    }
+
+
+def test_reset_threat_alerts_rolls_back_both_deletes_on_error(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticRollback123456789"})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(alert["alert_id"]), "suppress")
+    with store.connection() as db:
+        db.execute(
+            "CREATE TRIGGER reject_suppression_delete BEFORE DELETE ON threat_suppressions "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic reset failure"):
+        store.reset_threat_alerts()
+    assert store.threat_alerts(AlertQuery(status="suppressed"))["total"] == 1
+    with store.connection() as db:
+        db.execute("DROP TRIGGER reject_suppression_delete")
+    assert Store(store.home).reset_threat_alerts() == {"alerts": 1, "suppressions": 1}
+
+
+def test_reset_threat_alerts_does_not_resurrect_scanned_receipts_from_pending_enrichment(
+    tmp_path,
+):
+    store = Store(tmp_path / "data")
+    original = store.append(tool_event("assistant.message"), {
+        "content": "ghp_syntheticResetEnrichment123456789",
+    })
+    store.scan_threats()
+    store.append(original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    }), {"content": "routine enrichment"})
+    assert store.reset_threat_alerts() == {"alerts": 1, "suppressions": 0}
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    store.append(original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    }), {"content": "ghp_syntheticNewEnrichment123456789"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
+
+
+def test_reset_threat_alerts_rejects_pending_scan_version_upgrade(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticOldScan123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        db.execute("UPDATE preferences SET value='1' WHERE key='secret-context-scan-version'")
+    with pytest.raises(ValueError, match="scan.*before resetting"):
+        store.reset_threat_alerts()
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+def test_reset_threat_alerts_keeps_new_pending_enrichment_detection(tmp_path):
+    store = Store(tmp_path / "data")
+    original = store.append(tool_event("assistant.message"), {
+        "content": "ghp_syntheticOldEnrichment123456789",
+    })
+    store.scan_threats()
+    store.append(original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    }), {"content": "ghp_syntheticPendingEnrichment123456789"})
+    assert store.reset_threat_alerts() == {"alerts": 1, "suppressions": 0}
+    store.scan_threats()
+    items = store.threat_alerts(AlertQuery())["items"]
+    assert len(items) == 1
+    assert items[0]["event_id"] == str(original.event_id)
+
+
+def test_reset_threat_alerts_rejects_active_recorder(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticLocked123456789"})
+    store.scan_threats()
+    other = Store(store.home)
+    store.acquire()
+    try:
+        with pytest.raises(OSError, match="Stop the recorder"):
+            store.reset_threat_alerts()
+        with pytest.raises(OSError, match="Another recorder"):
+            other.reset_threat_alerts()
+        assert store.threat_alerts(AlertQuery())["total"] == 1
+    finally:
+        store.release()
+    assert other.reset_threat_alerts() == {"alerts": 1, "suppressions": 0}
+    assert other.reset_threat_alerts() == {"alerts": 0, "suppressions": 0}
+
+
+def test_offline_alert_reset_checks_recorder_lock_before_store_initialization(
+    tmp_path, monkeypatch,
+):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticOffline123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        db.execute("DELETE FROM preferences WHERE key='default-alert-ignores-v1'")
+    store.acquire()
+    try:
+        def unexpected_init(self, home):
+            raise AssertionError("Store initialized before acquiring recorder lock")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Store, "__init__", unexpected_init)
+            with pytest.raises(OSError, match="Another recorder"):
+                Store.reset_threat_alerts_offline(store.home)
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+            assert db.execute(
+                "SELECT 1 FROM preferences WHERE key='default-alert-ignores-v1'"
+            ).fetchone() is None
+    finally:
+        store.release()
+    assert Store.reset_threat_alerts_offline(store.home) == {"alerts": 1, "suppressions": 0}
+
+
+def test_offline_alert_reset_never_initializes_store(tmp_path, monkeypatch):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticNoInit123456789"})
+    store.scan_threats()
+
+    def unexpected_init(self, home):
+        raise AssertionError("Offline reset must not initialize a Store")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Store, "__init__", unexpected_init)
+        assert Store.reset_threat_alerts_offline(store.home) == {"alerts": 1, "suppressions": 0}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("pending", [False, True])
+def test_offline_alert_reset_preserves_empty_rules_and_schema(tmp_path, fail, pending):
+    store = Store(tmp_path / "data")
+    store.save_alert_rules(AlertRuleBundle(rules=[], ignores=[]), replace_ignores=True)
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticOfflineRules123456789"})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(alert["alert_id"]), "suppress")
+    if pending:
+        store.append(tool_event("user.message"), {"content": "routine pending input"})
+    with store.connection() as db:
+        db.execute("DELETE FROM preferences WHERE key='default-alert-ignores-v1'")
+        if fail:
+            db.execute(
+                "CREATE TRIGGER reject_offline_suppression BEFORE DELETE ON threat_suppressions "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic offline failure'); END"
+            )
+        preferences = [tuple(row) for row in db.execute("SELECT * FROM preferences ORDER BY key")]
+        schema = [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )]
+        cursor = tuple(db.execute("SELECT * FROM threat_scan").fetchone())
+        events = [tuple(row) for row in db.execute("SELECT * FROM events ORDER BY seq")]
+        assert json.loads(dict(preferences)["alert-rules"])["ignores"] == []
+
+    if fail:
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic offline failure"):
+            Store.reset_threat_alerts_offline(store.home)
+    else:
+        assert Store.reset_threat_alerts_offline(store.home) == {
+            "alerts": 1, "suppressions": 1,
+        }
+    with store.connection() as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT * FROM preferences ORDER BY key"
+        )] == preferences
+        assert [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )] == schema
+        assert tuple(db.execute("SELECT * FROM threat_scan").fetchone()) == cursor
+        assert [tuple(row) for row in db.execute("SELECT * FROM events ORDER BY seq")] == events
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == int(fail)
+        assert db.execute("SELECT count(*) FROM threat_suppressions").fetchone()[0] == int(fail)
+
+
+@pytest.mark.parametrize("version", [4, 6])
+def test_offline_alert_reset_rejects_unsupported_schema_without_changes(tmp_path, version):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticOfflineSchema123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        db.execute(f"PRAGMA user_version={version}")
+        preferences = [tuple(row) for row in db.execute("SELECT * FROM preferences ORDER BY key")]
+        schema = [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )]
+    with pytest.raises(ValueError, match="schema"):
+        Store.reset_threat_alerts_offline(store.home)
+    with store.connection() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == version
+        assert [tuple(row) for row in db.execute(
+            "SELECT * FROM preferences ORDER BY key"
+        )] == preferences
+        assert [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )] == schema
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+def test_offline_alert_reset_rejects_incomplete_schema_without_migration(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticIncomplete123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        db.execute("DROP TABLE source_cursors")
+        schema = [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )]
+        preferences = [tuple(row) for row in db.execute("SELECT * FROM preferences ORDER BY key")]
+    with pytest.raises(ValueError, match="schema"):
+        Store.reset_threat_alerts_offline(store.home)
+    with store.connection() as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
+        )] == schema
+        assert [tuple(row) for row in db.execute(
+            "SELECT * FROM preferences ORDER BY key"
+        )] == preferences
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+def test_offline_alert_reset_rolls_back_if_boundary_checkpoint_fails(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticCheckpoint123456789"})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(alert["alert_id"]), "suppress")
+    store.append(tool_event("user.message"), {"content": "routine pending input"})
+    with store.connection() as db:
+        db.execute(
+            "CREATE TRIGGER reject_reset_checkpoint BEFORE INSERT ON source_cursors "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END"
+        )
+        preferences = [tuple(row) for row in db.execute("SELECT * FROM preferences ORDER BY key")]
+        cursor = tuple(db.execute("SELECT * FROM threat_scan").fetchone())
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic checkpoint failure"):
+        Store.reset_threat_alerts_offline(store.home)
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM threat_suppressions").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM source_cursors").fetchone()[0] == 0
+        assert tuple(db.execute("SELECT * FROM threat_scan").fetchone()) == cursor
+        assert [tuple(row) for row in db.execute(
+            "SELECT * FROM preferences ORDER BY key"
+        )] == preferences
+
+
+def test_offline_alert_reset_does_not_create_missing_store_and_releases_lock_on_failure(tmp_path):
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="No recorder database"):
+        Store.reset_threat_alerts_offline(missing)
+    assert not missing.exists()
+    store = Store(tmp_path / "data")
+    with store.connection() as db:
+        db.execute("PRAGMA user_version=0")
+    with pytest.raises(ValueError, match="schema"):
+        Store.reset_threat_alerts_offline(store.home)
+    store.acquire()
+    store.release()
+
+
+@pytest.mark.parametrize("kind", ["home", "database", "lock", "wal", "shm"])
+def test_offline_alert_reset_rejects_symlinked_paths(tmp_path, kind):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticSymlink123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        preferences = [tuple(row) for row in db.execute("SELECT * FROM preferences ORDER BY key")]
+    home = store.home
+    database = store.db
+    if kind == "home":
+        home = tmp_path / "linked-home"
+        home.symlink_to(store.home, target_is_directory=True)
+    elif kind == "database":
+        database = tmp_path / "actual.sqlite"
+        store.db.rename(database)
+        store.db.symlink_to(database)
+    else:
+        name = {"lock": "recorder.lock", "wal": "sitrails.db-wal", "shm": "sitrails.db-shm"}[kind]
+        link = home / name
+        if link.exists():
+            link.unlink()
+        target = tmp_path / f"decoy-{kind}"
+        target.write_text("unchanged")
+        link.symlink_to(target)
+    with pytest.raises(OSError, match="[Ss]ymlink"):
+        Store.reset_threat_alerts_offline(home)
+    if kind in {"lock", "wal", "shm"}:
+        assert target.read_text() == "unchanged"
+        link.unlink()
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+        assert db.execute("SELECT * FROM preferences ORDER BY key").fetchall() == preferences
+
+
+def test_offline_alert_reset_rechecks_database_after_lock(tmp_path, monkeypatch):
+    import sitrails.storage as storage
+
+    original = Store(tmp_path / "data")
+    original.append(tool_event("user.message"), {"content": "ghp_syntheticOriginal123456789"})
+    original.scan_threats()
+    decoy = Store(tmp_path / "decoy")
+    decoy.append(tool_event("user.message"), {"content": "ghp_syntheticDecoy123456789"})
+    decoy.scan_threats()
+    acquire = storage._acquire_recorder_lock
+
+    def replace_database(home):
+        handle = acquire(home)
+        original.db.rename(home / "original.sqlite")
+        original.db.symlink_to(decoy.db)
+        return handle
+
+    monkeypatch.setattr(storage, "_acquire_recorder_lock", replace_database)
+    with pytest.raises(OSError, match="[Ss]ymlink"):
+        Store.reset_threat_alerts_offline(original.home)
+    assert decoy.threat_alerts(AlertQuery())["total"] == 1
+    with sqlite3.connect(original.home / "original.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+def test_offline_alert_reset_does_not_create_missing_database_in_existing_home(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticMissingDB123456789"})
+    store.scan_threats()
+    backup = store.home / "original.sqlite"
+    store.db.rename(backup)
+    with pytest.raises(ValueError, match="No recorder database"):
+        Store.reset_threat_alerts_offline(store.home)
+    assert not store.db.exists()
+    with sqlite3.connect(backup) as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows may not rename an open SQLite database")
+def test_offline_alert_reset_rechecks_database_after_sqlite_open(tmp_path, monkeypatch):
+    original = Store(tmp_path / "data")
+    original.append(tool_event("user.message"), {"content": "ghp_syntheticOpenOriginal123456789"})
+    original.scan_threats()
+    decoy = Store(tmp_path / "decoy")
+    decoy.append(tool_event("user.message"), {"content": "ghp_syntheticOpenDecoy123456789"})
+    decoy.scan_threats()
+    connect = sqlite3.connect
+
+    def replace_database(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        original.db.rename(original.home / "original.sqlite")
+        original.db.symlink_to(decoy.db)
+        return connection
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", replace_database)
+        with pytest.raises(OSError, match="changed while opening"):
+            Store.reset_threat_alerts_offline(original.home)
+    assert decoy.threat_alerts(AlertQuery())["total"] == 1
+    with sqlite3.connect(original.home / "original.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("category", [
+    "credential_format", "private_key", "jwt", "aws_signed_url", "aws_signature",
+    "aws_session_token", "azure_storage_key", "azure_shared_key", "azure_api_key",
+    "sas_signature",
+])
+def test_known_secret_receipts_are_always_enabled(category):
+    event = tool_event("user.message")
+    assert detect_context_secrets(event, {category: 1}, experimental_enabled=False)
+    assert detect_context_secrets(event, {category: 1}, experimental_enabled=True)
+
+
+@pytest.mark.parametrize("category", [
+    "verified_authorization", "verified_secret_assignment", "credential_field",
+    "github_cli_example", "github_auth_fingerprint",
+])
+def test_experimental_secret_receipts_require_opt_in(category):
+    event = tool_event("user.message")
+    assert not detect_context_secrets(event, {category: 1}, experimental_enabled=False)
+    assert detect_context_secrets(event, {category: 1}, experimental_enabled=True)
+    assert detect_context_secrets(
+        event, {category: 1, "credential_format": 1}, experimental_enabled=False,
+    )
+
+
+@pytest.mark.parametrize("kind", ["user.message", "assistant.message"])
+def test_experimental_alert_visibility_preserves_review_and_cursor(tmp_path, kind):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    generic = store.append(tool_event(kind), {"content": "password=synthetic-example"})
+    known = store.append(tool_event(kind), {"content": "ghp_syntheticVisibility123456789"})
+    store.scan_threats()
+    initial = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert initial["total"] == 2
+    alert = next(item for item in initial["items"] if item["event_id"] == str(generic.event_id))
+    store.review_alert(UUID(alert["alert_id"]), "resolved")
+    cursor = initial["coverage"]["last_seq"]
+
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    hidden = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert hidden["total"] == 1
+    assert hidden["items"][0]["event_id"] == str(known.event_id)
+    assert hidden["coverage"]["last_seq"] == cursor
+    assert store.threat_alerts(AlertQuery(status="resolved", min_confidence=""))["total"] == 0
+
+    store.scan_threats()
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    restored = store.threat_alerts(AlertQuery(status="resolved", min_confidence=""))
+    assert restored["total"] == 1
+    assert restored["items"][0]["alert_id"] == alert["alert_id"]
+    assert restored["coverage"]["last_seq"] == cursor
+
+
+def test_experimental_visibility_preserves_mixed_and_ambiguous_evidence(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    mixed = store.append(tool_event("user.message"), {
+        "content": "password=synthetic-example ghp_syntheticMixedSecret123456789",
+    })
+    unknown = store.append(tool_event("user.message", redactions={
+        "authorization": 1,
+    }), {"content": "[REDACTED]"})
+    enriched = store.append(tool_event("user.message"), {
+        "content": "password=synthetic-enrichment",
+    })
+    store.append(enriched.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(enriched.event_id)},
+    }), {"content": "ghp_syntheticEnrichment123456789"})
+    store.scan_threats()
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert {item["event_id"] for item in report["items"]} == {
+        str(mixed.event_id), str(unknown.event_id), str(enriched.event_id),
+    }
+
+
+def test_experimental_visibility_applies_before_counts_pagination_and_sources(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    generic = tool_event("user.message").model_copy(update={
+        "source": Source(type="generic-fixture", name="Generic", instance="local"),
+    })
+    known = tool_event("user.message").model_copy(update={
+        "source": Source(type="known-fixture", name="Known", instance="local"),
+    })
+    store.append(generic, {"content": "password=synthetic-example"})
+    store.append(known, {"content": "ghp_syntheticFacetKnown123456789"})
+    store.scan_threats()
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    report = store.threat_alerts(AlertQuery(min_confidence="", limit=1))
+    assert report["total"] == 1
+    assert len(report["items"]) == 1
+    assert report["sources"] == ["known-fixture"]
+    assert store.threat_alerts(AlertQuery(
+        min_confidence="", source="generic-fixture",
+    ))["total"] == 0
+    assert store.threat_alerts(AlertQuery(min_confidence="", offset=1))["items"] == []
+
+
+def test_filtered_alert_query_does_not_classify_unrelated_history(tmp_path, monkeypatch):
+    import sitrails.storage as storage
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    visible = store.append(tool_event("user.message"), {
+        "content": "ghp_syntheticFilteredVisible123456789",
+    })
+    for _ in range(40):
+        event = store.append(tool_event("user.message"), {"content": "password=synthetic-history"})
+        for _ in range(2):
+            store.append(event.model_copy(update={
+                "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+                "attributes": {"enriches_event_id": str(event.event_id)},
+            }), {"content": "routine enrichment"})
+    store.scan_threats(limit=1000)
+    with store.connection() as db:
+        db.execute("UPDATE threat_alerts SET status='resolved' WHERE event_id!=?",
+                   (str(visible.event_id),))
+        db.execute(
+            "UPDATE events SET envelope=json_set(envelope,"
+            "'$.redactions.verified_secret_assignment',seq+1) "
+            "WHERE kind='user.message' AND event_id!=?", (str(visible.event_id),),
+        )
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    calls = 0
+    classify = storage._secret_receipt_class
+
+    def counted(raw):
+        nonlocal calls
+        calls += 1
+        return classify(raw)
+
+    monkeypatch.setattr(storage, "_secret_receipt_class", counted)
+    report = store.threat_alerts(AlertQuery(status="open", severity="high", limit=1))
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(visible.event_id)
+    assert report["sources"] == ["fixture"]
+    assert calls <= 10
+
+
+def test_optimized_visibility_preserves_facets_filters_and_enrichment(tmp_path):
+    store = Store(tmp_path / "data")
+    cases = [
+        ("hidden", "hidden", {"verified_secret_assignment": 1}, [], "open", "medium",
+         "secret-in-context"),
+        ("hidden-late", "hidden", {}, [{"verified_secret_assignment": 1}], "open", "medium",
+         "secret-in-context"),
+        ("mixed", "mixed", {"verified_secret_assignment": 1}, [{"credential_format": 1}],
+         "open", "high", "secret-in-context"),
+        ("unknown", "unknown", {"verified_secret_assignment": 1}, [{"future_signal": 1}],
+         "resolved", "medium", "secret-in-context"),
+        ("legacy", "legacy", {"authorization": 1}, [], "acknowledged", "medium",
+         "secret-in-context"),
+        ("medium", "medium", {"aws_signature": 1}, [], "open", "medium", "secret-in-context"),
+        ("malformed", "malformed", 123, [], "resolved", "medium", "secret-in-context"),
+        ("missing", "missing", None, [{"verified_secret_assignment": 1}],
+         "resolved", "medium", "secret-in-context"),
+        ("output", "output", {"verified_secret_assignment": 1}, [{"jwt": 1}],
+         "open", "high", "secret-in-output"),
+        ("other", "other", {"verified_secret_assignment": 1}, [], "open", "high",
+         "sensitive-file-access"),
+        ("suppressed", "suppressed", {"credential_format": 1}, [], "open", "high",
+         "secret-in-context"),
+    ]
+    events = {}
+    for label, source, receipt, additions, status, severity, rule in cases:
+        kind = "assistant.message" if rule == "secret-in-output" else "user.message"
+        event = store.append(tool_event(kind).model_copy(update={
+            "source": Source(type=source, name=source, instance="local"),
+        }))
+        events[label] = event
+        observations = [(event.event_id, receipt)]
+        for addition in additions:
+            enriched = store.append(event.model_copy(update={
+                "event_id": uuid4(), "kind": "capture.payload",
+                "attributes": {"enriches_event_id": str(event.event_id)},
+            }))
+            observations.append((enriched.event_id, addition))
+        with store.connection() as db:
+            for identity, counts in observations:
+                db.execute(
+                    "UPDATE events SET envelope=json_set(envelope,'$.redactions',json(?)) "
+                    "WHERE event_id=?", (json.dumps(counts), str(identity)),
+                )
+            db.execute(
+                "INSERT INTO threat_alerts "
+                "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,confidence,"
+                "title,explanation,timestamp,source,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(uuid4()), str(event.event_id), str(event.trail_id), rule, 1,
+                 "sensitive_access", severity, "medium", label, "Synthetic evidence",
+                 event.timestamp.isoformat(), source, status),
+            )
+            if label == "suppressed":
+                db.execute("INSERT INTO threat_suppressions VALUES (?,?)",
+                           (str(event.trail_id), rule))
+
+    foreign_enrichment = store.append(tool_event("capture.payload", redactions={
+        "credential_format": 1,
+    }).model_copy(update={
+        "attributes": {"enriches_event_id": str(events["hidden"].event_id)},
+    }))
+    assert foreign_enrichment.trail_id != events["hidden"].trail_id
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    visible = {
+        "mixed", "unknown", "legacy", "medium", "malformed", "missing", "output",
+        "other", "suppressed",
+    }
+    assert {item["event_id"] for item in report["items"]} == {
+        str(events[label].event_id) for label in visible
+    }
+    assert report["total"] == len(visible)
+    assert report["sources"] == sorted(visible)
+    high = store.threat_alerts(AlertQuery(status="open", severity="high", min_confidence=""))
+    assert high["total"] == 3
+    assert {item["event_id"] for item in high["items"]} == {
+        str(events[label].event_id) for label in ("mixed", "output", "other")
+    }
+    assert high["sources"] == report["sources"]
+    suppressed = store.threat_alerts(AlertQuery(status="suppressed", min_confidence=""))
+    assert suppressed["total"] == 1
+    assert suppressed["items"][0]["event_id"] == str(events["suppressed"].event_id)
+    for offset, expected in enumerate(report["items"]):
+        page = store.threat_alerts(AlertQuery(min_confidence="", limit=1, offset=offset))
+        assert page["total"] == len(visible)
+        assert page["sources"] == report["sources"]
+        assert page["items"] == [expected]
+
+
+@pytest.mark.parametrize("visible_sources", [1, 205])
+def test_optimized_facets_apply_limit_after_visibility(tmp_path, visible_sources):
+    store = Store(tmp_path / "data")
+    anchor = store.append(tool_event("user.message"))
+    timestamp = anchor.timestamp.isoformat()
+    events = []
+    alerts = []
+    for kind, count in (("hidden", 205), ("visible", visible_sources)):
+        for index in range(count):
+            identity = str(uuid4())
+            source = f"{'a' if kind == 'hidden' else 'z'}-{index:03}"
+            receipt = (
+                {"verified_secret_assignment": 1}
+                if kind == "hidden" else {"credential_format": 1}
+            )
+            events.append((
+                identity, str(anchor.trail_id), timestamp, "user.message", "ok",
+                json.dumps({"redactions": receipt}), "",
+            ))
+            alerts.append((
+                str(uuid4()), identity, str(anchor.trail_id), "secret-in-context", 1,
+                "sensitive_access", "medium", "medium", "Synthetic", "Synthetic",
+                timestamp, source, "resolved",
+            ))
+    with store.connection() as db:
+        db.executemany(
+            "INSERT INTO events(event_id,trail_id,timestamp,kind,status,envelope,search_text) "
+            "VALUES (?,?,?,?,?,?,?)", events,
+        )
+        db.executemany(
+            "INSERT INTO threat_alerts"
+            "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,confidence,"
+            "title,explanation,timestamp,source,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            alerts,
+        )
+    report = store.threat_alerts(AlertQuery(status="open"))
+    assert report["total"] == 0
+    assert report["sources"] == [f"z-{index:03}" for index in range(min(visible_sources, 200))]
+
+
+@pytest.mark.skipif(
+    os.environ.get("SITRAILS_RUN_ALERT_BENCHMARK") != "1",
+    reason="Set SITRAILS_RUN_ALERT_BENCHMARK=1 to run the large synthetic benchmark",
+)
+def test_filtered_tray_query_benchmark_200k(tmp_path):
+    store = Store(tmp_path / "data")
+    anchor = store.append(tool_event("user.message"))
+    trail = str(anchor.trail_id)
+    timestamp = anchor.timestamp.isoformat()
+    with store.connection() as db:
+        for start in range(0, 200_000, 4_000):
+            events = []
+            alerts = []
+            for index in range(start, start + 4_000):
+                identity = str(UUID(int=index + 1))
+                events.append((
+                    identity, trail, timestamp, "user.message", "ok",
+                    json.dumps({"redactions": {
+                        "secret_assignment": 1, "verified_secret_assignment": index + 1,
+                    }}), "",
+                ))
+                for part in range(2):
+                    events.append((
+                        str(UUID(int=200_001 + 2 * index + part)), trail, timestamp,
+                        "capture.payload", "ok", json.dumps({
+                            "redactions": {}, "attributes": {"enriches_event_id": identity},
+                        }), "",
+                    ))
+                alerts.append((
+                    str(UUID(int=600_001 + index)), identity, trail, "secret-in-context", 1,
+                    "sensitive_access", "high", "medium", "Synthetic", "Synthetic",
+                    timestamp, f"source-{index % 100:03}", "resolved",
+                ))
+            db.executemany(
+                "INSERT INTO events(event_id,trail_id,timestamp,kind,status,envelope,search_text) "
+                "VALUES (?,?,?,?,?,?,?)", events,
+            )
+            db.executemany(
+                "INSERT INTO threat_alerts"
+                "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,confidence,"
+                "title,explanation,timestamp,source,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                alerts,
+            )
+    started = time.perf_counter()
+    report = store.threat_alerts(AlertQuery(status="open", severity="high", limit=1))
+    elapsed = time.perf_counter() - started
+    print(f"200,000 alerts, 400,000 enrichments, 100 sources: {elapsed:.3f}s")
+    assert report["total"] == 0
+    assert report["sources"] == []
+    assert elapsed < 3.0
+
+
+@pytest.mark.parametrize("receipt,expected", [
+    (None, 2), ("null", 2), ("[]", 2), ("{", 2),
+    ('{"verified_secret_assignment":1}', 1),
+    ('{"verified_secret_assignment":true}', 2),
+    ('{"verified_secret_assignment":1.0}', 2),
+    ('{"verified_secret_assignment":NaN}', 2),
+    ('{"verified_secret_assignment":-1}', 2),
+    ('{"verified_secret_assignment":1,"future_signal":1}', 2),
+    ('{"verified_secret_assignment":1,"credential_format":1}', 2),
+    ('{"verified_secret_assignment":1,"authorization":1}', 2),
+    ('{"verified_secret_assignment":1,"sensitive_field":1}', 2),
+])
+def test_secret_receipt_class_preserves_uncertain_evidence(receipt, expected):
+    from sitrails.storage import _secret_receipt_class
+
+    assert _secret_receipt_class(receipt) == expected
+
+
+def test_experimental_visibility_does_not_change_suppression_or_alert_rows(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    store.append(tool_event("user.message"), {"content": "password=synthetic-suppressed"})
+    store.scan_threats()
+    alert = store.threat_alerts(AlertQuery(min_confidence=""))["items"][0]
+    store.review_alert(UUID(alert["alert_id"]), "suppress")
+    with store.connection() as db:
+        before_alert = tuple(db.execute("SELECT * FROM threat_alerts").fetchone())
+        before_suppression = tuple(db.execute("SELECT * FROM threat_suppressions").fetchone())
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    assert store.threat_alerts(AlertQuery(status="suppressed", min_confidence=""))["total"] == 0
+    store.scan_threats()
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    assert store.threat_alerts(AlertQuery(status="suppressed", min_confidence=""))["total"] == 1
+    with store.connection() as db:
+        assert tuple(db.execute("SELECT * FROM threat_alerts").fetchone()) == before_alert
+        assert (
+            tuple(db.execute("SELECT * FROM threat_suppressions").fetchone()) == before_suppression
+        )
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+def test_experimental_detection_uses_capture_setting_when_scan_is_delayed(
+    tmp_path, capture_enabled,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": capture_enabled})
+    event = store.append(tool_event("user.message"), {"content": "password=synthetic-delay"})
+    store.save_preferences({"experimental_secret_detection_enabled": not capture_enabled})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert report["total"] == int(capture_enabled)
+    if capture_enabled:
+        assert report["items"][0]["event_id"] == str(event.event_id)
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == int(capture_enabled)
+
+
+def test_disabled_ignored_receipt_does_not_cover_enabled_enrichment(tmp_path):
+    store = Store(tmp_path / "data")
+    entry = ignore_rule(rule_id="secret-in-context", conditions=[],
+                        pattern={"text": "synthetic-first"})
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [entry],
+    }), replace_ignores=True)
+    original = store.append(tool_event("user.message"), {"content": "password=synthetic-first"})
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    store.append(original.model_copy(update={
+        "event_id": uuid4(), "kind": "capture.payload", "redactions": {},
+        "attributes": {"enriches_event_id": str(original.event_id)},
+    }), {"content": "password=synthetic-second"})
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert report["total"] == 1
+    assert report["items"][0]["event_id"] == str(original.event_id)
+
+
+@pytest.mark.parametrize("uncertain", [
+    {"unknown_future_receipt": 1}, {"sensitive_field": 1}, {"authorization": 1},
+])
+def test_experimental_visibility_keeps_unexplained_historical_receipts(tmp_path, uncertain):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    event = store.append(tool_event("user.message", redactions=uncertain), {
+        "content": "password=synthetic-historical",
+    })
+    store.scan_threats()
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert [item["event_id"] for item in report["items"]] == [str(event.event_id)]
+
+
+@pytest.mark.parametrize("kind", ["user.message", "assistant.message"])
+@pytest.mark.parametrize("retain_audit", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_experimental_disabled_preserves_known_and_redaction(
+    tmp_path, kind, retain_audit, redaction,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redaction,
+        "experimental_secret_detection_enabled": False,
+    })
+    generic = store.append(tool_event(kind), {"content": "password=synthetic-example"})
+    known = store.append(tool_event(kind), {"content": "ghp_syntheticAlwaysKnown123456789"})
+    assert generic.redactions.get("verified_secret_assignment", 0) > 0
+    assert known.redactions.get("credential_format", 0) > 0
+    store.scan_threats()
+    report = store.threat_alerts(AlertQuery(min_confidence=""))
+    assert [item["event_id"] for item in report["items"]] == [str(known.event_id)]
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redaction,
+        "experimental_secret_detection_enabled": True,
+    })
+    store.scan_threats()
+    assert [item["event_id"] for item in store.threat_alerts(
+        AlertQuery(min_confidence=""),
+    )["items"]] == [str(known.event_id)]
+
+
+@pytest.mark.parametrize("retain_audit", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+@pytest.mark.parametrize("ignored_text,output_count", [
+    ("synthetic-scope", 0), ("synthetic", 1),
+])
+def test_experimental_ignore_is_scoped_and_requires_complete_value(
+    tmp_path, retain_audit, redaction, ignored_text, output_count,
+):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": retain_audit, "redaction_enabled": redaction,
+        "experimental_secret_detection_enabled": True,
+    })
+    entry = ignore_rule(rule_id="secret-in-output", conditions=[],
+                        pattern={"text": ignored_text})
+    store.save_alert_rules(AlertRuleBundle.model_validate({
+        "rules": [], "ignores": [entry],
+    }), replace_ignores=True)
+    input_event = store.append(tool_event("user.message"), {
+        "content": "password=synthetic-scope",
+    })
+    output_event = store.append(tool_event("assistant.message"), {
+        "content": "password=synthetic-scope",
+    })
+    neighbor = store.append(tool_event("assistant.message"), {
+        "content": "password=synthetic-scope ghp_syntheticNeighborKnown123456789",
+    })
+    store.scan_threats()
+    ids = {item["event_id"] for item in store.threat_alerts(
+        AlertQuery(min_confidence=""),
+    )["items"]}
+    assert str(input_event.event_id) in ids
+    assert (str(output_event.event_id) in ids) == bool(output_count)
+    assert str(neighbor.event_id) in ids
+
+
 def test_alert_ignore_list_definition_round_trip():
     bundle = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule()]})
     assert bundle.model_dump(mode="json")["ignores"] == [ignore_rule()]
@@ -68,6 +960,7 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
     tmp_path, kind, direction, pattern, text, retain_audit,
 ):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.audit_trails_enabled = retain_audit
     entries = store.alert_rules()["ignores"]
     assert len(entries) == 2
@@ -98,6 +991,7 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
 def test_default_pattern_ignores_deleted_once_stay_deleted_after_restart(tmp_path):
     home = tmp_path / "data"
     store = Store(home)
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.save_alert_rules(AlertRuleBundle(rules=[], ignores=[]), replace_ignores=True)
     reopened = Store(home)
     assert reopened.alert_rules()["ignores"] == []
@@ -266,18 +1160,74 @@ def test_text_patterns_cover_individual_redactions_not_neighboring_credentials(m
     clean = sanitize({"content": "\U0001f600 " + ignored}, ignore_patterns=[pattern])
     assert ignored not in json.dumps(clean.value)
     assert clean.counts[f"literal_ignore.{pattern_signature(pattern)}.verified_secret_assignment"]
-    assert not detect_context_secrets(event, clean.counts, [entry])
+    assert not detect_context_secrets(event, clean.counts, [entry], experimental_enabled=True)
     disabled = entry.model_copy(update={"enabled": False})
-    assert detect_context_secrets(event, clean.counts, [disabled])
+    assert detect_context_secrets(event, clean.counts, [disabled], experimental_enabled=True)
     mixed = sanitize({"content": ignored + " password=synthetic-neighbor"},
                      ignore_patterns=[pattern])
-    assert detect_context_secrets(event, mixed.counts, [entry])
+    assert detect_context_secrets(event, mixed.counts, [entry], experimental_enabled=True)
     overlapping = pattern.model_copy(update={"case_sensitive": False})
     mixed = sanitize({"content": ignored + " password=synthetic-neighbor"},
                      ignore_patterns=[pattern, overlapping])
     assert detect_context_secrets(event, mixed.counts, [entry, entry.model_copy(update={
         "pattern": overlapping,
-    })])
+    })], experimental_enabled=True)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("secret", ["synthetic spaced value", r"synthetic\\path spaced value"])
+@pytest.mark.parametrize("mode", ["literal", "regex", "sha256"])
+def test_escaped_quoted_value_ignore_requires_complete_coverage(quote, secret, mode):
+    from sitrails.models import IgnoreTextPattern
+    from sitrails.redaction import pattern_signature, sanitize
+    from sitrails.threats import candidate_ignore_status
+
+    text = hashlib.sha256(secret.encode()).hexdigest() if mode == "sha256" else secret
+    if mode == "regex":
+        import re
+
+        text = re.escape(secret)
+    pattern = IgnoreTextPattern(text=text, mode=mode)
+    entry = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule(
+        conditions=[], pattern=pattern.model_dump(mode="json"),
+    )]}).ignores[0]
+    wrapped = "\\" + quote + secret + "\\" + quote
+    event = tool_event("tool.completed")
+    clean = sanitize("😀 token: " + wrapped, identify=True, ignore_patterns=[pattern])
+    signature = pattern_signature(pattern)
+    assert clean.counts[f"literal_ignore.{signature}.verified_secret_assignment"] == 1
+    assert candidate_ignore_status(
+        clean.identifiers[0]["ignore_coverage"], {signature},
+    ) == "ignored"
+    assert not detect_context_secrets(event, clean.counts, [entry], experimental_enabled=True)
+
+    mixed = sanitize("token: " + wrapped + " token: synthetic-neighbor",
+                     identify=True, ignore_patterns=[pattern])
+    assert detect_context_secrets(event, mixed.counts, [entry], experimental_enabled=True)
+    assert len(mixed.identifiers) == 2
+    assert candidate_ignore_status(
+        mixed.identifiers[1]["ignore_coverage"], {signature},
+    ) == "not_ignored"
+
+    partial = IgnoreTextPattern(text="synthetic")
+    partial_entry = entry.model_copy(update={"pattern": partial})
+    clean = sanitize("token: " + wrapped, ignore_patterns=[partial])
+    assert detect_context_secrets(event, clean.counts, [partial_entry], experimental_enabled=True)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_incomplete_escaped_quote_value_is_not_covered_by_partial_ignore(quote):
+    from sitrails.models import IgnoreTextPattern
+    from sitrails.redaction import sanitize
+
+    pattern = IgnoreTextPattern(text="synthetic")
+    entry = AlertRuleBundle.model_validate({"rules": [], "ignores": [ignore_rule(
+        conditions=[], pattern=pattern.model_dump(mode="json"),
+    )]}).ignores[0]
+    clean = sanitize("token: \\" + quote + "synthetic-unclosed", ignore_patterns=[pattern])
+    assert detect_context_secrets(
+        tool_event("tool.completed"), clean.counts, [entry], experimental_enabled=True,
+    )
 
 
 @pytest.mark.parametrize("mode", ["literal", "regex", "sha256"])
@@ -330,7 +1280,9 @@ def test_partial_or_field_name_ignore_does_not_cover_assignment(text):
         conditions=[], pattern=pattern.model_dump(mode="json"),
     )]}).ignores[0]
     clean = sanitize("Token: synthetic-assignment-value-123456789", ignore_patterns=[pattern])
-    assert detect_context_secrets(tool_event("tool.completed"), clean.counts, [entry])
+    assert detect_context_secrets(
+        tool_event("tool.completed"), clean.counts, [entry], experimental_enabled=True,
+    )
 
 
 @pytest.mark.parametrize("retain_audit", [True, False])
@@ -341,7 +1293,9 @@ def test_masked_cli_value_ignore_records_correct_candidate_status(
     tmp_path, retain_audit, scope, kind,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     value = "gho_" + "*" * 36
     entry = ignore_rule(rule_id=scope, conditions=[], pattern={"text": value})
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
@@ -449,6 +1403,7 @@ def test_text_patterns_match_original_text_not_redaction_markers():
 ])
 def test_user_text_pattern_capture_scope_edit_and_disable(tmp_path, retain_audit, scope, kind):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.audit_trails_enabled = retain_audit
     entry = ignore_rule(rule_id=scope, conditions=[], pattern={"text": "token: documentation"})
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [entry]}),
@@ -497,6 +1452,7 @@ def test_legacy_pattern_migration_preserves_disabled_and_deleted_entries(tmp_pat
 @pytest.mark.parametrize("retain_audit", [True, False])
 def test_one_text_pattern_applies_to_context_and_output_by_default(tmp_path, retain_audit):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.audit_trails_enabled = retain_audit
     entry = {"id": "ignore-documentation", "name": "Documentation example",
              "pattern": {"text": "token: documentation"}}
@@ -578,6 +1534,7 @@ def test_candidate_attribution_does_not_invent_historical_coverage(tmp_path, cov
 @pytest.mark.parametrize("scope", ["secret-in-context", "secret-in-output"])
 def test_candidate_attribution_uses_current_scope_and_enabled_state(tmp_path, kind, scope):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.audit_trails_enabled = False
     entry = ignore_rule(rule_id=scope, conditions=[], enabled=False,
                         pattern={"text": "token: documentation"})
@@ -650,7 +1607,8 @@ def test_shell_prompt_empty_assignment_does_not_hide_neighboring_secret(
     tmp_path, kind, retain_audit, redact_local,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    store.save_preferences({"experimental_secret_detection_enabled": True,
         "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
     })
     prompt = "host:~ user$ GITHUB_TOKEN= git status"
@@ -681,7 +1639,9 @@ def test_shell_prompt_does_not_expand_secret_ignore_coverage(
     tmp_path, kind, retain_audit, complete_ignore,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     secret = "synthetic-neighbor-password"
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
         ignore_rule(
@@ -724,6 +1684,7 @@ def test_quoted_empty_github_token_example_is_not_credential_evidence(tmp_path, 
 ])
 def test_quoted_github_token_example_preserves_other_credential_detection(tmp_path, text, expected):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.append(tool_event("tool.completed"), {"result": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == expected
@@ -747,6 +1708,7 @@ def test_github_auth_fingerprint_is_not_credential_evidence(tmp_path, kind):
 
 def test_github_auth_fingerprint_does_not_hide_neighboring_credentials(tmp_path):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     text = 'gh.auth.fingerprint="token:' + "a1" * 32 + '" password=synthetic-real-value'
     store.append(tool_event("tool.completed"), {"content": text})
     store.scan_threats()
@@ -756,6 +1718,7 @@ def test_github_auth_fingerprint_does_not_hide_neighboring_credentials(tmp_path)
 @pytest.mark.parametrize("length,expected", [(7, 1), (8, 0), (128, 0), (129, 1)])
 def test_github_auth_fingerprint_length_boundaries(tmp_path, length, expected):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.append(tool_event("tool.completed"), {
         "content": 'gh.auth.fingerprint="token:' + "a" * length + '"',
     })
@@ -771,6 +1734,7 @@ def test_github_auth_fingerprint_length_boundaries(tmp_path, length, expected):
 ])
 def test_fingerprint_exception_does_not_exempt_other_credential_values(tmp_path, text):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     event = store.append(tool_event("tool.completed"), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
@@ -1212,7 +2176,9 @@ def test_fingerprint_ignore_is_exact_scoped_and_keeps_redaction(
     tmp_path, kind, wrapper, retain_audit,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     secret = "sk-syntheticFingerprintIgnore1234567890"
     if wrapper == "authorization":
         secret = "Bearer syntheticFingerprintAuthorization123456789"
@@ -1282,6 +2248,7 @@ def test_value_ignore_covers_structured_authorization_values(tmp_path, field, ne
 ])
 def test_header_coverage_keeps_uncovered_occurrences_and_text(tmp_path, header):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     secret = "sk-syntheticRepeatedHeaderIgnore123456789"
     text = "Bearer " + secret + "," if "," in header else secret
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
@@ -1634,7 +2601,9 @@ async def test_threat_only_otel_retains_secret_findings_not_routine_spans(settin
     from sitrails.app import create_app
 
     store = Store(settings.home)
-    store.save_preferences({"audit_trails_enabled": False})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": False,
+    })
     app = create_app(replace(settings, proxy_enabled=False, otel_enabled=True))
     try:
         async with httpx.AsyncClient(
@@ -1695,12 +2664,14 @@ def test_threat_only_settings_browser_preserves_findings_and_history(settings, r
         try:
             page = browser.new_page(viewport={"width": width, "height": 900})
             page.goto(base + "/#settings")
+            page.get_by_role("tab", name="Recording", exact=True).click()
             toggle = page.get_by_label("Retain audit trails", exact=True)
             expect(toggle).to_be_checked()
             toggle.uncheck()
             page.locator("#settings-save").click()
             expect(page.locator("#settings-saved")).to_be_visible()
             page.reload()
+            page.get_by_role("tab", name="Recording", exact=True).click()
             expect(toggle).not_to_be_checked()
             expect(page.locator("#content-mode")).to_have_text("THREATS ONLY")
             with httpx.Client(base_url=base, trust_env=False) as client:
@@ -1721,6 +2692,7 @@ def test_threat_only_settings_browser_preserves_findings_and_history(settings, r
                 "Full payload was not retained (threat-only mode)"
             )
             page.locator("#section-select").select_option("settings")
+            page.get_by_role("tab", name="Recording", exact=True).click()
             toggle.check()
             page.locator("#settings-save").click()
             expect(page.locator("#settings-saved")).to_be_visible()
@@ -1788,6 +2760,7 @@ def test_output_secrets_redacted_retained_and_enriched(tmp_path, retain_audit):
 
 def test_output_secret_historical_rescan_preserves_review(tmp_path):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     event = store.append(tool_event("assistant.message"), {
         "content": "Bearer synthetic-secret-123456789",
     })
@@ -2074,6 +3047,7 @@ def test_context_secret_rule_rescans_existing_redacted_events_once(tmp_path):
 ])
 def test_real_context_patterns_are_alerted_only_after_redaction(tmp_path, secret):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     recorded = store.append(tool_event("model.request"), {"messages": [
         {"role": "system", "content": "Synthetic context: " + secret},
     ]})
@@ -2142,6 +3116,7 @@ def test_session_secret_reveal_browser(settings, request, width, secret, prefix)
 
     from sitrails.app import create_app
 
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": True})
     with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
         store = app.state.store
         store.audit_trails_enabled = False
@@ -2232,6 +3207,7 @@ def test_alert_candidate_attribution_browser(
 
     from sitrails.app import create_app
 
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": True})
     with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
         store = app.state.store
         store.audit_trails_enabled = False
@@ -2328,7 +3304,9 @@ def test_alert_confidence_filter_browser(settings, request, width):
     from sitrails.app import create_app
 
     store = Store(settings.home)
-    store.save_preferences({"audit_trails_enabled": False})
+    store.save_preferences({
+        "audit_trails_enabled": False, "experimental_secret_detection_enabled": True,
+    })
     store.append(tool_event("model.response"), {"content": "ghp_syntheticConfidence123456789"})
     store.append(tool_event("model.response"), {"content": "Bearer synthetic-medium-123456789"})
     store.append(tool_event("model.response", redactions={"authorization": 1}),
@@ -2606,7 +3584,9 @@ def test_expired_url_query_ignore_covers_only_exact_neighbor(
         2026, 10, 29, tzinfo=UTC,
     ))
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     first, second = "synthetic-first-password", "synthetic-second-token"
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [
         ignore_rule(rule_id="secret-in-both", conditions=[],
@@ -2662,7 +3642,9 @@ def test_html_escaped_signed_url_ignore_requires_complete_coverage(
     tmp_path, mode, target, retain_audit, aws_signed_url,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     url = aws_signed_url["url"].replace("&", "&amp;")
     value = url if target == "url" else aws_signed_url[target]
     pattern = {"mode": mode, "text": (
@@ -2757,6 +3739,7 @@ def test_aws_signed_url_ambiguous_query_keeps_high_format_alert(tmp_path, aws_si
 ])
 def test_context_secret_formats_inside_masked_fields(tmp_path, field, secret):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     recorded = store.append(tool_event("model.request"), {"messages": [
         {"role": "user", "content": json.dumps({field: secret})},
     ]})
@@ -2791,6 +3774,7 @@ def test_contextual_secret_observability(tmp_path, kind, template, provider):
     payload = ({key: value.format(secret=secret) for key, value in template.items()}
                if isinstance(template, dict) else template.format(secret=secret))
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     recorded = store.append(tool_event(kind), {"content": payload})
     store.scan_threats()
     report = store.threat_alerts(AlertQuery())
@@ -2864,6 +3848,7 @@ def test_masked_assignment_does_not_hide_neighboring_secret(tmp_path, kind, mask
 @pytest.mark.parametrize("value", ["abcde********", "abcd*******", "abcd********Z"])
 def test_similar_assignment_values_still_alert(tmp_path, value):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     recorded = store.append(tool_event("user.message"), {"content": f"token={value}"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
@@ -2932,7 +3917,9 @@ def test_assignment_expressions_do_not_alert_without_ignores(
     tmp_path, kind, retain_audit, expression,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     store.append(tool_event(kind), {"content": f"password={expression}"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
@@ -2961,7 +3948,8 @@ def test_graphql_and_masked_marker_recording_preserve_neighbors(
     tmp_path, kind, retain_audit, redact_local, text, layers,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    store.save_preferences({"experimental_secret_detection_enabled": True,
         "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
     })
     rendered = text
@@ -2992,7 +3980,8 @@ def test_regex_authorization_alternative_recording_preserves_neighbors(
     tmp_path, kind, retain_audit, redact_local,
 ):
     store = Store(tmp_path / "data")
-    store.save_preferences({
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    store.save_preferences({"experimental_secret_detection_enabled": True,
         "audit_trails_enabled": retain_audit, "redaction_enabled": redact_local,
     })
     text = r'r"(?i)^.*(?:password|access.token|authorization:|bearer ).*$"'
@@ -3018,6 +4007,7 @@ def test_regex_authorization_alternative_recording_preserves_neighbors(
 ])
 def test_literal_credentials_inside_expressions_still_alert(tmp_path, payload):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.append(tool_event("user.message"), payload)
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
@@ -3037,7 +4027,9 @@ def test_literal_credentials_inside_expressions_still_alert(tmp_path, payload):
 ])
 def test_review_assignment_signals_survive_recording(tmp_path, kind, retain_audit, text):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     recorded = store.append(tool_event(kind), {"content": text})
     assert recorded.redactions.get("verified_secret_assignment")
     store.scan_threats()
@@ -3053,7 +4045,9 @@ def test_review_assignment_signals_survive_recording(tmp_path, kind, retain_audi
 ])
 def test_review_balanced_references_preserve_neighbors(tmp_path, kind, retain_audit, text):
     store = Store(tmp_path / "data")
-    store.save_preferences({"audit_trails_enabled": retain_audit})
+    store.save_preferences({
+        "experimental_secret_detection_enabled": True, "audit_trails_enabled": retain_audit,
+    })
     store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
@@ -3090,6 +4084,7 @@ def test_authorization_placeholder_fields_do_not_alert(tmp_path, text):
 @pytest.mark.parametrize("retain_audit", [True, False])
 def test_credential_authorization_has_medium_confidence(tmp_path, text, retain_audit):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.audit_trails_enabled = retain_audit
     event = store.append(tool_event("model.request"), {"content": text})
     store.scan_threats()
@@ -3106,6 +4101,7 @@ def test_credential_authorization_has_medium_confidence(tmp_path, text, retain_a
 ])
 def test_weaker_enrichment_preserves_strong_secret_confidence(tmp_path, initial_secret):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     original = store.append(tool_event("model.response"), {"content": initial_secret})
     store.scan_threats()
     alert = store.threat_alerts(AlertQuery())["items"][0]
@@ -3135,6 +4131,7 @@ def test_weaker_enrichment_preserves_strong_secret_confidence(tmp_path, initial_
 @pytest.mark.parametrize("enriched_only", [False, True])
 def test_legacy_authorization_rescan_preserves_review_and_evidence(tmp_path, enriched_only):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     event = store.append(tool_event("user.message", redactions=(
         {} if enriched_only else {"authorization": 1}
     )), {"content": "[REDACTED]"})
@@ -3167,6 +4164,7 @@ def test_legacy_authorization_rescan_preserves_review_and_evidence(tmp_path, enr
 async def test_alert_confidence_filter_is_validated_and_combines_with_severity(client):
     http, app = client
     store = app.state.store
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.append(tool_event("user.message"), {"content": "ghp_syntheticHighConfidence12345"})
     store.append(tool_event("user.message"), {"content": "Bearer synthetic-medium-123456789"})
     store.append(tool_event("user.message", redactions={"authorization": 1}),
@@ -3233,6 +4231,7 @@ def test_review_stored_sas_fingerprint_and_reveal_exclude_suffix(tmp_path, suffi
 
 def test_secret_receipt_upgrade_rescans_once_without_resetting_review(tmp_path):
     store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
     store.append(tool_event("user.message"), {"content": "Bearer synthetic-reviewed-123456789"})
     store.scan_threats()
     reviewed = store.threat_alerts(AlertQuery())["items"][0]

@@ -880,6 +880,56 @@ def test_assignment_expressions_are_masked_without_credential_evidence(expressio
 
 
 @pytest.mark.parametrize("expression", [
+    "_access_token(force_refresh=True)",
+    "_access_token(force_refresh=False)",
+    "client.get_token(config, force_refresh=True)",
+])
+def test_assignment_reference_calls_with_boolean_options_do_not_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+def test_boolean_option_call_preserves_neighboring_secret():
+    clean = sanitize(
+        'password=_access_token(force_refresh=True)\n'
+        'password="synthetic-neighbor-secret"',
+        identify=True, include_originals=True,
+    )
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert {item["secret_value"] for item in clean.identifiers} == {
+        "synthetic-neighbor-secret",
+    }
+
+
+def test_boolean_option_call_preserves_recognized_credential():
+    credential = "ghp_syntheticBooleanOptionCredential123456789"
+    clean = sanitize(
+        f'password=_access_token("{credential}", force_refresh=True)',
+        identify=True,
+    )
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+    assert credential not in str(clean.value)
+
+
+@pytest.mark.parametrize("value", [
+    "_access_token(force_refresh=True",
+    '_access_token(force_refresh=True, password="synthetic-literal")',
+    '_access_token(force_refresh=True) + "synthetic-literal"',
+    '_access_token(force_refresh=True), "synthetic-literal"',
+    "_access_token(force_refresh=1)",
+    "_access_token(True)",
+    'os.getenv("SERVICE_PASSWORD", fallback=True)',
+])
+def test_boolean_option_calls_with_literals_or_incomplete_syntax_alert(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
     "(left == right)", "(enabled is True)", "(category == 'credential_field')",
     "(category == 'credential_field' and enabled is True)",
     "self._remember_secret if retain_secrets else None",

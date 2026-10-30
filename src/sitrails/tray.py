@@ -28,7 +28,10 @@ def alert_status(client: httpx.Client) -> TrayStatus:
     try:
         for severity, color in (("high", "red"), ("medium", "yellow")):
             response = client.get(
-                "/api/alerts", params={"status": "open", "severity": severity, "limit": 1}
+                "/api/alerts", params={
+                    "status": "open", "severity": severity, "limit": 1,
+                    "include_sources": "false",
+                },
             )
             response.raise_for_status()
             total = response.json()["total"]
