@@ -111,7 +111,48 @@ const monitoring = createMonitoring({api, node, windowParams, formatTimestamp: s
   select.value = model; state.offset = 0; switchSection("trails").catch((error) => windowError(error));
 }});
 const agentGlass = createAgentGlass({api, node});
-const startupSettings = createStartupSettings({api, node});
+const settingsTabs = ["display", "recording", "updates", "login", "forwarding", "service", "storage"];
+let shownPurgeResult = false;
+function selectSettingsTab(name) {
+  for (const tab of settingsTabs) {
+    const selected = tab === name;
+    $(`settings-tab-${tab}`).setAttribute("aria-selected", String(selected));
+    $(`settings-tab-${tab}`).tabIndex = selected ? 0 : -1;
+    $(`settings-panel-${tab}`).hidden = !selected;
+  }
+  $("settings-form").hidden = !["display", "recording", "updates"].includes(name);
+  $("settings-preference-actions").hidden = name === "updates";
+  $("login-startup-form").hidden = name !== "login";
+  $("startup-form").hidden = !["forwarding", "service"].includes(name);
+  $("settings-storage").hidden = name !== "storage";
+  $("settings-section").scrollTop = 0;
+}
+for (const tab of settingsTabs) {
+  $(`settings-tab-${tab}`).addEventListener("click", () => selectSettingsTab(tab));
+}
+document.querySelector(".settings-tabs").addEventListener("keydown", (event) => {
+  const index = settingsTabs.findIndex((tab) => document.activeElement === $(`settings-tab-${tab}`));
+  if (index < 0) return;
+  let next;
+  if (event.key === "ArrowRight") next = (index + 1) % settingsTabs.length;
+  else if (event.key === "ArrowLeft") next = (index + settingsTabs.length - 1) % settingsTabs.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = settingsTabs.length - 1;
+  else return;
+  event.preventDefault();
+  selectSettingsTab(settingsTabs[next]);
+  $(`settings-tab-${settingsTabs[next]}`).focus();
+});
+let handlingStartupInvalid = false;
+$("startup-form").addEventListener("invalid", (event) => {
+  if (handlingStartupInvalid) return;
+  const panel = event.target.closest(".settings-panel");
+  if (!panel) return;
+  handlingStartupInvalid = true;
+  setTimeout(() => {handlingStartupInvalid = false;}, 0);
+  selectSettingsTab(panel.id.replace("settings-panel-", ""));
+}, true);
+const startupSettings = createStartupSettings({api, node, showSettingsTab: selectSettingsTab});
 const alerts = createAlerts({api, node, windowParams, formatTimestamp: stamp, async openEvidence(alert) {
   await switchSection("trails");
   await selectTrail(alert.trail_id);
@@ -487,6 +528,8 @@ async function showSettings() {
     $(id).checked = preferences[key];
     $(id).disabled = !state.settings.capabilities[key] || (key === "capture_copilot_reasoning" && !preferences.capture_content);
   }
+  $("setting-experimental-secret-detection").checked = preferences.experimental_secret_detection_enabled === true;
+  $("setting-experimental-secret-detection").disabled = state.settings.capabilities?.experimental_secret_detection_enabled !== true;
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
   $("setting-retention").value = preferences.retention_days ?? 0;
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
@@ -497,6 +540,10 @@ async function showSettings() {
   $("settings-version").textContent = `Running Sitrails ${$("app-version").textContent}`;
   $("settings-error").hidden = true; $("settings-saved").hidden = true;
   if (state.section !== "settings") return;
+  if (state.settings.startup.purge_result && !shownPurgeResult) {
+    selectSettingsTab("storage");
+    shownPurgeResult = true;
+  }
   $("settings-section").hidden = false;
   $("settings-title").focus({preventScroll: true});
 }
@@ -542,6 +589,10 @@ bind("back-trail", async () => {const previous = state.history.pop(); if (previo
 for (const panel of ["trails", "focus", "inspector"]) bind(`mobile-${panel}`, () => mobilePanel(panel));
 bind("settings-open", () => switchSection("settings")); bind("nav-settings", () => switchSection("settings"));
 bind("settings-close", () => switchSection("trails"));
+$("settings-recording-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  switchSection("settings").then(() => selectSettingsTab("recording")).catch(windowError);
+});
 bind("settings-check-updates", async () => {
   const button = $("settings-check-updates"), result = $("settings-update-result");
   button.disabled = true;
@@ -595,6 +646,9 @@ $("settings-form").addEventListener("submit", async (event) => {
     default_view: $("setting-view").value,
     default_window: $("setting-window").value.trim(), show_details: $("setting-details").checked,
   };
+  if (state.settings.capabilities?.experimental_secret_detection_enabled === true) {
+    preferences.experimental_secret_detection_enabled = $("setting-experimental-secret-detection").checked;
+  }
   try {
     const previousWindow = prefs().default_window;
     const previousZone = prefs().timezone;

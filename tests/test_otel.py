@@ -202,6 +202,7 @@ async def post_metrics(app, body, content_type="application/json"):
 async def test_copilot_otlp_quote_boundaries_and_neighboring_secret(
     settings, direction, ignore_example, prefix, credential, provider, severity,
 ):
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": True})
     app = create_app(replace(settings, otel_enabled=True))
     quiet = '''quiet=['Authorization: ")','Authorization: [REDACTED]")']'''
     mixed = quiet + f"\ncases=[('token: documentation',1),('{prefix}{credential}',1)]"
@@ -286,6 +287,7 @@ async def test_copilot_otlp_quote_boundaries_and_neighboring_secret(
 async def test_copilot_reporting_distinguishes_prose_from_assignment_candidates(
     settings, content, expected,
 ):
+    Store(settings.home).save_preferences({"experimental_secret_detection_enabled": True})
     app = create_app(replace(settings, otel_enabled=True))
     request = trace_request()
     request["resourceSpans"][0]["scopeSpans"][0]["spans"] = [span(

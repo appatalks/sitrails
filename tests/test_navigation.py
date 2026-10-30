@@ -323,6 +323,63 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
             assert persisted["default_window"] == "-36w"
 
 
+async def test_experimental_secret_setting_defaults_validates_and_persists(settings):
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            initial = (await client.get("/api/settings")).json()
+            preferences = initial["preferences"]
+            key = "experimental_secret_detection_enabled"
+            assert preferences[key] is False
+            assert initial["capabilities"][key] is True
+            for invalid in ("true", 1, None):
+                assert (await client.put(
+                    "/api/settings", json=preferences | {key: invalid}
+                )).status_code == 422
+            app.state.recorder.active = 1
+            collector = app.state.collector
+            response = await client.put("/api/settings", json=preferences | {key: True})
+            assert response.status_code == 200 and response.json()["preferences"][key] is True
+            assert app.state.collector is collector
+            assert not app.state.recorder.configuration_transition
+            legacy = {name: value for name, value in preferences.items() if name != key}
+            response = await client.put("/api/settings", json=legacy)
+            assert response.status_code == 200 and response.json()["preferences"][key] is True
+            assert response.json()["preferences"]["redaction_enabled"] is True
+            app.state.recorder.active = 0
+
+    reopened = create_app(settings)
+    async with reopened.router.lifespan_context(reopened):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=reopened), base_url="http://127.0.0.1:8000"
+        ) as client:
+            assert (await client.get("/api/settings")).json()["preferences"][key] is True
+            response = await client.put("/api/settings", json=legacy | {key: False})
+            assert response.status_code == 200 and response.json()["preferences"][key] is False
+
+
+async def test_experimental_secret_setting_defaults_for_legacy_saved_preferences(settings):
+    initial_app = create_app(settings)
+    async with initial_app.router.lifespan_context(initial_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=initial_app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            preferences = (await client.get("/api/settings")).json()["preferences"]
+            preferences.pop("experimental_secret_detection_enabled")
+            initial_app.state.store.save_preferences(preferences)
+
+    reopened = create_app(settings)
+    async with reopened.router.lifespan_context(reopened):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=reopened), base_url="http://127.0.0.1:8000"
+        ) as client:
+            assert (await client.get("/api/settings")).json()["preferences"][
+                "experimental_secret_detection_enabled"
+            ] is False
+
+
 async def test_visible_copilot_reasoning_is_opt_in_and_requires_payloads(settings, monkeypatch):
     monkeypatch.setattr("sitrails.collector.discovery_roots", lambda: [])
     app = create_app(

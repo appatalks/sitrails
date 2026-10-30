@@ -40,7 +40,7 @@
     </header>
     <div id="audit-retention-banner" class="audit-retention-banner" role="status" hidden>
       <span><strong>Audit trails off.</strong> Routine history and Monitoring usage are not retained.</span>
-      <a href="#settings">Recording settings</a>
+      <a id="settings-recording-link" href="#settings">Recording settings</a>
     </div>
     <section class="page-heading">
       <div><div class="eyebrow">FOLLOW THE EVIDENCE</div><h1>Your AI, in the open.</h1><p>Explore what happened. See where it came from.</p></div>
@@ -275,9 +275,22 @@
       <div id="glass-grid"></div>
     </section>
   <section id="settings-section" aria-labelledby="settings-title" hidden>
-    <form id="settings-form">
+    <header class="settings-header">
       <div class="settings-heading"><h1 id="settings-title" tabindex="-1">Settings</h1><button id="settings-close" type="button" class="button secondary">Back to Trails</button></div>
-      <fieldset><legend>Navigation and display</legend>
+      <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button id="settings-tab-display" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-display" tabindex="0">Display</button>
+        <button id="settings-tab-recording" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-recording" tabindex="-1">Recording</button>
+        <button id="settings-tab-updates" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-updates" tabindex="-1">Updates</button>
+        <button id="settings-tab-login" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-login" tabindex="-1">Login</button>
+        <button id="settings-tab-forwarding" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-forwarding" tabindex="-1">Forwarding</button>
+        <button id="settings-tab-service" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-service" tabindex="-1">Service</button>
+        <button id="settings-tab-storage" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-storage" tabindex="-1">Storage</button>
+      </div>
+      <div id="startup-error" role="alert" hidden></div>
+      <a id="startup-reconnect" class="button secondary" hidden>Open restarted recorder</a>
+    </header>
+    <form id="settings-form">
+      <fieldset id="settings-panel-display" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-display" tabindex="0"><legend>Navigation and display</legend>
         <label>Auto-refresh<select id="setting-refresh"><option value="0">Paused</option><option value="5">Every 5 seconds</option><option value="10">Every 10 seconds</option><option value="30">Every 30 seconds</option></select></label>
         <label>Events per page<select id="setting-page-size"><option value="25">25</option><option value="50">50</option><option value="100">100</option></select></label>
         <label>Time zone<select id="setting-timezone"><option value="local">Local time</option><option value="utc">UTC</option></select></label>
@@ -286,7 +299,7 @@
         <label>Default relative window<input id="setting-window" placeholder="All time, or -24h" maxlength="20"></label>
         <label><input id="setting-details" type="checkbox"> Show recording details by default</label>
       </fieldset>
-      <fieldset><legend>Recording</legend>
+      <fieldset id="settings-panel-recording" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-recording" tabindex="0" hidden><legend>Recording</legend>
         <label><input id="setting-audit-trails" type="checkbox"> Retain audit trails</label>
         <p>When off, selected sources are still inspected for threats. Only findings and their supporting evidence are retained; routine context and activity are not saved. Existing history is unchanged. Payload-capture restrictions still limit detection coverage.</p>
         <label>Log retention<select id="setting-retention" aria-describedby="retention-description"><option value="0">Unlimited</option><option value="1">1 day</option><option value="3">3 days</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option></select></label>
@@ -294,6 +307,8 @@
         <label><input id="setting-payloads" type="checkbox"> Persist payloads</label>
         <label><input id="setting-redaction" type="checkbox" aria-describedby="local-redaction-warning"> Redact local audit trails</label>
         <p id="local-redaction-warning">With local redaction off, retained payloads, metadata, searches, and local exports can contain credentials. S3 forwarding remains redacted. Existing records are unchanged.</p>
+        <label><input id="setting-experimental-secret-detection" type="checkbox" aria-describedby="experimental-secret-detection-description"> Experimental generic secret detection (opt-in)</label>
+        <p id="experimental-secret-detection-description">Recognized credential formats still alert when this is off. Generic heuristic assignment, field, and authorization signals are experimental and require opt-in. Turning this off hides historical experimental-only alerts without deleting evidence or review status; missing history cannot be reconstructed. Local redaction and outbound S3 sanitization are unchanged. Detection is local and heuristic, not credential validation or complete coverage.</p>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
         <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>
         <p>Reads only token totals, Copilot credit units, and correlation IDs from the host's usage tables. No transcript, file, terminal, or credential tables are read; this works with body capture off.</p>
@@ -301,21 +316,24 @@
         <p>Captures only supported, persisted Copilot thinking parts from native session files or SDK events. It is sensitive and stored in Trails when payload capture is enabled; hidden internal reasoning is never inferred.</p>
         <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>
         <label><input id="setting-lmstudio" type="checkbox"> Observe LM Studio diagnostics / endpoint availability</label>
-        <p>Disabling recording does not delete existing evidence. Recording preferences apply immediately; service configuration below applies after restart.</p>
+        <p>Disabling recording does not delete existing evidence. Recording preferences apply immediately; service configuration applies after restart.</p>
         <p id="settings-fixed"></p>
       </fieldset>
-      <fieldset><legend>Updates</legend>
+      <fieldset id="settings-panel-updates" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-updates" tabindex="0" hidden><legend>Updates</legend>
         <p id="settings-version"></p>
         <p>Checking contacts GitHub for the latest stable release. No recorded activity is sent, and nothing is installed automatically.</p>
         <button id="settings-check-updates" class="button secondary" type="button">Check for updates</button>
         <div id="settings-update-result" role="status" aria-live="polite"></div>
       </fieldset>
-      <div id="settings-error" role="alert" hidden></div>
-      <p id="settings-saved" role="status" hidden>Settings saved.</p>
-      <button id="settings-save" class="button" type="submit">Save settings</button>
+      <div id="settings-preference-actions">
+        <div id="settings-error" role="alert" hidden></div>
+        <p id="settings-saved" role="status" hidden>Settings saved.</p>
+        <button id="settings-save" class="button" type="submit">Save settings</button>
+        <span class="settings-save-scope">Saves Display and Recording together.</span>
+      </div>
     </form>
-    <form id="login-startup-form">
-      <fieldset><legend>Login startup</legend>
+    <form id="login-startup-form" hidden>
+      <fieldset id="settings-panel-login" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-login" tabindex="0" hidden><legend>Login startup</legend>
         <label><input id="login-enabled" type="checkbox" disabled> Start Sitrails at login</label>
         <label><input id="login-tray" type="checkbox" disabled> Start tray icon at login</label>
         <p id="login-status" role="status" aria-live="polite"></p>
@@ -323,8 +341,8 @@
         <button id="login-save" class="button secondary" type="submit" disabled>Save login settings</button>
       </fieldset>
     </form>
-    <form id="startup-form">
-      <fieldset><legend>Audit-log forwarding</legend>
+    <form id="startup-form" hidden>
+      <fieldset id="settings-panel-forwarding" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-forwarding" tabindex="0" hidden><legend>Audit-log forwarding</legend>
         <p id="forwarding-status" role="status"></p>
         <p id="forwarding-health" role="status" aria-live="polite"></p>
         <div class="startup-grid">
@@ -347,8 +365,7 @@
         <p>Requires the optional S3 SDK, an existing private bucket, and AWS credentials with s3:PutObject permission. Uploads request SSE-S3 encryption.</p>
         <p>Changes apply after saving startup changes and restarting the recorder.</p>
       </fieldset>
-      <fieldset><legend>Service configuration · apply on restart</legend>
-        <p id="startup-status" role="status"></p><p id="startup-locks"></p>
+      <fieldset id="settings-panel-service" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-service" tabindex="0" hidden><legend>Service configuration · apply on restart</legend>
         <div class="startup-grid">
           <label>Recorder port<input id="startup-port" type="number" min="1" max="65535" required></label>
           <label>LM Studio port<input id="startup-lmstudio_port" type="number" min="1" max="65535" required></label>
@@ -370,14 +387,15 @@
         </div>
         <p>Changing the recorder port also requires updating client and OTLP exporter addresses. Data-directory changes start a separate store in a new empty directory; existing evidence is not moved. Source permissions do not automatically enable saved recording preferences.</p>
         <p id="startup-config-path"></p>
-        <p id="startup-manual" hidden>This launch does not support in-app restart. Saved changes apply when relaunched with sitrails start.</p>
-        <div id="startup-error" role="alert" hidden></div>
-        <div class="startup-actions"><button id="startup-save" class="button" type="submit">Save startup changes</button><button id="startup-discard" class="button secondary" type="button" disabled>Discard pending changes</button><button id="startup-restart" class="button secondary" type="button" disabled>Save and restart</button></div>
-        <a id="startup-reconnect" class="button secondary" hidden>Open restarted recorder</a>
       </fieldset>
+      <div class="settings-startup-actions">
+        <p id="startup-status" role="status"></p><p id="startup-locks"></p>
+        <p id="startup-manual" hidden>This launch does not support in-app restart. Saved changes apply when relaunched with sitrails start.</p>
+        <div class="startup-actions"><button id="startup-save" class="button" type="submit">Save startup changes</button><button id="startup-discard" class="button secondary" type="button" disabled>Discard pending changes</button><button id="startup-restart" class="button secondary" type="button" disabled>Save and restart</button><span class="settings-save-scope">Saves Forwarding and Service together.</span></div>
+      </div>
     </form>
-    <div id="settings-storage">
-      <fieldset><legend>Local storage</legend>
+    <div id="settings-storage" hidden>
+      <fieldset id="settings-panel-storage" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-storage" tabindex="0" hidden><legend>Local storage</legend>
         <p id="purge-storage"></p>
         <p>Permanently remove all locally recorded Trails, events, relationships, and captured payloads. Settings and saved credentials are preserved. Original source logs and S3 copies are not deleted.</p>
         <p>The recorder briefly stops, clears local evidence, and restarts with a fresh capture boundary so old source history is not imported again. New activity will continue to be recorded.</p>

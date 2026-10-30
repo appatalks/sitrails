@@ -58,6 +58,14 @@ rewrite raw history, and disabling it cannot recover originals already erased.
 API responses use `Cache-Control: no-store`, but plaintext local storage has no
 automatic reveal expiry and is not encrypted by this setting.
 
+**Experimental generic secret detection** is a separate, default-off opt-in for
+generic heuristic assignment, field, and authorization signals. Recognized
+credential formats remain eligible for alerts when it is off. Disabling it hides
+historical experimental-only alerts without deleting evidence or review status;
+missing history cannot be reconstructed. The setting does not change local
+redaction or the separate outbound S3 sanitization. Detection is local and
+heuristic, not credential validation or complete coverage.
+
 **Settings > Recording > Retain audit trails** controls routine event retention.
 When off, selected capture sources continue inspecting available activity for
 built-in and enabled custom threat rules. Benign events and their payload objects
@@ -286,6 +294,12 @@ The UI displays recording state, active capture surfaces, unavailable surfaces,
 content mode, errors, and per-event redaction category counts. Absence of a
 redaction count is not proof the data is safe. Treat the database, objects,
 backups, and exports as sensitive. There is no automatic retention policy.
+
+With the recorder stopped, `sitrails reset-alerts --confirm` permanently deletes
+local alerts, review decisions, and Trail-scoped suppressions, while preserving
+recorded evidence, patterns, ignores, and the scan cursor. New captures and
+explicit rescans or rule changes may recreate findings; the reset does not
+guarantee a permanently clean state. It has no effect on S3.
 
 `sitrails purge --confirm` permanently deletes recorded Trails, events,
 relationships, captured object files, and resume projections while preserving

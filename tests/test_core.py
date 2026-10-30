@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -13,7 +14,7 @@ from pydantic import ValidationError
 
 from sitrails.adapters import OpenAIAdapter, normalize_sse
 from sitrails.config import Settings
-from sitrails.models import Actor, Event, Evidence, Relationship, Source
+from sitrails.models import Actor, AlertQuery, Event, Evidence, Relationship, Source
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import SCHEMA_VERSION, Store
 
@@ -27,6 +28,107 @@ def event(trail=None, **kwargs):
         subject=kwargs.pop("subject", "Test evidence"),
         **kwargs,
     )
+
+
+def test_threat_alert_pagination_uses_time_index_when_experimental_enabled(tmp_path, monkeypatch):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    cases = [
+        (4, "2025-01-03T00:00:00+00:00", "experimental", "secret-in-context",
+         "medium", "medium", "open", {"verified_secret_assignment": 1}),
+        (3, "2025-01-02T00:00:00+00:00", "known", "secret-in-context",
+         "high", "high", "resolved", {"credential_format": 1}),
+        (2, "2025-01-02T00:00:00+00:00", "known", "sensitive-file-access",
+         "high", "low", "open", {}),
+        (1, "2025-01-01T00:00:00+00:00", "old", "sensitive-file-access",
+         "medium", "medium", "open", {}),
+    ]
+    for number, timestamp, source, rule, severity, confidence, status, receipts in cases:
+        recorded = store.append(event(timestamp=datetime.fromisoformat(timestamp)))
+        with store.connection() as db:
+            db.execute(
+                "UPDATE events SET envelope=json_set(envelope,'$.redactions',json(?)) "
+                "WHERE event_id=?", (json.dumps(receipts), str(recorded.event_id)),
+            )
+            db.execute(
+                "INSERT INTO threat_alerts "
+                "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,confidence,"
+                "title,explanation,timestamp,source,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(UUID(int=number)), str(recorded.event_id), str(recorded.trail_id), rule, 1,
+                 "sensitive_access", severity, confidence, "Synthetic", "Synthetic evidence",
+                 timestamp, source, status),
+            )
+            if number == 1:
+                db.execute(
+                    "INSERT INTO threat_suppressions VALUES (?,?)",
+                    (str(recorded.trail_id), rule),
+                )
+
+    statements = []
+    connection = store.connection
+
+    @contextmanager
+    def traced_connection():
+        with connection() as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(store, "connection", traced_connection)
+
+    def report(**kwargs):
+        return store.threat_alerts(AlertQuery(**kwargs))
+
+    def ids(result):
+        return [item["alert_id"] for item in result["items"]]
+
+    first = report(min_confidence="", limit=1)
+    assert first["total"] == 4
+    assert ids(first) == [str(UUID(int=4))]
+    assert first["sources"] == ["experimental", "known", "old"]
+    query = next(sql for sql in statements if "SELECT a.* FROM" in sql)
+    with connection() as db:
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("threat_alerts_time" in detail for detail in plan), plan
+    assert not any("TEMP B-TREE" in detail.upper() for detail in plan), plan
+
+    assert [ids(report(min_confidence="", limit=1, offset=offset))[0]
+            for offset in range(4)] == [str(UUID(int=i)) for i in (4, 2, 3, 1)]
+    assert report(min_confidence="", offset=4)["items"] == []
+    statements.clear()
+    default = report(limit=1, include_sources=False)
+    assert default["total"] == 3
+    assert ids(default) == [str(UUID(int=4))]
+    assert default["sources"] == []
+    query = next(sql for sql in statements if "SELECT a.* FROM" in sql)
+    with connection() as db:
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+    assert any("threat_alerts_time" in detail for detail in plan), plan
+    assert not any("TEMP B-TREE" in detail.upper() for detail in plan), plan
+    assert ids(report(status="suppressed", min_confidence="")) == [str(UUID(int=1))]
+    assert ids(report(status="open", min_confidence="")) == [
+        str(UUID(int=i)) for i in (4, 2)
+    ]
+    filtered = report(
+        severity="high", category="sensitive_access", source="known",
+        after="2025-01-02T00:00:00+00:00", before="2025-01-03T00:00:00+00:00",
+        min_confidence="",
+    )
+    assert filtered["total"] == 2
+    assert ids(filtered) == [str(UUID(int=i)) for i in (2, 3)]
+    assert filtered["sources"] == first["sources"]
+
+    store.save_preferences({"experimental_secret_detection_enabled": False})
+    statements.clear()
+    hidden = report(min_confidence="", limit=1)
+    assert hidden["total"] == 3
+    assert ids(hidden) == [str(UUID(int=2))]
+    assert hidden["sources"] == ["known", "old"]
+    assert report(source="experimental", min_confidence="")["total"] == 0
+    assert ids(report(min_confidence="", limit=1, offset=1)) == [str(UUID(int=3))]
+    assert ids(report(status="open", min_confidence="")) == [str(UUID(int=2))]
+    assert ids(report(status="suppressed", min_confidence="")) == [str(UUID(int=1))]
+    query = next(sql for sql in statements if "SELECT a.* FROM" in sql)
+    assert " LIMIT -1) a" in query
 
 
 @pytest.mark.parametrize(
@@ -877,6 +979,56 @@ def test_assignment_expressions_are_masked_without_credential_evidence(expressio
     assert clean.counts["secret_assignment"] == 1
     assert not clean.counts.get("verified_secret_assignment")
     assert not clean.identifiers
+
+
+@pytest.mark.parametrize("expression", [
+    "_access_token(force_refresh=True)",
+    "_access_token(force_refresh=False)",
+    "client.get_token(config, force_refresh=True)",
+])
+def test_assignment_reference_calls_with_boolean_options_do_not_alert(expression):
+    clean = sanitize(f"password={expression}", identify=True)
+    assert clean.counts["secret_assignment"] == 1
+    assert not clean.counts.get("verified_secret_assignment")
+    assert not clean.identifiers
+
+
+def test_boolean_option_call_preserves_neighboring_secret():
+    clean = sanitize(
+        'password=_access_token(force_refresh=True)\n'
+        'password="synthetic-neighbor-secret"',
+        identify=True, include_originals=True,
+    )
+    assert clean.counts["verified_secret_assignment"] == 1
+    assert {item["secret_value"] for item in clean.identifiers} == {
+        "synthetic-neighbor-secret",
+    }
+
+
+def test_boolean_option_call_preserves_recognized_credential():
+    credential = "ghp_syntheticBooleanOptionCredential123456789"
+    clean = sanitize(
+        f'password=_access_token("{credential}", force_refresh=True)',
+        identify=True,
+    )
+    assert clean.counts["credential_format"] == 1
+    assert clean.identifiers
+    assert credential not in str(clean.value)
+
+
+@pytest.mark.parametrize("value", [
+    "_access_token(force_refresh=True",
+    '_access_token(force_refresh=True, password="synthetic-literal")',
+    '_access_token(force_refresh=True) + "synthetic-literal"',
+    '_access_token(force_refresh=True), "synthetic-literal"',
+    "_access_token(force_refresh=1)",
+    "_access_token(True)",
+    'os.getenv("SERVICE_PASSWORD", fallback=True)',
+])
+def test_boolean_option_calls_with_literals_or_incomplete_syntax_alert(value):
+    clean = sanitize(f"password={value}", identify=True)
+    assert clean.counts.get("verified_secret_assignment")
+    assert clean.identifiers
 
 
 @pytest.mark.parametrize("expression", [

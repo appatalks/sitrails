@@ -49,9 +49,9 @@ from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
 from sitrails.storage import Store
 from sitrails.threats import (
-    SECRET_SIGNAL_CATEGORIES,
     candidate_ignore_status,
     effective_redactions,
+    secret_signal_categories,
 )
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
@@ -125,6 +125,7 @@ def create_app(
     capabilities = {
         "audit_trails_enabled": True,
         "redaction_enabled": True,
+        "experimental_secret_detection_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "vscode_usage_enabled": settings.copilot_auto_discover,
@@ -632,6 +633,8 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
+        categories = secret_signal_categories(preferences.experimental_secret_detection_enabled)
+
         def evaluate() -> dict[str, JsonValue]:
             matches = list(islice((match for match in compiled.finditer(preview.sample)
                                   if match.end() > match.start()), 257)) if compiled else []
@@ -641,8 +644,8 @@ def create_app(
                 == "ignored" for item in clean.identifiers
             ) if pattern.mode == "sha256" else 0
             effective = effective_redactions(clean.counts, [preview.entry], preview.entry.rule_id)
-            original = sum(clean.counts.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
-            remaining = sum(effective.get(category, 0) for category in SECRET_SIGNAL_CATEGORIES)
+            original = sum(clean.counts.get(category, 0) for category in categories)
+            remaining = sum(effective.get(category, 0) for category in categories)
             return {
                 "match_count": min(len(matches), 256) + fingerprint_matches,
                 "limited": len(matches) > 256,
@@ -747,6 +750,11 @@ def create_app(
                 desired = desired.model_copy(update={
                     "redaction_enabled": preferences.redaction_enabled,
                 })
+            if "experimental_secret_detection_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "experimental_secret_detection_enabled":
+                        preferences.experimental_secret_detection_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"
@@ -758,7 +766,8 @@ def create_app(
                 )
         async with collector_lock:
             recording_change = any(
-                getattr(desired, key) != getattr(preferences, key) for key in capabilities
+                getattr(desired, key) != getattr(preferences, key)
+                for key in capabilities if key != "experimental_secret_detection_enabled"
             )
             if recording_change and recorder.active:
                 raise HTTPException(

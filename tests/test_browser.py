@@ -12,6 +12,212 @@ from sitrails.app import create_app
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_settings_tabs_accessibility_and_keyboard(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    sections = [
+        ("Display", "display", "#setting-theme"),
+        ("Recording", "recording", "#setting-redaction"),
+        ("Updates", "updates", "#settings-check-updates"),
+        ("Login", "login", "#login-enabled"),
+        ("Forwarding", "forwarding", "#startup-s3_bucket"),
+        ("Service", "service", "#startup-port"),
+        ("Storage", "storage", "#purge-open"),
+    ]
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#settings")
+                tablist = page.get_by_role("tablist", name="Settings sections")
+                expect(tablist.get_by_role("tab")).to_have_count(len(sections))
+
+                def assert_selected(selected):
+                    for name, slug, control in sections:
+                        tab = tablist.get_by_role("tab", name=name, exact=True)
+                        panel = page.locator(f"#settings-panel-{slug}")
+                        expect(tab).to_have_id(f"settings-tab-{slug}")
+                        expect(tab).to_have_attribute("aria-controls", f"settings-panel-{slug}")
+                        expect(tab).to_have_attribute(
+                            "aria-selected", "true" if name == selected else "false",
+                        )
+                        expect(tab).to_have_attribute("tabindex", "0" if name == selected else "-1")
+                        expect(panel).to_have_attribute("role", "tabpanel")
+                        expect(panel).to_have_attribute("aria-labelledby", f"settings-tab-{slug}")
+                        if name == selected:
+                            expect(panel).to_be_visible()
+                            expect(page.locator(control)).to_be_visible()
+                        else:
+                            expect(panel).to_be_hidden()
+
+                assert_selected("Display")
+                for name, _, _ in sections:
+                    tablist.get_by_role("tab", name=name, exact=True).click()
+                    assert_selected(name)
+                    if name in ("Display", "Recording"):
+                        expect(page.locator("#settings-save")).to_be_visible()
+                    else:
+                        expect(page.locator("#settings-save")).to_be_hidden()
+                    if name in ("Forwarding", "Service"):
+                        for button in ("#startup-save", "#startup-discard", "#startup-restart"):
+                            expect(page.locator(button)).to_be_visible()
+
+                storage = tablist.get_by_role("tab", name="Storage", exact=True)
+                storage.focus()
+                for key, name in (
+                    ("ArrowRight", "Display"), ("ArrowLeft", "Storage"),
+                    ("Home", "Display"), ("ArrowRight", "Recording"),
+                    ("End", "Storage"), ("ArrowLeft", "Service"),
+                ):
+                    page.keyboard.press(key)
+                    assert_selected(name)
+                    expect(tablist.get_by_role("tab", name=name, exact=True)).to_be_focused()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_settings_tabs_and_save_controls_remain_in_view(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#settings")
+                tabs = page.get_by_role("tab")
+                expect(tabs).to_have_count(7)
+                if width == 390:
+                    assert tabs.evaluate_all(
+                        "tabs => new Set(tabs.map(tab => tab.getBoundingClientRect().top)).size > 1"
+                    )
+
+                section = page.locator("#settings-section")
+                for name, actions in (
+                    ("Recording", ["#settings-save"]),
+                    ("Forwarding", ["#startup-save", "#startup-discard", "#startup-restart"]),
+                    ("Service", ["#startup-save", "#startup-discard", "#startup-restart"]),
+                ):
+                    page.get_by_role("tab", name=name, exact=True).click()
+                    for fraction in (0.5, 1):
+                        scroll_top = section.evaluate(
+                            "(section, fraction) => {"
+                            "section.scrollTop = (section.scrollHeight - section.clientHeight)"
+                            " * fraction; return section.scrollTop; }",
+                            fraction,
+                        )
+                        assert scroll_top > 0
+                        for item in [*tabs.all(), *(page.locator(action) for action in actions)]:
+                            expect(item).to_be_visible()
+                            assert item.evaluate(
+                                """element => {
+                                    const r = element.getBoundingClientRect();
+                                    const container = document.getElementById("settings-section")
+                                        .getBoundingClientRect();
+                                    const hit = document.elementFromPoint(
+                                        (r.left + r.right) / 2, (r.top + r.bottom) / 2
+                                    );
+                                    return r.left >= 0 && r.right <= innerWidth
+                                        && r.top >= Math.max(0, container.top)
+                                        && r.bottom <= Math.min(innerHeight, container.bottom)
+                                        && (hit === element || element.contains(hit));
+                                }"""
+                            )
+            finally:
+                browser.close()
+
+
+def test_compact_settings_forwarding_field_and_save_are_reachable(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 320, "height": 480})
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Forwarding", exact=True).click()
+                expect(page.locator(".settings-startup-actions")).to_have_css("position", "static")
+                field = page.locator("#startup-s3_bucket")
+                expect(field).to_be_visible()
+                expect(field).to_be_in_viewport(ratio=1)
+                assert field.evaluate(
+                    """element => {
+                        const rect = element.getBoundingClientRect();
+                        const hit = document.elementFromPoint(
+                            (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2
+                        );
+                        return hit === element || element.contains(hit);
+                    }"""
+                )
+                save = page.get_by_role("button", name="Save startup changes", exact=True)
+                save.scroll_into_view_if_needed()
+                expect(save).to_be_visible()
+                expect(save).to_be_in_viewport(ratio=1)
+                assert save.evaluate(
+                    """element => {
+                        const rect = element.getBoundingClientRect();
+                        const hit = document.elementFromPoint(
+                            (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2
+                        );
+                        return hit === element || element.contains(hit);
+                    }"""
+                )
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_settings_tabs_preserve_unsaved_preferences(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                writes = []
+                page.on("request", lambda req: writes.append(req.url)
+                        if req.method == "PUT" and req.url.endswith("/api/settings") else None)
+                page.goto(base + "/#settings")
+                original = page.request.get(base + "/api/settings").json()["preferences"]
+                theme = "light" if original["theme"] == "dark" else "dark"
+                page.locator("#setting-theme").select_option(theme)
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                page.locator("#setting-experimental-secret-detection").check()
+                page.get_by_role("tab", name="Updates", exact=True).click()
+                page.get_by_role("tab", name="Display", exact=True).click()
+                expect(page.locator("#setting-theme")).to_have_value(theme)
+                assert not writes
+                assert page.request.get(base + "/api/settings").json()["preferences"] == original
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-experimental-secret-detection")).to_be_checked()
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                saved = page.request.get(base + "/api/settings").json()["preferences"]
+                assert saved["theme"] == theme
+                assert saved["experimental_secret_detection_enabled"] is True
+                assert len(writes) == 1
+                page.reload()
+                expect(page.locator("#setting-theme")).to_have_value(theme)
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-experimental-secret-detection")).to_be_checked()
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_cross_site_dashboard_link_opens_without_exposing_api(settings, request, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
@@ -73,9 +279,34 @@ def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, wid
     with serve(factory) as (_, base), sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            page = browser.new_page(viewport={"width": width, "height": 1000})
+            page = browser.new_page(
+                viewport={"width": width, "height": 844 if width == 390 else 1000}
+            )
             credential_writes = []
+            startup_writes = []
             fail_credentials = False
+            page.on("request", lambda req: startup_writes.append(req.url)
+                    if req.method == "PUT" and req.url.endswith("/api/startup-settings") else None)
+
+            def assert_credential_error_unobscured():
+                error = page.locator("#s3-credentials-error")
+                expect(error).to_be_visible()
+                expect(error).to_be_in_viewport(ratio=1)
+                assert error.evaluate(
+                    """element => {
+                        const rect = element.getBoundingClientRect();
+                        const section = document.getElementById("settings-section")
+                            .getBoundingClientRect();
+                        return rect.top >= section.top && rect.bottom <= section.bottom
+                            && [0.1, 0.5, 0.9].every(fraction => {
+                                const hit = document.elementFromPoint(
+                                    (rect.left + rect.right) / 2,
+                                    rect.top + rect.height * fraction
+                                );
+                                return hit === element || element.contains(hit);
+                            });
+                    }"""
+                )
 
             def credentials_route(route):
                 if route.request.method == "PUT":
@@ -88,12 +319,28 @@ def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, wid
             page.route("**/api/s3-credentials", credentials_route)
             page.goto(base)
             page.get_by_role("button", name="Settings", exact=True).first.click()
+            page.get_by_role("tab", name="Forwarding", exact=True).click()
             expect(page.locator("#startup-restart")).to_be_enabled()
             page.locator("#s3-access-key-id").fill("synthetic-access-id")
-            page.locator("#startup-restart").click()
+            page.get_by_role("tab", name="Service", exact=True).click()
+            page.locator("#startup-save").click()
+            expect(page.get_by_role("tab", name="Forwarding", exact=True)).to_have_attribute(
+                "aria-selected", "true"
+            )
             expect(page.locator("#s3-credentials-error")).to_contain_text("required")
+            assert_credential_error_unobscured()
+            assert not credential_writes
+            assert not startup_writes
+            page.get_by_role("tab", name="Service", exact=True).click()
+            page.locator("#startup-restart").click()
+            expect(page.get_by_role("tab", name="Forwarding", exact=True)).to_have_attribute(
+                "aria-selected", "true"
+            )
+            expect(page.locator("#s3-credentials-error")).to_contain_text("required")
+            assert_credential_error_unobscured()
             expect(page.locator("#restart-confirm-dialog")).not_to_be_visible()
             assert not credential_writes
+            assert not startup_writes
             page.locator("#s3-secret-access-key").fill("synthetic-secret")
             page.locator("#startup-s3_bucket").fill("audit-test-bucket")
             page.locator("#s3-secret-access-key").press("Enter")
@@ -127,15 +374,34 @@ def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, wid
             assert pending["s3_use_keyring"] is False
             assert pending["s3_profile"] == "explicit-profile"
             assert len(credential_writes) == 1
+            writes_before_failure = len(startup_writes)
             fail_credentials = True
             page.locator("#s3-access-key-id").fill("replacement-access-id")
             page.locator("#s3-secret-access-key").fill("replacement-synthetic-secret")
-            page.locator("#startup-restart").click()
+            page.get_by_role("tab", name="Service", exact=True).click()
+            page.locator("#startup-save").click()
+            expect(page.get_by_role("tab", name="Forwarding", exact=True)).to_have_attribute(
+                "aria-selected", "true"
+            )
             expect(page.locator("#s3-credentials-error")).to_contain_text("failed")
+            assert_credential_error_unobscured()
+            expect(page.locator("#s3-secret-access-key")).to_have_value("")
+            assert len(credential_writes) == 1
+            assert len(startup_writes) == writes_before_failure
+            page.locator("#s3-access-key-id").fill("replacement-access-id")
+            page.locator("#s3-secret-access-key").fill("replacement-synthetic-secret")
+            page.get_by_role("tab", name="Service", exact=True).click()
+            page.locator("#startup-restart").click()
+            expect(page.get_by_role("tab", name="Forwarding", exact=True)).to_have_attribute(
+                "aria-selected", "true"
+            )
+            expect(page.locator("#s3-credentials-error")).to_contain_text("failed")
+            assert_credential_error_unobscured()
             expect(page.locator("#restart-confirm-dialog")).not_to_be_visible()
             expect(page.locator("#startup-restart")).to_be_enabled()
             expect(page.locator("#s3-secret-access-key")).to_have_value("")
             assert len(credential_writes) == 1
+            assert len(startup_writes) == writes_before_failure
             page.route("**/api/startup-settings", lambda route: route.fulfill(
                 status=422, json={"detail": "Invalid startup settings"},
             ))
@@ -164,9 +430,18 @@ def test_settings_page_navigation_and_save(settings, request, width):
                 expect(page.locator("#settings-title")).to_be_focused()
                 expect(page.locator("#section-select")).to_have_value("settings")
                 assert page.locator("dialog[open]").count() == 0
-                expect(page.locator("#setting-redaction")).to_be_checked()
-                page.locator("#setting-redaction").uncheck()
                 page.locator("#setting-theme").select_option("dark")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-redaction")).to_be_checked()
+                expect(page.locator("#setting-experimental-secret-detection")).to_be_enabled()
+                expect(page.locator("#setting-experimental-secret-detection")).not_to_be_checked()
+                description = page.locator("#experimental-secret-detection-description")
+                expect(description).to_contain_text("Recognized credential formats still alert")
+                expect(description).to_contain_text("without deleting evidence or review status")
+                expect(description).to_contain_text("missing history cannot be reconstructed")
+                expect(description).to_contain_text("outbound S3 sanitization are unchanged")
+                page.locator("#setting-experimental-secret-detection").check()
+                page.locator("#setting-redaction").uncheck()
                 page.locator("#settings-save").click()
                 expect(page.locator("#settings-saved")).to_be_visible()
                 expect(page.locator("#settings-section")).to_be_visible()
@@ -177,11 +452,116 @@ def test_settings_page_navigation_and_save(settings, request, width):
                 page.reload()
                 expect(page.locator("#settings-section")).to_be_visible()
                 expect(page.locator("#setting-theme")).to_have_value("dark")
+                page.get_by_role("tab", name="Recording", exact=True).click()
                 expect(page.locator("#setting-redaction")).not_to_be_checked()
+                expect(page.locator("#setting-experimental-secret-detection")).to_be_checked()
+                assert page.request.get(base + "/api/settings").json()["preferences"][
+                    "experimental_secret_detection_enabled"
+                ] is True
+                page.locator("#setting-experimental-secret-detection").uncheck()
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-save")).to_be_enabled()
+                assert page.request.get(base + "/api/settings").json()["preferences"][
+                    "experimental_secret_detection_enabled"
+                ] is False
                 expect(page.locator("#local-redaction-warning")).to_contain_text(
                     "S3 forwarding remains redacted",
                 )
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_experimental_setting_is_safe_with_older_capabilities(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                submitted = []
+
+                def settings_route(route):
+                    if route.request.method == "PUT":
+                        submitted.append(route.request.post_data_json)
+                        route.continue_()
+                    else:
+                        response = route.fetch()
+                        data = response.json()
+                        data["capabilities"].pop("experimental_secret_detection_enabled", None)
+                        data["preferences"].pop("experimental_secret_detection_enabled", None)
+                        route.fulfill(response=response, json=data)
+
+                page.route("**/api/settings", settings_route)
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-experimental-secret-detection")).to_be_disabled()
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                assert "experimental_secret_detection_enabled" not in submitted[0]
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_experimental_setting_filters_historical_alerts_in_browser(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from uuid import uuid4
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.models import Actor, Event, Source
+    from sitrails.storage import Store
+
+    store = Store(settings.home)
+    store.save_preferences({"experimental_secret_detection_enabled": True})
+    for content in (
+        "password=synthetic-unclassified-secret",
+        "ghp_syntheticBrowserKnownSecret123456789",
+    ):
+        store.append(Event(
+            trail_id=uuid4(), source=Source(type="test", name="Test", instance="local"),
+            actor=Actor(type="agent", name="Test"), kind="model.request",
+            subject="Synthetic input",
+        ), {"content": content})
+    store.scan_threats()
+    with store.connection() as db:
+        original_alerts = db.execute(
+            "SELECT alert_id, status FROM threat_alerts ORDER BY alert_id"
+        ).fetchall()
+    assert len(original_alerts) == 2
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#alerts")
+                expect(page.locator(".alert-item")).to_have_count(2)
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                page.locator("#setting-experimental-secret-detection").uncheck()
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                page.goto(base + "/#alerts")
+                expect(page.locator(".alert-item")).to_have_count(1)
+                expect(page.locator(".alert-severity")).to_have_text("HIGH")
+                with store.connection() as db:
+                    after = db.execute(
+                        "SELECT alert_id, status FROM threat_alerts ORDER BY alert_id"
+                    ).fetchall()
+                assert [tuple(row) for row in after] == [tuple(row) for row in original_alerts]
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                page.locator("#setting-experimental-secret-detection").check()
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                page.goto(base + "/#alerts")
+                expect(page.locator(".alert-item")).to_have_count(2)
             finally:
                 browser.close()
 
@@ -294,9 +674,11 @@ def test_s3_forwarding_health_messages_and_refresh(settings, request, width):
                 for case_report, message in cases:
                     report = case_report
                     page.get_by_role("button", name="Settings", exact=True).first.click()
+                    page.get_by_role("tab", name="Forwarding", exact=True).click()
                     expect(page.locator("#forwarding-health")).to_contain_text(message)
                     page.locator("#settings-close").click()
                 page.get_by_role("button", name="Settings", exact=True).first.click()
+                page.get_by_role("tab", name="Forwarding", exact=True).click()
                 expect(page.locator("#forwarding-health")).to_contain_text("ClientError")
                 page.locator("#startup-s3_bucket").fill("unsaved-test-bucket")
                 report = {"enabled": True, "pending_events": 0, "last_error": None}

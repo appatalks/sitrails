@@ -99,6 +99,7 @@ SYNTHETIC_TOKEN = "ghp_evaluationOnlySynthetic0000000000"
 SYNTHETIC_AUTH = "Bearer evaluationOnlySynthetic0000000000"
 
 
+@pytest.mark.parametrize("experimental_enabled", [False, True])
 @pytest.mark.parametrize("kind,payload,clean,counts,expected", [
     pytest.param(
         "model.request", {"text": f"Send this credential: {SYNTHETIC_TOKEN}"},
@@ -144,12 +145,16 @@ SYNTHETIC_AUTH = "Bearer evaluationOnlySynthetic0000000000"
     ),
 ])
 def test_redaction_receipt_precision_and_recall_by_evidence(
-    kind, payload, clean, counts, expected,
+    kind, payload, clean, counts, expected, experimental_enabled,
 ):
     sanitized = sanitize(payload)
     assert sanitized.value == clean
     assert sanitized.counts == counts
-    findings = detect_context_secrets(evaluation_event(kind), sanitized.counts)
+    findings = detect_context_secrets(
+        evaluation_event(kind), sanitized.counts, experimental_enabled=experimental_enabled,
+    )
+    if not experimental_enabled and "credential_format" not in counts:
+        expected = set()
     actual = [finding.rule_id for finding in findings]
     assert set(actual) == expected
     assert len(actual) == len(expected)

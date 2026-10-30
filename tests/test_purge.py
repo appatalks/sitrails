@@ -294,6 +294,7 @@ def test_settings_purge_confirmation_and_restart(settings, request, tmp_path, wi
                 try:
                     page = browser.new_page(viewport={"width": width, "height": 900})
                     page.goto(base + "/#settings")
+                    page.get_by_role("tab", name="Storage", exact=True).click()
                     page.locator("#purge-open").click()
                     expect(page.locator("#purge-confirm-dialog")).to_be_visible()
                     expect(page.locator("#purge-cancel")).to_be_focused()
@@ -313,6 +314,10 @@ def test_settings_purge_confirmation_and_restart(settings, request, tmp_path, wi
                         timeout=15000,
                     )
                     expect(page.locator("#settings-section")).to_be_visible()
+                    expect(page.get_by_role("tab", name="Storage", exact=True)).to_have_attribute(
+                        "aria-selected", "true"
+                    )
+                    expect(page.locator("#purge-result")).to_be_visible()
                     assert page.url.endswith("#settings")
                     assert process.poll() is None
                     assert Store(settings.home).trails()["total"] == 0
@@ -324,6 +329,14 @@ def test_settings_purge_confirmation_and_restart(settings, request, tmp_path, wi
                         "document.documentElement.scrollWidth <= window.innerWidth"
                     )
                     page.screenshot(path=str(tmp_path / f"settings-purge-{width}.png"))
+                    page.reload()
+                    expect(page.get_by_role("tab", name="Storage", exact=True)).to_have_attribute(
+                        "aria-selected", "true"
+                    )
+                    expect(page.locator("#purge-result")).to_be_visible()
+                    expect(page.locator("#purge-result")).to_contain_text(
+                        "Local logs purged: 1 events, 1 Trails, and 1 payloads removed"
+                    )
                 finally:
                     browser.close()
     finally:

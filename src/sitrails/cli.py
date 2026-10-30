@@ -148,6 +148,13 @@ def main() -> None:
     )
     purge.add_argument("--home", type=Path, help="Private recorder data directory")
     purge.add_argument("--confirm", action="store_true", help="Confirm permanent evidence deletion")
+    reset_alerts = commands.add_parser(
+        "reset-alerts", help="Delete local alerts and suppressions, preserving audit evidence"
+    )
+    reset_alerts.add_argument("--home", type=Path, help="Private recorder data directory")
+    reset_alerts.add_argument(
+        "--confirm", action="store_true", help="Confirm permanent alert and review deletion"
+    )
     update_command = commands.add_parser("update", help="Install the latest stable release")
     update_command.add_argument(
         "--check", action="store_true", help="Check for a release without installing it"
@@ -225,6 +232,21 @@ def main() -> None:
             result = Store(home).purge_evidence()
             print(json.dumps(result))
             print("Settings preserved. Recording will not re-import pre-purge evidence.")
+            return
+        if args.command == "reset-alerts":
+            if not args.confirm:
+                parser.error("reset-alerts requires --confirm; stop the recorder first")
+            from sitrails.storage import Store
+
+            home = args.home.expanduser() if args.home else settings.home
+            home = load_startup(home / "startup.json", replace(settings, home=home)).home
+            if not (home / "sitrails.db").is_file():
+                raise ValueError("No recorder database found; no alerts were reset")
+            result = Store.reset_threat_alerts_offline(home)
+            print(json.dumps(result))
+            print(
+                "Audit evidence and rules preserved. New captures or a rescan may create alerts."
+            )
             return
         if args.command == "start":
             configuration_home = args.home.expanduser() if args.home else settings.home
