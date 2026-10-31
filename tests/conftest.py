@@ -35,6 +35,26 @@ def windows_symlink_privilege(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def directory_junction():
+    if os.name != "nt":
+        pytest.skip("Directory junctions are Windows-only")
+    import subprocess
+
+    created = []
+
+    def create(link, target):
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, check=True,
+        )
+        created.append(link)
+
+    yield create
+    for link in reversed(created):
+        os.rmdir(link)
+
+
+@pytest.fixture
 def aws_signed_url():
     access_id = "AKIA" + "EXAMPLE1" * 2
     signature = "a1" * 32

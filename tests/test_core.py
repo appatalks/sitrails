@@ -72,6 +72,83 @@ def test_windows_acl_failure_stops_storage(tmp_path, monkeypatch):
     assert not (home / "sitrails.db").exists()
 
 
+@pytest.mark.parametrize("stage", ["file", "acl"])
+def test_recorder_lock_preserves_preparation_errors(settings, monkeypatch, stage):
+    import errno
+
+    if stage == "acl" and os.name != "nt":
+        pytest.skip("Windows ACL preparation is Windows-only")
+    store = Store(settings.home)
+    failure = PermissionError(errno.EACCES, "Synthetic lock preparation failure", "recorder.lock")
+
+    def unavailable(path):
+        assert path == settings.home / "recorder.lock"
+        raise failure
+
+    name = "secure_file" if stage == "file" else "_windows_private_path"
+    monkeypatch.setattr("sitrails.storage." + name, unavailable)
+    with pytest.raises(PermissionError) as caught:
+        store.acquire()
+    assert caught.value is failure
+    assert "Another recorder" not in str(caught.value)
+
+
+def test_recorder_lock_preserves_noncontention_errors(settings, monkeypatch):
+    import errno
+    from importlib import import_module
+
+    store = Store(settings.home)
+    failure = OSError(errno.EBADF, "Synthetic invalid locking descriptor")
+
+    def unavailable(*args):
+        raise failure
+
+    module = import_module("msvcrt" if os.name == "nt" else "fcntl")
+    monkeypatch.setattr(module, "locking" if os.name == "nt" else "flock", unavailable)
+    with pytest.raises(OSError) as caught:
+        store.acquire()
+    assert caught.value is failure
+
+
+def test_recorder_lock_contention_and_recovery(settings):
+    first = Store(settings.home)
+    second = Store(settings.home)
+    first.acquire()
+    try:
+        with pytest.raises(OSError, match="Another recorder"):
+            second.acquire()
+    finally:
+        first.release()
+        second.release()
+    second.acquire()
+    second.release()
+
+
+@pytest.mark.parametrize("target", ["home", "objects"])
+def test_windows_storage_rejects_directory_junctions(
+    settings, tmp_path, monkeypatch, directory_junction, target,
+):
+    outside = tmp_path / "outside junction target"
+    outside.mkdir()
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_bytes(b"unrelated synthetic file")
+    if target == "home":
+        link = settings.home
+    else:
+        settings.home.mkdir()
+        link = settings.home / "objects"
+    directory_junction(link, outside)
+    assert not link.is_symlink()
+    acl_calls = []
+    monkeypatch.setattr("sitrails.storage._windows_private_path", acl_calls.append)
+    with pytest.raises(OSError, match="Symlinked|reparse"):
+        store = Store(settings.home)
+        store.append(event(), {"safe": "synthetic junction evidence"})
+    assert link not in acl_calls
+    assert list(outside.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"unrelated synthetic file"
+
+
 def test_threat_alert_pagination_uses_time_index_when_experimental_enabled(tmp_path, monkeypatch):
     store = Store(tmp_path / "data")
     store.save_preferences({"experimental_secret_detection_enabled": True})

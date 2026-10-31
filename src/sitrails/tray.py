@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from sitrails.storage import acquire_file_lock, private_dir
+from sitrails.storage import FileLockContentionError, acquire_file_lock, private_dir
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def run_tray(base: str, *, state_directory: Path | None = None) -> None:
     identity = hashlib.sha256(base.encode()).hexdigest()[:16]
     try:
         handle = acquire_file_lock(directory / f"tray-{identity}.lock")
-    except OSError:
+    except FileLockContentionError:
         return
     with handle:
         _run_tray(base)

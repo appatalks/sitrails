@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -282,9 +283,21 @@ def _windows_private_path(path: Path) -> None:
         kernel.LocalFree(descriptor)
 
 
-def private_dir(path: Path) -> None:
+def is_linked_path(path: Path) -> bool:
     if path.is_symlink():
-        raise OSError("Symlinked data directories are not permitted")
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def private_dir(path: Path) -> None:
+    if is_linked_path(path):
+        raise OSError("Symlinked or reparse-point data directories are not permitted")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "nt":
         _windows_private_path(path)
@@ -293,8 +306,8 @@ def private_dir(path: Path) -> None:
 
 
 def secure_file(path: Path) -> int:
-    if path.is_symlink():
-        raise OSError("Symlinked storage files are not permitted")
+    if is_linked_path(path):
+        raise OSError("Symlinked or reparse-point storage files are not permitted")
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     if os.name == "nt":
         try:
@@ -303,6 +316,10 @@ def secure_file(path: Path) -> int:
             os.close(descriptor)
             raise
     return descriptor
+
+
+class FileLockContentionError(BlockingIOError):
+    pass
 
 
 def acquire_file_lock(path: Path) -> BinaryIO:
@@ -318,8 +335,10 @@ def acquire_file_lock(path: Path) -> BinaryIO:
             fcntl = import_module("fcntl")
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         handle.close()
+        if exc.errno in {errno.EACCES, errno.EAGAIN}:
+            raise FileLockContentionError(exc.errno, exc.strerror, str(path)) from exc
         raise
     return handle
 
@@ -327,7 +346,7 @@ def acquire_file_lock(path: Path) -> BinaryIO:
 def _acquire_recorder_lock(home: Path) -> BinaryIO:
     try:
         return acquire_file_lock(home / "recorder.lock")
-    except OSError:
+    except FileLockContentionError:
         raise OSError("Another recorder is using this data directory") from None
 
 

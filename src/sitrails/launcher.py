@@ -23,7 +23,7 @@ import httpx
 from sitrails import __version__
 from sitrails.config import Settings
 from sitrails.startup import StartupSettings, load_startup, save_startup
-from sitrails.storage import private_dir, secure_file
+from sitrails.storage import is_linked_path, private_dir, secure_file
 
 
 def install_launcher(
@@ -121,8 +121,11 @@ def _install_windows_launcher(settings: Settings, applications: Path | None) -> 
     legacy = directory / "Sitrails.vbs"
     icon = settings.home / "sitrails.ico"
     configuration = settings.home / "startup.json"
-    if any(path.is_symlink() for path in (directory, launcher, legacy, icon, configuration)):
-        raise ValueError("Symlinked application launchers are not permitted")
+    if any(
+        is_linked_path(path)
+        for path in (settings.home, directory, launcher, legacy, icon, configuration)
+    ):
+        raise ValueError("Symlinked or reparse-point application launchers are not permitted")
     code = f"from sitrails.launcher import launch; launch({str(settings.home.absolute())!r})"
     if any(ord(character) < 32 for character in sys.executable + str(settings.home)):
         raise ValueError("Launcher paths cannot contain control characters")

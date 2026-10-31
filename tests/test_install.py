@@ -73,6 +73,61 @@ def test_windows_launcher_registration(settings, tmp_path, monkeypatch):
     assert launcher.read_text() == "unrelated"
 
 
+def test_windows_launcher_rejects_symlinked_home_on_reinstall(settings, tmp_path, monkeypatch):
+    from sitrails.launcher import install_launcher
+    from sitrails.startup import StartupSettings
+
+    settings.home.mkdir()
+    configuration = settings.home / "startup.json"
+    configuration.write_text(StartupSettings.from_settings(settings).model_dump_json())
+    icon = settings.home / "sitrails.ico"
+    icon.write_bytes(b"unrelated synthetic icon")
+    original_configuration = configuration.read_bytes()
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path, "is_symlink", lambda path: path == settings.home or original_is_symlink(path),
+    )
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "win32")
+
+    def unexpected_registration(*args, **kwargs):
+        pytest.fail("A linked home must be rejected before shortcut registration")
+
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", unexpected_registration)
+    with pytest.raises(ValueError, match="Symlinked"):
+        install_launcher(settings, tmp_path / "Programs", register=False)
+    assert configuration.read_bytes() == original_configuration
+    assert icon.read_bytes() == b"unrelated synthetic icon"
+    assert not (tmp_path / "Programs").exists()
+
+
+def test_windows_launcher_rejects_junctioned_home_on_reinstall(
+    settings, tmp_path, monkeypatch, directory_junction,
+):
+    from sitrails.launcher import install_launcher
+    from sitrails.startup import StartupSettings
+
+    outside = tmp_path / "outside launcher target"
+    outside.mkdir()
+    configuration = outside / "startup.json"
+    configuration.write_text(StartupSettings.from_settings(settings).model_dump_json())
+    icon = outside / "sitrails.ico"
+    icon.write_bytes(b"unrelated synthetic icon")
+    original_configuration = configuration.read_bytes()
+    directory_junction(settings.home, outside)
+    assert not settings.home.is_symlink()
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "win32")
+
+    def unexpected_registration(*args, **kwargs):
+        pytest.fail("A junctioned home must be rejected before shortcut registration")
+
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", unexpected_registration)
+    with pytest.raises(ValueError, match="Symlinked|reparse"):
+        install_launcher(settings, tmp_path / "Programs", register=False)
+    assert configuration.read_bytes() == original_configuration
+    assert icon.read_bytes() == b"unrelated synthetic icon"
+    assert not (tmp_path / "Programs").exists()
+
+
 @pytest.mark.parametrize("argument", ["bad\npath", "bad\rpath", "bad\x00path"])
 def test_windows_launcher_rejects_control_characters(argument):
     from sitrails.launcher import windows_script

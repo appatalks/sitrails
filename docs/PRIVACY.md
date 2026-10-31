@@ -230,7 +230,10 @@ files may still contain secrets; Sitrails neither sanitizes nor takes ownership
 of them. Disabling collection does not delete previously imported evidence.
 
 Managed Windows storage uses protected ACLs for the owner, SYSTEM, and
-administrators rather than Unix mode bits. ACL setup errors fail closed. This
+administrators rather than Unix mode bits. Symlinked paths and Windows reparse
+points, including directory junctions, are rejected before managed storage ACLs
+or writes. ACL setup errors fail closed and are not reported as recorder
+contention. This
 does not protect against administrators or other processes running as the owner.
 Source stores retain their original permissions. See [Windows setup](WINDOWS.md).
 

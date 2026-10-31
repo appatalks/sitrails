@@ -56,6 +56,11 @@ The default evidence directory is `%USERPROFILE%\.sitrails`. Managed storage
 directories and files use protected Windows ACLs granting access to the owner,
 SYSTEM, and administrators. Use an NTFS location that supports these ACLs; an
 ACL failure stops storage rather than silently falling back to shared access.
+Managed data directories reject symlinks and directory reparse points such as
+junctions. Windows launcher installation also rejects a linked configuration
+home before writing, including when startup settings already exist. Lock-file
+preparation failures preserve their error; only an actual lock conflict is
+reported as another running recorder.
 `sitrails doctor` does not independently audit ACLs; inspect access with `icacls`.
 
 The Start menu entry is a native `Sitrails.lnk` shortcut under
