@@ -5,12 +5,14 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.13"]
     steps:
       - name: Download source
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -25,15 +27,19 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: uv sync --locked
+      - run: uv sync --locked --all-extras
       - run: uv run ruff check .
       - run: uv run mypy
       - run: uv run pytest
       - run: uv build
   browser:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Download source
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

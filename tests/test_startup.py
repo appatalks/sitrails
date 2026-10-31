@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from sitrails.startup import StartupManager, StartupSettings, load_startup, save_startup
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_login_startup_roundtrip(settings, tmp_path, monkeypatch, platform):
     import plistlib
 
@@ -16,6 +17,7 @@ def test_login_startup_roundtrip(settings, tmp_path, monkeypatch, platform):
     monkeypatch.setattr("sitrails.autostart.sys.platform", platform)
     monkeypatch.setattr("sitrails.autostart.Path.home", lambda: tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
     monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
     manager = LoginStartup(settings, {"capture_content": False})
     assert not manager.report()["enabled"]
@@ -23,13 +25,20 @@ def test_login_startup_roundtrip(settings, tmp_path, monkeypatch, platform):
     report = manager.save(LoginSettings(enabled=True, tray=True))
     assert report["enabled"] and report["tray"]
     recorder = manager.paths["recorder"]
-    assert recorder.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert recorder.stat().st_mode & 0o777 == 0o600
     assert "--metadata-only" in manager.command("recorder")
     assert str(settings.home) in manager.command("tray")
     if platform == "darwin":
         data = plistlib.loads(recorder.read_bytes())
         assert data["ProgramArguments"] == manager.command("recorder")
         assert data["RunAtLoad"] and not data["KeepAlive"]
+    elif platform == "win32":
+        contents = recorder.read_text(encoding="utf-16")
+        assert "Shell.Application" in contents
+        assert "--metadata-only" in contents
+        assert "shell.ShellExecute" in contents
+        assert recorder.parent == tmp_path / "Roaming/Microsoft/Windows/Start Menu/Programs/Startup"
     else:
         assert "Type=Application" in recorder.read_text()
         assert "Terminal=false" in recorder.read_text()
@@ -180,7 +189,10 @@ def test_login_command_loads_saved_sole_source_before_privacy_flags(
     assert actual.copilot_sessions == configured.copilot_sessions
     assert restrictions == locked
     process = subprocess.Popen(
-        command, cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+        command, cwd=tmp_path, env={
+            "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        },
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
@@ -226,10 +238,10 @@ def test_login_startup_escaping_and_unsupported_platform(settings, tmp_path, mon
     assert "\\\\$cash" in contents
     with pytest.raises(ValueError, match="control characters"):
         LoginStartup(replace(settings, home=tmp_path / "bad\npath")).contents("recorder")
-    monkeypatch.setattr("sitrails.autostart.sys.platform", "win32")
+    monkeypatch.setattr("sitrails.autostart.sys.platform", "unsupported")
     manager = LoginStartup(settings)
     assert not manager.report()["supported"]
-    with pytest.raises(ValueError, match="Linux and macOS"):
+    with pytest.raises(ValueError, match="Linux, macOS, and Windows"):
         manager.save(LoginSettings(enabled=True))
 
 
@@ -240,7 +252,8 @@ def test_startup_configuration_roundtrip_and_validation(settings):
     saved = save_startup(path, desired, settings)
     assert load_startup(path, settings) == saved
     assert saved.port == 8123
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
     for changes in (
         {"upstream": "http://example.invalid/v1"}, {"upstream": "https://user:pass@example.invalid"},
         {"port": 1234}, {"home": "/"},
@@ -303,7 +316,8 @@ def test_cli_tray_uses_saved_login_configuration(settings, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("width", [1440, 390])
-def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width, platform):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from network import serve
@@ -313,8 +327,17 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
 
     config = tmp_path / "login-config"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
-    monkeypatch.setattr("sitrails.autostart.sys.platform", "linux")
+    monkeypatch.setenv("APPDATA", str(config))
+    monkeypatch.setattr("sitrails.autostart.sys.platform", platform)
     monkeypatch.setattr("sitrails.autostart.find_spec", lambda name: object())
+    if platform == "win32":
+        directory = config / "Microsoft/Windows/Start Menu/Programs/Startup"
+        recorder_path = directory / "Sitrails.vbs"
+        tray_path = directory / "Sitrails-tray.vbs"
+    else:
+        directory = config / "autostart"
+        recorder_path = directory / "sitrails.desktop"
+        tray_path = directory / "sitrails-tray.desktop"
     with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -330,7 +353,7 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                 expect(enabled).to_be_enabled()
                 expect(enabled).not_to_be_checked()
                 expect(tray).to_be_disabled()
-                assert not (config / "autostart").exists()
+                assert not directory.exists()
                 enabled.check()
                 tray.check()
                 page.route("**/api/login-startup", lambda route: route.fulfill(
@@ -339,19 +362,19 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                 save.click()
                 expect(page.locator("#login-error")).to_contain_text("temporarily unavailable")
                 expect(save).to_be_enabled()
-                assert not (config / "autostart").exists()
+                assert not directory.exists()
                 page.unroute("**/api/login-startup")
                 save.click()
                 expect(page.locator("#login-status")).to_have_text("Saved. Applies at next login.")
-                assert (config / "autostart/sitrails.desktop").exists()
-                assert (config / "autostart/sitrails-tray.desktop").exists()
+                assert recorder_path.exists()
+                assert tray_path.exists()
                 page.reload()
                 page.get_by_role("tab", name="Login", exact=True).click()
                 expect(enabled).to_be_checked()
                 expect(tray).to_be_checked()
                 page.locator("#login-startup-form").scroll_into_view_if_needed()
                 page.locator("#login-startup-form").screenshot(
-                    path=str(tmp_path / f"login-startup-{width}.png")
+                    path=str(tmp_path / f"login-startup-{platform}-{width}.png")
                 )
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
                 enabled.uncheck()
@@ -359,8 +382,8 @@ def test_login_startup_browser(settings, request, tmp_path, monkeypatch, width):
                 expect(tray).to_be_disabled()
                 save.click()
                 expect(page.locator("#login-status")).to_have_text("Saved. Applies at next login.")
-                assert not (config / "autostart/sitrails.desktop").exists()
-                assert not (config / "autostart/sitrails-tray.desktop").exists()
+                assert not recorder_path.exists()
+                assert not tray_path.exists()
                 page.route("**/api/login-startup", lambda route: route.fulfill(json={
                     "supported": True, "enabled": False, "tray": False, "tray_available": False,
                 }))

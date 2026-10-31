@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shlex
@@ -12,6 +13,7 @@ import time
 import webbrowser
 from configparser import ConfigParser
 from dataclasses import replace
+from importlib import import_module
 from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
@@ -21,7 +23,7 @@ import httpx
 from sitrails import __version__
 from sitrails.config import Settings
 from sitrails.startup import StartupSettings, load_startup, save_startup
-from sitrails.storage import private_dir, secure_file
+from sitrails.storage import is_linked_path, private_dir, secure_file
 
 
 def install_launcher(
@@ -29,8 +31,10 @@ def install_launcher(
 ) -> Path:
     if sys.platform == "linux":
         return _install_linux_launcher(settings, applications)
+    if sys.platform == "win32":
+        return _install_windows_launcher(settings, applications)
     if sys.platform != "darwin":
-        raise ValueError("Application launchers are available on Linux and macOS")
+        raise ValueError("Application launchers are available on Linux, macOS, and Windows")
     configuration = settings.home / "startup.json"
     bundle = (applications or Path.home() / "Applications") / "Sitrails.app"
     contents = bundle / "Contents"
@@ -92,6 +96,100 @@ def install_launcher(
             subprocess.run([str(registration), "-f", str(bundle)], check=False)
         subprocess.run(["/usr/bin/mdimport", str(bundle)], check=False)
     return bundle
+
+
+def windows_script(command: list[str]) -> bytes:
+    if any(any(ord(character) < 32 for character in argument) for argument in command):
+        raise ValueError("Launcher paths cannot contain control characters")
+    executable = Path(command[0])
+    windowless = executable.with_name("pythonw.exe")
+    if windowless.is_file():
+        command = [str(windowless), *command[1:]]
+    executable_path = command[0].replace('"', '""')
+    quoted = subprocess.list2cmdline(command[1:]).replace('"', '""')
+    return (
+        "' Sitrails managed launcher\r\n"
+        'Set shell = CreateObject("Shell.Application")\r\n'
+        f'shell.ShellExecute "{executable_path}", "{quoted}", "", "open", 0\r\n'
+    ).encode("utf-16")
+
+
+def _install_windows_launcher(settings: Settings, applications: Path | None) -> Path:
+    roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+    directory = applications or roaming / "Microsoft/Windows/Start Menu/Programs"
+    launcher = directory / "Sitrails.lnk"
+    legacy = directory / "Sitrails.vbs"
+    icon = settings.home / "sitrails.ico"
+    configuration = settings.home / "startup.json"
+    if any(
+        is_linked_path(path)
+        for path in (settings.home, directory, launcher, legacy, icon, configuration)
+    ):
+        raise ValueError("Symlinked or reparse-point application launchers are not permitted")
+    code = f"from sitrails.launcher import launch; launch({str(settings.home.absolute())!r})"
+    if any(ord(character) < 32 for character in sys.executable + str(settings.home)):
+        raise ValueError("Launcher paths cannot contain control characters")
+    executable = Path(sys.executable)
+    windowless = executable.with_name("pythonw.exe")
+    if windowless.is_file():
+        executable = windowless
+    if not configuration.exists():
+        save_startup(configuration, StartupSettings.from_settings(settings), settings)
+    descriptor, temporary_icon = tempfile.mkstemp(dir=settings.home, prefix=".sitrails-icon-")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(files("sitrails").joinpath("assets/sitrails.ico").read_bytes())
+        os.replace(temporary_icon, icon)
+    finally:
+        Path(temporary_icon).unlink(missing_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".sitrails-", suffix=".lnk")
+    os.close(descriptor)
+    Path(temporary).unlink()
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$data = ConvertFrom-Json $env:SITRAILS_SHORTCUT_DATA; "
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "if (Test-Path -LiteralPath $data.existing) { "
+        "try { $old = $shell.CreateShortcut($data.existing); "
+        "if ($old.Description -ne 'Sitrails managed application launcher') { exit 3 } "
+        "} catch { exit 3 } }; "
+        "$shortcut = $shell.CreateShortcut($data.temporary); "
+        "$shortcut.TargetPath = $data.executable; "
+        "$shortcut.Arguments = $data.arguments; "
+        "$shortcut.WorkingDirectory = $data.directory; "
+        "$shortcut.IconLocation = $data.icon; "
+        "$shortcut.Description = 'Sitrails managed application launcher'; "
+        "$shortcut.WindowStyle = 7; $shortcut.Save()"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            env=dict(os.environ, SITRAILS_SHORTCUT_DATA=json.dumps({
+                "existing": str(launcher), "temporary": temporary,
+                "executable": str(executable), "arguments": subprocess.list2cmdline(["-c", code]),
+                "directory": str(Path.home()),
+                "icon": str(icon) + ",0",
+            })),
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 3:
+            raise ValueError("An unrelated Sitrails.lnk already exists")
+        if result.returncode != 0:
+            raise ValueError("Windows shortcut registration failed")
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    if legacy.is_file():
+        try:
+            owned = legacy.read_text(encoding="utf-16").startswith(
+                "' Sitrails managed launcher\n",
+            )
+        except (UnicodeError, OSError):
+            owned = False
+        if owned:
+            legacy.unlink()
+    return launcher
 
 
 def _install_linux_launcher(settings: Settings, applications: Path | None) -> Path:
@@ -159,7 +257,9 @@ def launch(configuration_home: str) -> None:
                     [sys.executable, "-c", "from sitrails.cli import main; main()",
                      command, "--home", str(home)],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=True, cwd=Path.home(),
+                    start_new_session=os.name != "nt",
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                    cwd=Path.home(),
                 )
 
         with httpx.Client(
@@ -209,7 +309,12 @@ def launch(configuration_home: str) -> None:
         if not webbrowser.open(base):
             raise RuntimeError(f"Open {base} in your browser")
     except (OSError, ValueError, RuntimeError) as exc:
-        if sys.platform == "darwin":
+        if sys.platform == "win32":
+            ctypes = import_module("ctypes")
+            ctypes.windll.user32.MessageBoxW(
+                None, str(exc), "Sitrails could not open", 0x10,
+            )
+        elif sys.platform == "darwin":
             subprocess.run(
                 ["/usr/bin/osascript", "-e",
                  'on run argv\ndisplay alert "Sitrails could not open" '

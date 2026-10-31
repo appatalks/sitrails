@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 import threading
 import webbrowser
@@ -12,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from sitrails.storage import private_dir, secure_file
+from sitrails.storage import FileLockContentionError, acquire_file_lock, private_dir
 
 
 @dataclass(frozen=True)
@@ -45,20 +44,14 @@ def alert_status(client: httpx.Client) -> TrayStatus:
 
 
 def run_tray(base: str, *, state_directory: Path | None = None) -> None:
-    if sys.platform in {"darwin", "linux"}:
-        import fcntl
-
-        directory = state_directory or Path.home() / ".sitrails"
-        private_dir(directory)
-        identity = hashlib.sha256(base.encode()).hexdigest()[:16]
-        descriptor = secure_file(directory / f"tray-{identity}.lock")
-        with os.fdopen(descriptor, "r+b") as handle:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            _run_tray(base)
-    else:
+    directory = state_directory or Path.home() / ".sitrails"
+    private_dir(directory)
+    identity = hashlib.sha256(base.encode()).hexdigest()[:16]
+    try:
+        handle = acquire_file_lock(directory / f"tray-{identity}.lock")
+    except FileLockContentionError:
+        return
+    with handle:
         _run_tray(base)
 
 

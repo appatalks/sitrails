@@ -336,7 +336,7 @@ def create_app(
             observing.append("VS Code numeric turn usage and reported Copilot credits (read-only)")
         if eva is not None and eva.status == "watching":
             observing.append("EVA saved conversations, memory snapshots and source lineage")
-        if lmstudio is not None and lmstudio.status in {"subscribed", "degraded"}:
+        if lmstudio is not None and lmstudio.capturing:
             observing.append("LM Studio formatted model input and completed output")
         if otel is not None and otel_metrics is not None:
             observing.append(
@@ -1117,10 +1117,13 @@ def create_app(
             "monitoring.js",
             "workspace.js",
             "startup-settings.js",
+            "sitrails.png",
         }:
             raise HTTPException(404, "Asset not found")
         return FileResponse(
-            str(assets.joinpath(name)),
+            str(files("sitrails").joinpath("assets/sitrails.png")
+                if name == "sitrails.png" else assets.joinpath(name)),
+            media_type="image/png" if name == "sitrails.png" else None,
             headers={"cache-control": "no-cache"},
         )
 

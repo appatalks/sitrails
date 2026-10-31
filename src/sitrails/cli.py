@@ -25,9 +25,12 @@ def doctor(settings: Settings) -> bool:
     if not settings.home.exists():
         print("Storage: not created yet (start creates it privately)")
     else:
-        private = settings.home.stat().st_mode & 0o077 == 0
-        print("Storage: private" if private else "Storage: WARNING - group/world permissions")
-        healthy &= private
+        if os.name == "nt":
+            print("Storage: Windows ACLs (inspect access with icacls)")
+        else:
+            private = settings.home.stat().st_mode & 0o077 == 0
+            print("Storage: private" if private else "Storage: WARNING - group/world permissions")
+            healthy &= private
         db_path = settings.home / "sitrails.db"
         if db_path.exists():
             try:
@@ -138,7 +141,7 @@ def main() -> None:
     tray = commands.add_parser("tray", help="Show desktop tray status for unacknowledged alerts")
     tray.add_argument("--home", type=Path, help="Private recorder configuration directory")
     launcher = commands.add_parser(
-        "install-launcher", help="Install the Linux or macOS Sitrails application launcher"
+        "install-launcher", help="Install the Linux, macOS, or Windows application launcher"
     )
     launcher.add_argument("--home", type=Path, help="Private recorder configuration directory")
     commands.add_parser("doctor", help="Check storage and upstream reachability")

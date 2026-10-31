@@ -184,7 +184,7 @@ captured user input. They are fixed for the buffered session and included in
 its JSONL export header. No prompt excerpts are generated in metadata-only
 mode; existing buffered content and titles are not deleted when capture is
 disabled. Treat terminal titles as potentially sensitive.
-The Linux/macOS installer does not start the recorder or receiver. Explicit app
+The Linux/macOS/Windows installers do not start the recorder or receiver. Explicit app
 and manual recorder launches enable the receiver by default unless configured
 otherwise. The installer does not change VS Code settings.
 Agent Glass can also display
@@ -228,6 +228,15 @@ Polling does not change the source, routing, credentials, or original file
 permissions. Use `--metadata-only` for metadata-only collection. Original source
 files may still contain secrets; Sitrails neither sanitizes nor takes ownership
 of them. Disabling collection does not delete previously imported evidence.
+
+Managed Windows storage uses protected ACLs for the owner, SYSTEM, and
+administrators rather than Unix mode bits. Symlinked paths and Windows reparse
+points, including directory junctions, are rejected before managed storage ACLs
+or writes. ACL setup errors fail closed and are not reported as recorder
+contention. This
+does not protect against administrators or other processes running as the owner.
+Source stores retain their original permissions. See [Windows setup](WINDOWS.md).
+
 SDK files are opened read-only and tailed in bounded batches; rotation searches
 only sibling file metadata to locate the exact previously observed inode.
 Oversized records retain a payload-free gap notice rather than raw content.

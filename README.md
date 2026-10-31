@@ -33,14 +33,42 @@ Install Sitrails on macOS or Linux with one command:
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
+For Windows, use the [PowerShell installation guide](docs/WINDOWS.md).
+Windows supports foreground recording, a Start menu launcher, the native tray,
+and optional per-user login startup.
+
 Installation does not start Sitrails. Open it from your application menu on
 Linux or Applications/Spotlight on macOS, or run `~/.local/bin/sitrails launch`.
 The launcher starts the recorder and, when available, the tray, then opens the
 dashboard (by default at **http://127.0.0.1:8000**).
 
-See the [VS Code setup guide](docs/VSCODE_SETUP.md) for assisted setup and
-optional Copilot content export, or the [technical guide](docs/TECHNICAL_GUIDE.md)
-for other setup options.
+Start with the [setup guide for your AI tools](docs/SETUP.md) to choose one or
+multiple integrations on Windows, macOS, or Linux. The
+[VS Code guide](docs/VSCODE_SETUP.md) covers Copilot-specific setup; the
+[technical guide](docs/TECHNICAL_GUIDE.md) covers advanced configuration.
+
+### Let your agent set it up
+
+Prefer guided setup? Paste this into your AI coding agent with terminal access:
+
+```text
+Read https://raw.githubusercontent.com/appatalks/sitrails/main/docs/SETUP.md
+and follow the relevant installation, integration, and privacy guidance.
+Help me install or reuse Sitrails for my operating system. Ask which AI
+harnesses/tools I use, including IDE assistants, CLI agents, local model apps,
+or several together. Identify a supported capture path for each selected tool;
+do not assume support from its model provider alone. Ask whether I want local
+OpenTelemetry (OTEL) forwarding or explicitly routed model-proxy capture where
+supported, and whether to capture metadata only or conversation/tool content.
+Ask before changing settings, routing, privacy, or services. Preserve existing
+data and unrelated settings; keep redaction enabled unless I explicitly approve
+otherwise. Verify receipt for each selected integration with a harmless test
+and explain any unsupported sources, missing fields, or unverified coverage.
+```
+
+Your agent can handle the installation and walk you through the choices; you
+stay in control of what gets recorded. Working from an unpublished checkout?
+Ask it to read the local setup guide instead of the published `main` version.
 
 ## Your data, your control
 
@@ -53,6 +81,6 @@ sanitizes its own copy. See the [privacy disclosure](docs/PRIVACY.md).
 
 ## Documentation
 
-[Benefits and gaps](docs/BENEFITS_AND_GAPS.md) · [VS Code setup](docs/VSCODE_SETUP.md) · [Technical reference](docs/TECHNICAL_GUIDE.md) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
+[Setup](docs/SETUP.md) · [Benefits and gaps](docs/BENEFITS_AND_GAPS.md) · [VS Code setup](docs/VSCODE_SETUP.md) · [Technical reference](docs/TECHNICAL_GUIDE.md) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
 
 [Report an issue](https://github.com/appatalks/sitrails/issues) · [Contribute](docs/DEVELOPMENT.md) · [MIT license](LICENSE)

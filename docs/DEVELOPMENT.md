@@ -6,6 +6,11 @@ uv run sitrails start
 ```
 
 The backend serves UI assets directly; reload the browser after editing them.
+App artwork is generated from the road-to-skyline bitmap design with
+`uv run --extra tray python tools/generate_icon.py`. This updates the packaged
+PNG, multi-resolution Windows ICO, and macOS ICNS assets together. Reinstall the
+app launcher to apply updated artwork to native shortcuts.
+
 For backend reload during development:
 
 ```sh
@@ -23,6 +28,14 @@ uv run ruff check .
 uv run mypy
 uv build
 ```
+
+On Windows, the same `uv` commands use the repository's `.venv\Scripts`
+environment. Use `uv sync --locked --all-extras` to exercise native tray and S3
+tests. Windows installer tests use temporary profiles and stub commands; they
+never install or start the user's recorder. Native launcher tests use Windows
+Script Host to verify harmless argument roundtrips. Symlink tests require
+Developer Mode or symlink privilege and explicitly skip when that prerequisite
+is unavailable. Unix shell-installer tests run only on Unix.
 
 Browser test (optional; downloads Chromium once):
 

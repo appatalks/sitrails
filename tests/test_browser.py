@@ -12,6 +12,41 @@ from sitrails.app import create_app
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_browser_brand_icon(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from importlib.resources import files
+
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base)
+                brand = page.get_by_role("link", name="Sitrails home", exact=True)
+                logo = brand.locator(".brand-mark")
+                expect(logo).to_have_attribute("src", "/assets/sitrails.png")
+                expect(logo).to_be_visible()
+                assert logo.evaluate("image => image.complete && image.naturalWidth === 256")
+                assert logo.bounding_box()["width"] == 32
+                assert logo.bounding_box()["height"] == 32
+                response = page.request.get(base + "/assets/sitrails.png")
+                assert response.status == 200
+                assert response.headers["content-type"].startswith("image/png")
+                expected_logo = files("sitrails").joinpath("assets/sitrails.png").read_bytes()
+                assert response.body() == expected_logo
+                expect(page.locator('link[rel="icon"]')).to_have_attribute(
+                    "href", "/assets/sitrails.png",
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                brand.screenshot(path=str(tmp_path / f"brand-{width}.png"))
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_settings_tabs_accessibility_and_keyboard(settings, request, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
@@ -1160,7 +1195,11 @@ def test_gui_recovers_original_metadata_payload(settings, request, sdk_source):
                 browser.close()
 
 
-def test_gui_eva_lineage_and_uncaptured_endpoint(settings, request, eva_db):
+@pytest.mark.parametrize("width", [1440, 390])
+@pytest.mark.parametrize("probe_failed", [False, True])
+def test_gui_eva_lineage_and_uncaptured_endpoint(
+    settings, request, eva_db, tmp_path, width, probe_failed,
+):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     import re
@@ -1168,6 +1207,8 @@ def test_gui_eva_lineage_and_uncaptured_endpoint(settings, request, eva_db):
     from playwright.sync_api import expect, sync_playwright
 
     def upstream(request):
+        if probe_failed:
+            raise httpx.ConnectTimeout("synthetic optional endpoint timeout")
         if request.url.port == 8080:
             return httpx.Response(200, json={"data": [{"id": "other-server"}]})
         raise httpx.ConnectError("LM Studio is stopped")
@@ -1188,9 +1229,31 @@ def test_gui_eva_lineage_and_uncaptured_endpoint(settings, request, eva_db):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             try:
-                page = browser.new_page()
+                page = browser.new_page(viewport={"width": width, "height": 900})
                 page.goto(base)
-                expect(page.locator("#coverage-gap")).to_contain_text("traffic is NOT captured")
+                status = page.request.get(base + "/api/status").json()
+                assert status["degraded"] is False
+                assert not any("LM Studio" in item for item in status["observing"])
+                expect(page.locator("#recording")).not_to_have_text("Recording degraded")
+                expect(page.locator("#capture-source")).not_to_contain_text("LM Studio")
+                expect(page.locator("#coverage-gap")).not_to_be_visible()
+                expect(page.locator(".recording-details #coverage-gap")).to_have_count(1)
+                page.locator(".recording-panel > summary").click()
+                expect(page.locator("#coverage-gap")).to_be_visible()
+                expect(page.locator("#coverage-gap")).to_contain_text("Not monitoring")
+                if probe_failed:
+                    expect(page.locator("#coverage-gap")).to_contain_text("discovery probe failed")
+                    for port in (1234, 8080, 11434):
+                        expect(page.locator("#coverage-gap")).to_contain_text(f"127.0.0.1:{port}")
+                else:
+                    expect(page.locator("#coverage-gap")).to_contain_text("traffic not captured")
+                expect(page.locator("#transparency .redacted")).to_have_count(0)
+                page.locator("#coverage-gap").scroll_into_view_if_needed()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                page.screenshot(path=str(tmp_path / f"endpoints-{width}-{probe_failed}.png"))
+                page.locator(".recording-panel > summary").click()
+                expect(page.locator("#coverage-gap")).not_to_be_visible()
+                page.set_viewport_size({"width": 1440, "height": 900})
                 expect(page.locator("#content-mode")).to_have_text("PAYLOADS ON · REDACTED")
                 page.get_by_role(
                     "button", name=re.compile("Inspect Trail: Memory: concise")

@@ -92,8 +92,18 @@ class LMStudioCollector:
         self.endpoints: list[JsonValue] = []
         self.process: asyncio.subprocess.Process | None = None
         self.reader: asyncio.Task[None] | None = None
+        self.diagnostics_expected = False
         self.last_check: str | None = None
         self.line_limit = max_body_bytes * 6 + 65536
+
+    @property
+    def capturing(self) -> bool:
+        return (
+            self.process is not None
+            and self.process.returncode is None
+            and self.reader is not None
+            and not self.reader.done()
+        )
 
     async def small_json(self, url: str) -> tuple[int, JsonValue]:
         async with self.client.stream("GET", url, timeout=1) as response:
@@ -130,15 +140,9 @@ class LMStudioCollector:
                             "status": "available",
                             "models": models,
                             "classification": "OpenAI-compatible model listing (reported)",
-                            "capturing": base == self.endpoint
-                            and self.process is not None
-                            and self.process.returncode is None,
+                            "capturing": base == self.endpoint and self.capturing,
                             "coverage": "diagnostics"
-                            if (
-                                base == self.endpoint
-                                and self.process is not None
-                                and self.process.returncode is None
-                            )
+                            if base == self.endpoint and self.capturing
                             else "not_captured",
                         }
                     )
@@ -157,6 +161,8 @@ class LMStudioCollector:
 
     async def tick(self) -> None:
         self.last_check = now().isoformat()
+        if self.process is not None:
+            self.diagnostics_expected = True
         if self.process is not None and (
             self.process.returncode is not None or (self.reader is not None and self.reader.done())
         ):
@@ -173,12 +179,18 @@ class LMStudioCollector:
                 available = False
             except (httpx.HTTPError, ValueError, UnicodeError, RecursionError) as exc:
                 self.errors = [f"Unable to inspect LM Studio endpoint ({type(exc).__name__})"]
-                self.status = "degraded"
+                self.status = "degraded" if self.diagnostics_expected else "not_monitoring"
                 await self.discover_endpoints()
                 return
             if not available:
-                self.status = "not_running"
+                self.status = "degraded" if self.diagnostics_expected else "not_running"
+                self.errors = (
+                    self.errors or ["Expected LM Studio diagnostics endpoint is unavailable"]
+                    if self.diagnostics_expected
+                    else []
+                )
             else:
+                self.diagnostics_expected = True
                 executable = shutil.which("lms")
                 if executable is None:
                     self.status = "missing_cli"
@@ -327,6 +339,7 @@ class LMStudioCollector:
             {
                 "enabled": True,
                 "status": self.status,
+                "capturing": self.capturing,
                 "endpoint": self.endpoint,
                 "imported_events": self.imported_events,
                 "dropped_records": self.dropped_records,

@@ -126,7 +126,7 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
 @pytest.mark.parametrize("quit_mode", [
     "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
 ])
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform, tmp_path):
     import sys
     import threading
@@ -390,6 +390,22 @@ def test_tray_rejects_backend_without_menus(monkeypatch, tmp_path):
     )
     with pytest.raises(ValueError, match="GTK/AppIndicator"):
         run_tray("http://127.0.0.1:8000", state_directory=tmp_path / "tray-state")
+
+
+def test_tray_preserves_lock_preparation_error(monkeypatch, tmp_path):
+    failure = PermissionError("Synthetic tray lock preparation failure")
+
+    def unavailable(path):
+        raise failure
+
+    def unexpected_gui(address):
+        pytest.fail("Tray GUI must not start when lock preparation fails")
+
+    monkeypatch.setattr("sitrails.storage.secure_file", unavailable)
+    monkeypatch.setattr("sitrails.tray._run_tray", unexpected_gui)
+    with pytest.raises(PermissionError) as caught:
+        run_tray("http://127.0.0.1:8765", state_directory=tmp_path / "tray-state")
+    assert caught.value is failure
 
 
 def test_tray_single_instance_reuses_endpoint_and_releases_lock(monkeypatch, tmp_path):
