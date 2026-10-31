@@ -6,7 +6,7 @@ Installation, capture coverage, navigation, monitoring, configuration, privacy,
 and developer guidance for Sitrails.
 
 New readers: start with [benefits and coverage gaps](BENEFITS_AND_GAPS.md) and
-[VS Code setup and verification](VSCODE_SETUP.md). This reference retains
+[setup for your AI tools](SETUP.md). This reference retains
 advanced configuration and source-specific details.
 
 ## Contents

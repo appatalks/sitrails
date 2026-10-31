@@ -7,7 +7,7 @@
 | I want to... | Read |
 | --- | --- |
 | Understand the benefits, fit, and visibility gaps | [Benefits and coverage gaps](BENEFITS_AND_GAPS.md) |
-| Install Sitrails and connect my AI tools | [Setup and capture](TECHNICAL_GUIDE.md#quick-start-passive-copilot-capture) |
+| Install Sitrails and connect one or multiple AI harnesses | [Cross-platform setup and capture](SETUP.md) |
 | Configure the tray or start at login | [Desktop tray and login startup](TECHNICAL_GUIDE.md#desktop-tray-and-login-startup) |
 | Set up Copilot manually or with my VS Code assistant | [VS Code setup and verification](VSCODE_SETUP.md) |
 | Review threats or create alert rules | [Alert rules](ALERT_RULES.md) |
