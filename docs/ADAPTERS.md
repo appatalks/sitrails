@@ -355,7 +355,15 @@ records above six times the payload cap plus 64 KiB overhead are omitted with
 visible dropped-record counts.
 
 Model-list probes on the configured port, 8080, and 11434 are bounded loopback
-metadata checks. Other recognized endpoints are shown as **not captured**.
+metadata checks, not required services. Uncaptured endpoints and failed optional
+probes appear as **Not monitoring** in the recording dropdown, not a global
+warning or degraded recording state. A failed probe does not establish that a
+server is absent. The LM Studio setting enables discovery and subscription when
+a server is found; disabling it stops these probes. Once an LM Studio server has
+been identified or a diagnostics subscription has been active, source failures
+remain degraded. A failing explicitly configured model-proxy upstream also
+retains its own degraded health. Only an active diagnostics reader is listed as
+observing LM Studio; dropped-record counts and errors remain disclosed.
 
 All events/edges are **reported** evidence. A stored tool result is the
 harness's report, not independent OS observation. These formats are internal

@@ -37,6 +37,7 @@
         <div class="recording-details">
           <h3>Recording transparency</h3>
           <div id="transparency">Connecting to local recorder…</div>
+          <div id="coverage-gap" role="status" hidden></div>
         </div>
       </details>
     </header>
@@ -49,7 +50,6 @@
       <button id="refresh" class="button secondary">↻ Refresh</button>
     </section>
     <div id="error" role="alert" hidden></div>
-    <div id="coverage-gap" class="coverage-gap" role="status" hidden></div>
     <section class="metrics" aria-label="Activity summary">
       <div><span>Matching Trails</span><strong id="trail-total">—</strong></div>
       <div><span id="activity-label">Proxy requests in flight</span><strong id="active-total">—</strong></div>

@@ -336,7 +336,7 @@ def create_app(
             observing.append("VS Code numeric turn usage and reported Copilot credits (read-only)")
         if eva is not None and eva.status == "watching":
             observing.append("EVA saved conversations, memory snapshots and source lineage")
-        if lmstudio is not None and lmstudio.status in {"subscribed", "degraded"}:
+        if lmstudio is not None and lmstudio.capturing:
             observing.append("LM Studio formatted model input and completed output")
         if otel is not None and otel_metrics is not None:
             observing.append(

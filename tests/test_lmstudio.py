@@ -56,6 +56,104 @@ async def test_lmstudio_not_running_detects_uncaptured_server(settings):
         assert not endpoint["capturing"] and endpoint["coverage"] == "not_captured"
 
 
+@pytest.mark.parametrize(
+    "failure", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError],
+)
+async def test_optional_probe_failure_is_not_monitoring(settings, failure):
+    def upstream(request):
+        raise failure("synthetic discovery failure")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        collector = LMStudioCollector(Store(settings.home), client, 1234, True, 1024)
+        await collector.tick()
+        assert collector.status == "not_monitoring"
+        assert collector.process is None
+        assert collector.disclosure()["capturing"] is False
+        assert len(collector.endpoints) == 3
+        assert all(endpoint["status"] == "probe_failed" for endpoint in collector.endpoints)
+        assert not any(endpoint["capturing"] for endpoint in collector.endpoints)
+        assert "synthetic discovery failure" not in json.dumps(collector.disclosure())
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_subscribed_endpoint_failure_remains_degraded(settings, failure):
+    def upstream(request):
+        raise failure("synthetic subscription failure")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        collector = LMStudioCollector(Store(settings.home), client, 1234, True, 1024)
+        collector.process = SimpleNamespace(returncode=1)
+        collector.status = "subscribed"
+        await collector.tick()
+        assert collector.status == "degraded"
+        assert collector.errors
+        assert collector.process is None
+        assert not any(endpoint["capturing"] for endpoint in collector.endpoints)
+
+
+@pytest.mark.parametrize("capture_content", [True, False])
+async def test_optional_discovery_api_health_and_settings(settings, capture_content):
+    from dataclasses import replace
+
+    from sitrails.app import create_app
+
+    def upstream(request):
+        raise httpx.ConnectTimeout("synthetic discovery timeout")
+
+    app = create_app(
+        replace(settings, lmstudio_enabled=True, capture_content=capture_content),
+        httpx.MockTransport(upstream),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=f"http://127.0.0.1:{settings.port}",
+        ) as client,
+    ):
+        status = (await client.get("/api/status")).json()
+        assert status["degraded"] is False
+        assert status["lmstudio"]["status"] == "not_monitoring"
+        assert status["lmstudio"]["capturing"] is False
+        assert not any("LM Studio" in item for item in status["observing"])
+
+        app.state.lmstudio.process = SimpleNamespace(returncode=1)
+        app.state.lmstudio.status = "subscribed"
+        await app.state.lmstudio.tick()
+        status = (await client.get("/api/status")).json()
+        assert status["degraded"] is True
+        assert status["lmstudio"]["capturing"] is False
+        assert not any("LM Studio" in item for item in status["observing"])
+
+        preferences = (await client.get("/api/settings")).json()["preferences"]
+        response = await client.put(
+            "/api/settings", json={**preferences, "lmstudio_enabled": False},
+        )
+        assert response.status_code == 200
+        status = (await client.get("/api/status")).json()
+        assert status["degraded"] is False
+        assert status["lmstudio"] == {"enabled": False}
+
+
+async def test_endpoint_capture_requires_active_diagnostic_reader(settings):
+    def upstream(request):
+        if request.url.port == 1234:
+            return httpx.Response(200, json={"data": [{"id": "synthetic-model"}]})
+        raise httpx.ConnectError("synthetic absent server")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        collector = LMStudioCollector(Store(settings.home), client, 1234, True, 1024)
+        collector.process = SimpleNamespace(returncode=None)
+        collector.reader = SimpleNamespace(done=lambda: False)
+        await collector.discover_endpoints()
+        assert collector.disclosure()["capturing"] is True
+        assert collector.endpoints[0]["capturing"] is True
+        collector.reader = SimpleNamespace(done=lambda: True)
+        await collector.discover_endpoints()
+        assert collector.disclosure()["capturing"] is False
+        assert collector.endpoints[0]["capturing"] is False
+
+
 async def test_real_diagnostic_child_is_read_and_stopped(settings, tmp_path, monkeypatch):
     if sys.platform == "win32":
         pytest.skip("Executable fixture uses a POSIX shebang")
@@ -114,7 +212,7 @@ async def test_diagnostic_fragmentation_limits_and_errors(settings):
     async with httpx.AsyncClient() as client:
         collector = LMStudioCollector(Store(settings.home), client, 1234, True, 1024)
         reader = asyncio.StreamReader()
-        collector.process = SimpleNamespace(stdout=reader)
+        collector.process = SimpleNamespace(stdout=reader, returncode=None)
         raw = (json.dumps(diagnostic()) + "\n").encode()
         for part in (raw[:9], raw[9:20], raw[20:]):
             reader.feed_data(part)

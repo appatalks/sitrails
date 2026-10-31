@@ -192,7 +192,7 @@ async function refreshStatus() {
   if (status.vscode_usage?.enabled) active.push("VS Code usage");
   if (status.copilot?.enabled && status.copilot.files) active.push("Copilot");
   if (status.eva?.status === "watching") active.push("EVA");
-  if (["subscribed", "degraded"].includes(status.lmstudio?.status)) active.push("LM Studio");
+  if (status.lmstudio?.capturing) active.push("LM Studio");
   $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
   $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? status.redaction_enabled === false ? "PAYLOADS ON · UNREDACTED" : "PAYLOADS ON · REDACTED" : "METADATA ONLY";
@@ -245,11 +245,13 @@ async function refreshStatus() {
   }
   const gaps = status.lmstudio?.enabled ? status.lmstudio.detected_endpoints.filter((endpoint) => !endpoint.capturing) : [];
   if (status.lmstudio?.enabled) {
-    panel.append(node("h3", "LM Studio diagnostics"), node("p", `${status.lmstudio.status} · ${status.lmstudio.imported_events} records · ${status.lmstudio.dropped_records} gaps`), node("p", status.lmstudio.limitations));
-    status.lmstudio.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+    const sourceStatus = status.lmstudio.status === "not_monitoring" ? "Not monitoring" : status.lmstudio.status;
+    panel.append(node("h3", "LM Studio diagnostics"), node("p", `${sourceStatus} · ${status.lmstudio.imported_events} records · ${status.lmstudio.dropped_records} gaps`), node("p", status.lmstudio.limitations));
+    status.lmstudio.errors.forEach((message) => panel.append(node("p", message, status.lmstudio.status === "not_monitoring" ? undefined : "redacted")));
   }
   $("coverage-gap").hidden = !gaps.length;
-  $("coverage-gap").textContent = gaps.map((endpoint) => `${endpoint.endpoint} — traffic is NOT captured (${endpoint.status}).`).join(" ");
+  const endpointStatuses = {available: "available, traffic not captured", authentication_required: "authentication required", probe_failed: "discovery probe failed"};
+  $("coverage-gap").replaceChildren(node("h3", "Local model endpoints"), ...gaps.map((endpoint) => node("p", `${endpoint.endpoint} — Not monitoring (${endpointStatuses[endpoint.status] || endpoint.status}).`)));
   for (const [title, list] of [["Observing", status.observing], ["Not observing", status.not_observing], ["Not persisted", status.not_persisted]]) {
     panel.append(node("strong", title));
     const ul = node("ul", undefined, "disclosure-list"); list.forEach((item) => ul.append(node("li", item))); panel.append(ul);
