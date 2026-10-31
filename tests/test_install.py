@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -11,9 +12,130 @@ import httpx
 import pytest
 
 
+def test_packaged_app_icon_formats():
+    from importlib.resources import files
+    from io import BytesIO
+
+    image = pytest.importorskip("PIL.Image")
+    assets = files("sitrails").joinpath("assets")
+    with image.open(BytesIO(assets.joinpath("sitrails.png").read_bytes())) as icon:
+        assert icon.size == (256, 256)
+        assert icon.mode == "RGBA"
+        assert icon.getpixel((0, 0))[3] == 0
+        assert icon.getbbox() is not None
+    with image.open(BytesIO(assets.joinpath("sitrails.ico").read_bytes())) as icon:
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= icon.ico.sizes()
+        assert icon.ico.getimage((16, 16)).getbbox() is not None
+    with image.open(BytesIO(assets.joinpath("sitrails.icns").read_bytes())) as icon:
+        assert icon.format == "ICNS"
+        assert icon.width >= 256
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises native Windows shortcut registration")
+def test_windows_launcher_registration(settings, tmp_path, monkeypatch):
+    from sitrails.launcher import install_launcher
+
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    executable = tmp_path / "Python runtime" / "python.exe"
+    executable.parent.mkdir()
+    executable.with_name("pythonw.exe").touch()
+    monkeypatch.setattr("sitrails.launcher.sys.executable", str(executable))
+    legacy = tmp_path / "Programs/Sitrails.vbs"
+    legacy.parent.mkdir()
+    legacy.write_text("' Sitrails managed launcher\n", encoding="utf-16")
+    launcher = install_launcher(settings, tmp_path / "Programs", register=False)
+    assert launcher.name == "Sitrails.lnk"
+    assert not legacy.exists()
+    inspect = (
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "$link = $shell.CreateShortcut($env:SITRAILS_TEST_SHORTCUT); "
+        "@{Target=$link.TargetPath; Arguments=$link.Arguments; Icon=$link.IconLocation} "
+        "| ConvertTo-Json"
+    )
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", inspect],
+        env=dict(os.environ, SITRAILS_TEST_SHORTCUT=str(launcher)),
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    details = json.loads(result.stdout)
+    assert details["Target"] == str(executable.with_name("pythonw.exe"))
+    assert "sitrails.launcher" in details["Arguments"]
+    assert details["Icon"] == str(settings.home / "sitrails.ico") + ",0"
+    assert (settings.home / "sitrails.ico").read_bytes().startswith(b"\x00\x00\x01\x00")
+    configuration = settings.home / "startup.json"
+    original = configuration.read_bytes()
+    assert install_launcher(settings, tmp_path / "Programs", register=False) == launcher
+    assert configuration.read_bytes() == original
+    launcher.write_text("unrelated")
+    with pytest.raises(ValueError, match="unrelated"):
+        install_launcher(settings, tmp_path / "Programs", register=False)
+    assert launcher.read_text() == "unrelated"
+
+
+@pytest.mark.parametrize("argument", ["bad\npath", "bad\rpath", "bad\x00path"])
+def test_windows_launcher_rejects_control_characters(argument):
+    from sitrails.launcher import windows_script
+
+    with pytest.raises(ValueError, match="control characters"):
+        windows_script([sys.executable, "-c", "pass", argument])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises native Windows Script Host")
+def test_windows_launcher_preserves_literal_arguments(tmp_path):
+    from network import eventually
+
+    from sitrails.launcher import windows_script
+
+    output = tmp_path / "arguments.json"
+    arguments = ["space value", 'a"quote', "percent %TEMP% value", "caf\u00e9", "end\\"]
+    code = (
+        "import json,sys; from pathlib import Path; "
+        f"Path({str(output)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')"
+    )
+    script = tmp_path / "launcher with spaces.vbs"
+    script.write_bytes(windows_script([sys.executable, "-c", code, *arguments]))
+    result = subprocess.run(
+        ["cscript.exe", "//Nologo", str(script)], capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    eventually(output.exists, timeout=5)
+    assert json.loads(output.read_text(encoding="utf-8")) == arguments
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises the Windows PowerShell installer")
+@pytest.mark.parametrize("launcher_fails", [False, True])
+def test_windows_installer_never_starts_recorder(tmp_path, launcher_fails):
+    home = tmp_path / "user with spaces"
+    directory = home / ".local/bin"
+    directory.mkdir(parents=True)
+    uv = directory / "uv.cmd"
+    uv.write_text(
+        '@echo off\necho uv-%1-%2>> "%SITRAILS_TEST_LOG%"\nexit /b 0\n',
+    )
+    (directory / "sitrails.cmd").write_text(
+        '@echo off\necho sitrails-%1>> "%SITRAILS_TEST_LOG%"\n'
+        f"exit /b {int(launcher_fails)}\n",
+    )
+    log = tmp_path / "commands.txt"
+    installer = Path(__file__).resolve().parents[1] / "install.ps1"
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(installer), "-UvPath", str(uv), "-Source", "synthetic-package"],
+        env=dict(os.environ, USERPROFILE=str(home), SITRAILS_TEST_LOG=str(log)),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Sitrails installed. Nothing has been started." in result.stdout
+    assert log.read_text().splitlines() == ["uv-tool-install", "sitrails-install-launcher"]
+    if launcher_fails:
+        assert "optional Start menu launcher" in result.stdout
+
+
 @pytest.mark.parametrize("platform", ["Linux", "Darwin"])
 @pytest.mark.parametrize("custom_data_home", [False, True])
 @pytest.mark.parametrize("launcher_fails", [False, True])
+@pytest.mark.skipif(os.name == "nt", reason="Exercises the POSIX shell installer")
 def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launcher_fails):
     home = tmp_path / 'home with spaces $cash `tick` "quote" %field% \\slash'
     bin_dir = home / ".local" / "bin"
@@ -99,6 +221,7 @@ def test_installer_desktop_launcher(tmp_path, platform, custom_data_home, launch
 
 
 @pytest.mark.parametrize("mode", ["desktop", "headless"])
+@pytest.mark.skipif(os.name == "nt", reason="Exercises the POSIX shell installer")
 def test_linux_installer_native_tray_stays_stopped(tmp_path, mode):
     home = tmp_path / "home with spaces"
     bin_dir = home / ".local" / "bin"
@@ -162,7 +285,10 @@ def test_linux_launcher_has_native_icon_and_never_starts_the_app(settings, tmp_p
     monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: None)
     start = Mock()
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
-    settings = replace(settings, home=tmp_path / 'config with spaces $cash `tick` "quote" %field')
+    name = 'config with spaces $cash `tick` "quote" %field'
+    settings = replace(
+        settings, home=tmp_path / (name.replace('"', "") if os.name == "nt" else name),
+    )
     launcher = install_launcher(settings)
     content = launcher.read_text()
     assert "Terminal=false\n" in content
@@ -170,7 +296,7 @@ def test_linux_launcher_has_native_icon_and_never_starts_the_app(settings, tmp_p
     assert "from sitrails.launcher import launch" in content
     assert "%%field" in content
     icon = tmp_path / "data with spaces/icons/hicolor/256x256/apps/sitrails.png"
-    assert f"Icon={icon}\n" in content
+    assert "Icon=" + str(icon).replace("\\", "\\\\") + "\n" in content
     assert icon.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     configuration = settings.home / "startup.json"
     original = configuration.read_bytes()
@@ -215,7 +341,10 @@ def test_macos_application_bundle_preserves_configuration_and_quotes_paths(
     from sitrails.startup import load_startup
 
     monkeypatch.setattr("sitrails.launcher.sys.platform", "darwin")
-    settings = replace(settings, home=tmp_path / 'config with spaces $cash `tick` "quote"')
+    name = 'config with spaces $cash `tick` "quote"'
+    settings = replace(
+        settings, home=tmp_path / (name.replace('"', "") if os.name == "nt" else name),
+    )
     applications = tmp_path / "Applications"
     bundle = install_launcher(settings, applications, register=False)
     metadata = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
@@ -227,8 +356,9 @@ def test_macos_application_bundle_preserves_configuration_and_quotes_paths(
     command = shlex.split(executable.read_text().splitlines()[1])
     assert command[0] == "exec"
     assert command[2] == "-c"
-    assert str(settings.home) in command[3]
-    assert executable.stat().st_mode & 0o111
+    assert repr(str(settings.home)) in command[3]
+    if os.name != "nt":
+        assert executable.stat().st_mode & 0o111
     assert (bundle / "Contents/Resources/sitrails.icns").read_bytes().startswith(b"icns")
     configuration = settings.home / "startup.json"
     original = configuration.read_bytes()
@@ -264,7 +394,7 @@ def test_macos_application_bundle_refuses_symlinks_and_unrelated_apps(
 
 
 @pytest.mark.parametrize("mode", ["already-running", "start-recorder", "startup-failure"])
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 def test_application_launch_reuses_recorder_and_reports_failure(
     settings, monkeypatch, mode, platform,
 ):
@@ -286,6 +416,9 @@ def test_application_launch_reuses_recorder_and_reports_failure(
     process.poll.return_value = 1
     start = Mock(return_value=process)
     notify = Mock()
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "windll", Mock(), raising=False)
     monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
     monkeypatch.setattr("sitrails.launcher.sys.platform", platform)
     monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: "/usr/bin/notify-send")
@@ -299,13 +432,18 @@ def test_application_launch_reuses_recorder_and_reports_failure(
         start.assert_not_called()
     else:
         assert start.call_args.args[0][-3:] == ["start", "--home", str(settings.home)]
-        assert start.call_args.kwargs["start_new_session"] is True
-        assert (settings.home / "launcher.log").stat().st_mode & 0o777 == 0o600
+        assert start.call_args.kwargs["start_new_session"] is (os.name != "nt")
+        assert start.call_args.kwargs["creationflags"] == (0x08000000 if os.name == "nt" else 0)
+        if os.name != "nt":
+            assert (settings.home / "launcher.log").stat().st_mode & 0o777 == 0o600
     if mode == "startup-failure":
         assert not opened
-        assert "Recorder startup failed" in notify.call_args.args[0][-1]
-        expected = "/usr/bin/osascript" if platform == "darwin" else "/usr/bin/notify-send"
-        assert notify.call_args.args[0][0] == expected
+        if platform == "win32":
+            assert "Recorder startup failed" in ctypes.windll.user32.MessageBoxW.call_args.args[1]
+        else:
+            assert "Recorder startup failed" in notify.call_args.args[0][-1]
+            expected = "/usr/bin/osascript" if platform == "darwin" else "/usr/bin/notify-send"
+            assert notify.call_args.args[0][0] == expected
     else:
         assert opened == ["http://127.0.0.1:8000"]
         notify.assert_not_called()
@@ -432,7 +570,7 @@ def test_one_launch_action_starts_recorder_and_tray(
     def start(command, **kwargs):
         actions.append(command[-3])
         assert command[-2:] == ["--home", str(settings.home)]
-        assert kwargs["start_new_session"] is True
+        assert kwargs["start_new_session"] is (os.name != "nt")
         process = Mock()
         process.poll.return_value = None
         return process
@@ -455,7 +593,7 @@ def test_one_launch_action_starts_recorder_and_tray(
         if platform == "linux":
             metadata = ConfigParser(interpolation=None)
             metadata.read(launcher)
-            arguments = shlex.split(metadata["Desktop Entry"]["Exec"])
+            arguments = shlex.split(metadata["Desktop Entry"]["Exec"].replace("\\\\", "\\"))
         else:
             script = (launcher / "Contents/MacOS/sitrails").read_text()
             arguments = shlex.split(script.splitlines()[1])[1:]
@@ -569,7 +707,7 @@ def test_application_launch_starts_optional_tray_with_saved_configuration(
     assert opened == ["http://127.0.0.1:8765"]
     if tray_available:
         assert start.call_args.args[0][-3:] == ["tray", "--home", str(configuration)]
-        assert start.call_args.kwargs["start_new_session"] is True
+        assert start.call_args.kwargs["start_new_session"] is (os.name != "nt")
         assert (actual.home / "launcher.log").is_file()
     else:
         start.assert_not_called()

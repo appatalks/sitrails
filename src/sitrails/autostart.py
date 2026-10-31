@@ -37,6 +37,13 @@ class LoginStartup:
                 role: self.directory / f"org.sitrails.{role}.plist"
                 for role in ("recorder", "tray")
             }
+        elif self.platform == "win32":
+            roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+            self.directory = roaming / "Microsoft/Windows/Start Menu/Programs/Startup"
+            self.paths = {
+                "recorder": self.directory / "Sitrails.vbs",
+                "tray": self.directory / "Sitrails-tray.vbs",
+            }
         else:
             config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             if not config.is_absolute():
@@ -52,7 +59,7 @@ class LoginStartup:
             return self._report()
 
     def _report(self) -> dict[str, JsonValue]:
-        supported = self.platform in {"linux", "darwin"}
+        supported = self.platform in {"linux", "darwin", "win32"}
         tray_available = all(find_spec(name) is not None for name in ("pystray", "PIL"))
         if self.platform == "linux":
             tray_available = tray_available and find_spec("gi") is not None
@@ -83,6 +90,10 @@ class LoginStartup:
         command = self.command(role)
         if any(any(ord(character) < 32 for character in argument) for argument in command):
             raise ValueError("Login startup paths cannot contain control characters")
+        if self.platform == "win32":
+            from sitrails.launcher import windows_script
+
+            return windows_script(command)
         if self.platform == "darwin":
             return plistlib.dumps({
                 "Label": f"org.sitrails.{role}", "ProgramArguments": command,
@@ -108,7 +119,7 @@ class LoginStartup:
     def _save(self, desired: LoginSettings) -> dict[str, JsonValue]:
         report = self.report()
         if not report["supported"]:
-            raise ValueError("Login startup is supported on Linux and macOS")
+            raise ValueError("Login startup is supported on Linux, macOS, and Windows")
         if desired.tray and not desired.enabled:
             raise ValueError("Enable recorder login startup before enabling its tray")
         if desired.tray and not report["tray_available"]:
@@ -117,8 +128,19 @@ class LoginStartup:
             role: self.contents(role) if enabled else None
             for role, enabled in (("recorder", desired.enabled), ("tray", desired.tray))
         }
-        if any(path.is_symlink() for path in self.paths.values()):
+        if self.directory.is_symlink() or any(path.is_symlink() for path in self.paths.values()):
             raise ValueError("Symlinked login startup entries are not permitted")
+        if self.platform == "win32":
+            for path in self.paths.values():
+                if path.exists():
+                    try:
+                        owned = path.read_text(encoding="utf-16").startswith(
+                            "' Sitrails managed launcher\n",
+                        )
+                    except UnicodeError:
+                        owned = False
+                    if not owned:
+                        raise ValueError("An unrelated Windows startup entry already exists")
         if desired.enabled:
             if not self.path.exists():
                 save_startup(self.path, StartupSettings.from_settings(self.settings), self.settings)

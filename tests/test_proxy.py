@@ -260,7 +260,7 @@ async def test_stream_bytes_passthrough_secrets_usage_and_tools(settings):
         ):
             assert secret not in encoded
             for path in settings.home.rglob("*"):
-                if path.is_file():
+                if path.is_file() and path.name != "recorder.lock":
                     assert secret.encode() not in path.read_bytes()
         assert export["trail"]["tokens"] == 15
         declared = export["events"][2]

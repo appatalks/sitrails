@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>Sitrails · AI provenance</title>
+  <link rel="icon" type="image/png" href="/assets/sitrails.png">
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/agent-glass.css">
   <link rel="stylesheet" href="/assets/alerts.css">
@@ -12,7 +13,7 @@
 </head>
 <body data-section="trails">
   <aside class="sidebar">
-    <a class="brand" href="/" aria-label="Sitrails home"><span class="brand-mark">s</span>Sitrails<span id="app-version" class="version"></span></a>
+    <a class="brand" href="/" aria-label="Sitrails home"><img class="brand-mark" src="/assets/sitrails.png" alt="" width="32" height="32"><span class="brand-name">Sitrails</span><span id="app-version" class="version"></span></a>
     <div class="sidebar-label">YOUR WORKSTATION</div>
     <button id="nav-trails" class="nav active" type="button">⌁ <span>Trails</span></button>
     <button id="nav-agent-glass" class="nav" type="button" disabled>◉ <span>Agent Glass</span></button>
@@ -27,6 +28,7 @@
   <main>
     <header class="topbar">
       <span>Workspace <span class="slash">/</span> <strong>Activity</strong></span>
+      <a class="mobile-brand" href="/" aria-label="Sitrails home"><img class="brand-mark" src="/assets/sitrails.png" alt="" width="32" height="32"></a>
       <span id="content-mode" class="mini-label"></span>
       <select id="section-select" aria-label="App section" disabled><option value="trails">Trails</option><option value="agent-glass">Agent Glass</option><option value="monitoring">Monitoring</option><option value="alerts">Alerts</option><option value="settings">Settings</option></select>
       <button id="settings-open" class="button secondary" type="button">Settings</button>

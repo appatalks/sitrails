@@ -126,7 +126,7 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
 @pytest.mark.parametrize("quit_mode", [
     "application", "busy-then-retry", "already-stopped", "timeout-then-retry",
 ])
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform, tmp_path):
     import sys
     import threading

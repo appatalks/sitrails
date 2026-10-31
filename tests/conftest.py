@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,6 +15,23 @@ from sitrails.config import Settings
 
 def pytest_addoption(parser):
     parser.addoption("--browser-tests", action="store_true", default=False)
+
+
+@pytest.fixture(autouse=True)
+def windows_symlink_privilege(monkeypatch, tmp_path):
+    if os.name != "nt":
+        return
+    original = Path.symlink_to
+
+    def symlink(path, target, target_is_directory=False):
+        try:
+            return original(path, target, target_is_directory=target_is_directory)
+        except OSError as error:
+            if error.winerror == 1314 and path.is_relative_to(tmp_path):
+                pytest.skip("Windows symlink tests require Developer Mode or symlink privilege")
+            raise
+
+    monkeypatch.setattr(Path, "symlink_to", symlink)
 
 
 @pytest.fixture

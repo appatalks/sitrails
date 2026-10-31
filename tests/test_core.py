@@ -30,6 +30,48 @@ def event(trail=None, **kwargs):
     )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Exercises native Windows storage ACLs")
+def test_windows_storage_acl_is_protected_and_owner_only(tmp_path):
+    import subprocess
+
+    from sitrails.storage import private_dir, secure_file
+
+    home = tmp_path / "private data"
+    private_dir(home)
+    path = home / "test.json"
+    descriptor = secure_file(path)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(b"{}")
+    command = (
+        "$acl = Get-Acl -LiteralPath $env:SITRAILS_TEST_PATH; "
+        "$acl.GetSecurityDescriptorSddlForm("
+        "[System.Security.AccessControl.AccessControlSections]::Access)"
+    )
+    for target in (home, path):
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            env=dict(os.environ, SITRAILS_TEST_PATH=str(target)),
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        policy = result.stdout.strip()
+        assert policy.startswith("D:P")
+        assert ";;;OW)" in policy and ";;;SY)" in policy and ";;;BA)" in policy
+        assert ";;;WD)" not in policy and ";;;BU)" not in policy and ";;;AU)" not in policy
+    assert path.read_bytes() == b"{}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Exercises Windows ACL failure handling")
+def test_windows_acl_failure_stops_storage(tmp_path, monkeypatch):
+    def unavailable(path):
+        raise OSError("Synthetic ACL setup failure")
+
+    monkeypatch.setattr("sitrails.storage._windows_private_path", unavailable)
+    home = tmp_path / "unsupported storage"
+    with pytest.raises(OSError, match="ACL setup failure"):
+        Store(home)
+    assert not (home / "sitrails.db").exists()
+
+
 def test_threat_alert_pagination_uses_time_index_when_experimental_enabled(tmp_path, monkeypatch):
     store = Store(tmp_path / "data")
     store.save_preferences({"experimental_secret_detection_enabled": True})

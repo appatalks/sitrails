@@ -8,7 +8,6 @@ import re
 import shlex
 import sqlite3
 import stat
-import sys
 import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
@@ -16,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import lru_cache
+from importlib import import_module
 from importlib.resources import files
 from pathlib import Path
 from threading import RLock
@@ -256,38 +256,79 @@ def canonical(value: JsonValue) -> bytes:
     ).encode()
 
 
+def _windows_private_path(path: Path) -> None:
+    from ctypes import wintypes
+
+    ctypes = import_module("ctypes")
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)]
+    convert.restype = wintypes.BOOL
+    apply = security.SetFileSecurityW
+    apply.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    apply.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    policy = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    if not convert(policy, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not apply(str(path.absolute()), 0x80000004, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def private_dir(path: Path) -> None:
     if path.is_symlink():
         raise OSError("Symlinked data directories are not permitted")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path.chmod(0o700)
+    if os.name == "nt":
+        _windows_private_path(path)
+    else:
+        path.chmod(0o700)
 
 
 def secure_file(path: Path) -> int:
     if path.is_symlink():
         raise OSError("Symlinked storage files are not permitted")
-    return os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    if os.name == "nt":
+        try:
+            _windows_private_path(path)
+        except OSError:
+            os.close(descriptor)
+            raise
+    return descriptor
 
 
-def _acquire_recorder_lock(home: Path) -> BinaryIO:
-    fd = secure_file(home / "recorder.lock")
+def acquire_file_lock(path: Path) -> BinaryIO:
+    fd = secure_file(path)
     handle = os.fdopen(fd, "r+b")
     try:
-        if sys.platform == "win32":
-            import msvcrt
+        if os.name == "nt":
+            msvcrt = import_module("msvcrt")
 
-            handle.write(b"0")
-            handle.flush()
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
-            import fcntl
+            fcntl = import_module("fcntl")
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
-        raise OSError("Another recorder is using this data directory") from None
+        raise
     return handle
+
+
+def _acquire_recorder_lock(home: Path) -> BinaryIO:
+    try:
+        return acquire_file_lock(home / "recorder.lock")
+    except OSError:
+        raise OSError("Another recorder is using this data directory") from None
 
 
 class ObjectStore:

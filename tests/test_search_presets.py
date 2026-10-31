@@ -45,7 +45,7 @@ class PresetParser(HTMLParser):
 
 def presets():
     parser = PresetParser()
-    parser.feed(files("sitrails").joinpath("web/index.html").read_text())
+    parser.feed(files("sitrails").joinpath("web/index.html").read_text(encoding="utf-8"))
     return parser.presets
 
 

@@ -1117,10 +1117,13 @@ def create_app(
             "monitoring.js",
             "workspace.js",
             "startup-settings.js",
+            "sitrails.png",
         }:
             raise HTTPException(404, "Asset not found")
         return FileResponse(
-            str(assets.joinpath(name)),
+            str(files("sitrails").joinpath("assets/sitrails.png")
+                if name == "sitrails.png" else assets.joinpath(name)),
+            media_type="image/png" if name == "sitrails.png" else None,
             headers={"cache-control": "no-cache"},
         )
 

@@ -33,6 +33,10 @@ Install Sitrails on macOS or Linux with one command:
 curl -fsSL https://raw.githubusercontent.com/appatalks/sitrails/main/install.sh | bash
 ```
 
+For Windows, use the [PowerShell installation guide](docs/WINDOWS.md).
+Windows supports foreground recording, a Start menu launcher, the native tray,
+and optional per-user login startup.
+
 Installation does not start Sitrails. Open it from your application menu on
 Linux or Applications/Spotlight on macOS, or run `~/.local/bin/sitrails launch`.
 The launcher starts the recorder and, when available, the tray, then opens the
@@ -41,6 +45,25 @@ dashboard (by default at **http://127.0.0.1:8000**).
 See the [VS Code setup guide](docs/VSCODE_SETUP.md) for assisted setup and
 optional Copilot content export, or the [technical guide](docs/TECHNICAL_GUIDE.md)
 for other setup options.
+
+### Let your agent set it up
+
+Prefer guided setup? Paste this into your AI coding agent with terminal access:
+
+```text
+Read https://raw.githubusercontent.com/appatalks/sitrails/main/docs/VSCODE_SETUP.md
+and follow its linked installation and privacy guidance. Help me install or
+reuse Sitrails for my operating system. Ask which AI tools I use, whether I want
+local OpenTelemetry (OTEL) forwarding, and whether to capture metadata only or
+conversation/tool content. Ask before changing settings, routing, privacy, or
+services. Preserve existing data and unrelated settings; keep redaction enabled
+unless I explicitly approve otherwise. Verify actual receipt with a harmless
+test and explain any unsupported sources or unverified coverage.
+```
+
+Your agent can handle the installation and walk you through the choices; you
+stay in control of what gets recorded. Working from an unpublished checkout?
+Ask it to read the local setup guide instead of the published `main` version.
 
 ## Your data, your control
 

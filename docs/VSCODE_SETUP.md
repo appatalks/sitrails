@@ -38,6 +38,10 @@ metadata without reproducing private content.
 
 ## 2. Install or Reuse Sitrails
 
+On Windows, use the [Windows setup guide](WINDOWS.md) and the native executable
+path instead of the Unix installer and `~/.local/bin/sitrails` commands below.
+The scope, privacy choices, exporter settings, and receipt checks are unchanged.
+
 Check for an existing installation and a listener on port 8000 first. Do not
 stop another service or start a second recorder against the same data directory.
 Read the [installer](../install.sh) before executing it:

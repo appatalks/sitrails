@@ -12,6 +12,41 @@ from sitrails.app import create_app
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_browser_brand_icon(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from importlib.resources import files
+
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base)
+                brand = page.get_by_role("link", name="Sitrails home", exact=True)
+                logo = brand.locator(".brand-mark")
+                expect(logo).to_have_attribute("src", "/assets/sitrails.png")
+                expect(logo).to_be_visible()
+                assert logo.evaluate("image => image.complete && image.naturalWidth === 256")
+                assert logo.bounding_box()["width"] == 32
+                assert logo.bounding_box()["height"] == 32
+                response = page.request.get(base + "/assets/sitrails.png")
+                assert response.status == 200
+                assert response.headers["content-type"].startswith("image/png")
+                expected_logo = files("sitrails").joinpath("assets/sitrails.png").read_bytes()
+                assert response.body() == expected_logo
+                expect(page.locator('link[rel="icon"]')).to_have_attribute(
+                    "href", "/assets/sitrails.png",
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                brand.screenshot(path=str(tmp_path / f"brand-{width}.png"))
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_settings_tabs_accessibility_and_keyboard(settings, request, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
