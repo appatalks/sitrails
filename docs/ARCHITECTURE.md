@@ -2,7 +2,7 @@
 
 ## Scope
 
-v0.1 is one loopback ASGI service, a CLI, and a same-origin static web UI.
+Sitrails is one loopback ASGI service, a CLI, and a same-origin static web UI.
 FastAPI supplies validated boundaries; HTTPX streams to a fixed upstream.
 Python's SQLite driver provides transactions and WAL. There is no telemetry,
 broker, cloud account, frontend bundler, or external database.
@@ -16,7 +16,7 @@ Client -> fixed upstream proxy -> upstream
                     |
               bounded capture
                     |
-             normalization + redaction
+       normalization + recording policy
                     |
        SQLite events + SHA-256 JSON objects
                     |
@@ -25,8 +25,9 @@ Client -> fixed upstream proxy -> upstream
 
 Wire traffic and stored evidence are separate: forwarding does not mutate
 model payloads. Capture is bounded. Response content is assembled before
-redaction; never persist raw SSE frames or individual partial strings. Exceeding
-the capture cap discards the entire response copy, not just its suffix.
+the recording policy is applied; never persist raw SSE frames or individual
+partial strings. Exceeding the capture cap discards the entire response copy,
+not just its suffix.
 
 ## Boundaries
 
@@ -46,10 +47,13 @@ the capture cap discards the entire response copy, not just its suffix.
 - `app`: local APIs, origin/host policy, UI assets, service lifetime.
 - `cli`: foreground service and administrative workflows.
 
-Only the storage gateway writes evidence. It sanitizes the **entire** event
-envelope and payload before serialization or hashing, including imported
-metadata. Objects may become orphaned if a transaction fails after object
-creation, but are already redacted. Automatic object GC is deferred.
+Only the storage gateway writes evidence. With local redaction enabled by
+default, it sanitizes the **entire** event envelope and payload before
+serialization or hashing, including imported metadata. An explicit local
+redaction opt-out retains original content subject to the recording policy;
+threat inspection still uses a sanitized view. Objects may become orphaned if a
+transaction fails after object creation and can contain sensitive content,
+especially with local redaction off. Automatic orphan object GC is deferred.
 Payloads are enabled by default. SDK metadata records remain immutable; recovered
 bodies are separate `capture.payload` events with correlated `derived_from` links.
 The inspector resolves richer evidence through the payload descriptor API.
@@ -74,9 +78,10 @@ Passive Trails use deterministic, directory-scoped session identities. A
 persisted session is a pragmatic grouping, not a restriction on the core Trail
 model. Its events and relationships are reported evidence. Original timestamps
 are preserved with `timestamp_source=session_log`, not represented as locally
-measured execution time. Native response/tool evidence is imported only after
-a turn becomes terminal; user requests can appear earlier. SDK event records
-are individually append-only; unsupported types are counted, not captured.
+measured execution time. Native in-progress response and reported tool snapshots
+can be imported before a turn becomes terminal, with later changes retained as
+revisions. SDK event records are individually append-only; unsupported types
+are counted, not captured.
 
 Native session snapshots can change. Revision IDs hash only the sanitized
 normalized envelope/body, never raw secrets. Older evidence is retained rather
@@ -95,10 +100,11 @@ process per data directory is enforced through an advisory lock.
 Schema 2 adds `capture_mode` to distinguish proxy and session projections.
 Schema 3 adds an input-derived title and its evidence/time/category. Naming and
 existing-data backfill are part of the migration transaction; canonical events
-and payloads are not rewritten. Titles only use already sanitized persisted
-payloads. An earlier user event can correct the title; later input cannot
-rename a Trail. Missing objects produce a logged naming omission and an honest
-metadata fallback, not failure to browse all other evidence.
+and payloads are not rewritten. Titles use persisted payloads, which can contain
+original content when local redaction is off. An earlier user event can correct
+the title; later input cannot rename a Trail. Missing objects produce a logged
+naming omission and an honest metadata fallback, not failure to browse all other
+evidence.
 Schema 4 adds persisted user preferences and a Trail/time event index. Display
 preferences and passive-recording switches are validated and stored locally.
 CLI restrictions clamp persisted settings at startup. Policy changes are
@@ -145,8 +151,9 @@ stderr is not persisted. Child exit state is reported and only the recorder's
 own subscription process is stopped at shutdown. Diagnostics lack prediction IDs,
 so model/day grouping does not imply input/output causality or per-request latency.
 
-Objects contain canonical UTF-8 JSON addressed by SHA-256 of the **redacted**
-bytes. Readback verifies the digest. This detects accidental corruption, not
+Objects contain canonical UTF-8 JSON addressed by SHA-256 of the stored bytes,
+redacted by default but potentially unredacted after an explicit local opt-out.
+Readback verifies the digest. This detects accidental corruption, not
 malicious database rewriting; no signed ledger or tamper-proof claim is made.
 Missing payloads do not erase event metadata.
 
@@ -159,7 +166,7 @@ unfinished Trails as interrupted rather than pretending success.
 ## Query and UI
 
 Parameterized SQL combines a bounded text search with typed exact filters.
-Text search covers metadata and the first 64 KiB of each sanitized payload;
+Text search covers metadata and the first 64 KiB of each stored payload;
 it is not a claim of full-body indexed search.
 Names are also searched. Validated sort options use a fixed SQL allowlist and
 stable Trail-ID tie-breaking, before pagination. Source/status/type/model/agent
@@ -219,6 +226,26 @@ are evaluated against the original event identity. Missing or corrupt objects,
 missing arguments, and unsupported or oversized argument shapes contribute to
 unavailable coverage. Coverage counts are observations, not unique executions.
 
+The bounded sequence layer also associates an explicit sensitive-file copy with
+HTTP upload of the same staging path. It shares saved-download constraints:
+same Trail/source type/source instance, strictly earlier timestamps within ten
+minutes, and at most 64 preceding retained tool observations. Latest supported
+copy and conflicting-snapshot checks keep this an inferred argument association,
+not verified file lineage or execution. Supported payload enrichment can recheck
+bounded future candidates; arbitrary out-of-order arrival is not guaranteed to
+recheck an already-scanned target. A behavior scan revision atomically queues a
+bounded upgrade replay while preserving findings and review state. Threat-only
+retention can discard prerequisites; no hidden benign history is added.
+
+The foothold-oriented `downloaded-persistence-placement` rule correlates explicit
+HTTP download arguments with a copy of the same artifact into recognized Linux
+service, cron, init or shell-startup paths. Only literal copy forms and bounded
+`sudo` wrappers are supported. Latest supported writer and ambiguity checks are
+separate from the download-to-shell rule. The destination-specific cron path
+exception does not relax the shared absolute-path grammar. Behavior scan revision
+2 queues bounded historical replay. This is a possible startup-placement signal,
+not rootkit detection, verified manipulation, authorization or host compromise.
+
 Alerts expose separate severity and heuristic confidence, a fixed explanation,
 rule version, source, timestamp, and supporting Trail/event IDs. Review status
 is separate from evidence. Suppression applies only to a rule within a Trail,
@@ -226,9 +253,11 @@ including future findings there, and is reversible without deleting findings.
 Purge removes derived findings and suppressions and resets scan progress.
 
 Custom rule definitions are stored in local preferences, not canonical evidence.
-Their IDs use a reserved `custom-` prefix; built-ins remain read-only. A library
-is capped at 100 custom rules and 128 KiB. Import merges atomically, rejects
-duplicate IDs, and never overwrites existing rules; editing is explicit. Create,
+Their IDs use a reserved `custom-` prefix; built-in identities and specialized
+detectors remain fixed while owner-configured metadata, conditions and enabled
+state can be overridden. A bundle supports seven built-ins and 100 custom rules,
+with a 1 MiB import cap. `PUT` replaces the library atomically; `POST` adds
+definitions and rejects existing IDs. Duplicate IDs are rejected. Create,
 import, edit, and enable/disable reset scan progress in the same transaction so
 existing evidence is re-evaluated. Findings carry a deterministic revision derived
 from the rule definition, excluding its enabled switch. Prior findings and review
@@ -245,13 +274,16 @@ heuristics do not automatically apply to custom conditions.
 
 This is evidence-based detection, not prevention or a model safety assessment.
 See [security limitations](SECURITY.md#threat-alerts).
+See [agent threat research and evaluation](AGENT_THREAT_RESEARCH.md) for the
+implemented slice, research evidence and explicitly unimplemented provenance,
+authorization, anomaly and optional semantic layers.
 
 ## Deferred
 
 MCP introduces transport-specific session lifetimes, notifications, JSON-RPC
 IDs, stdio process ownership, and cancellation semantics. It deserves a tested
 adapter/transport rather than piggybacking on model HTTP capture. Tauri
-packaging, retention/GC, richer imports, FTS, remote collectors, memory nodes,
+packaging, orphan object GC, richer imports, FTS, remote collectors, memory nodes,
 and OTel export are future work. There is no deterministic replay.
 System interception has an [explicit investigation](SYSTEM_CAPTURE.md); it is not
 enabled. Endpoint metadata discovery is not payload capture.
