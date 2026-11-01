@@ -90,6 +90,12 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "authorization are not verified.",
      "category": "exfiltration", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
+     {"id": "downloaded-persistence-placement", "name": "Downloaded artifact in startup location",
+      "description": "An explicit HTTP download followed by a copy of the same file to a "
+      "recognized startup location. Installation, execution, authorization, manipulation "
+      "and host compromise are not verified; legitimate setup can match.",
+      "category": "execution", "severity": "high", "enabled": True,
+          "builtin": True, "version": RULE_VERSION},
 ]
 
 

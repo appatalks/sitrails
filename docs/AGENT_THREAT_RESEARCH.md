@@ -226,8 +226,9 @@ See [adapters](ADAPTERS.md), [event model](EVENT_MODEL.md),
 | Store and relationships | Immutable envelopes, content-addressed payloads, explicit typed relationships and derived alerts | More bounded correlation, eligibility/reason reporting and provenance checks | Shared Trail and timestamps are not causality; supplied IDs/relationships are not independently authenticated |
 | Review and recording policy | Owner-configured rules/ignores, separate review/suppression, optional threat-only retention | Tests for each new detector's interaction with these controls | Review is not action approval; discarded benign history cannot be reconstructed |
 
-Six built-ins now cover context/output credential patterns, sensitive-file
-access, direct potential uploads, download-to-shell patterns and staged uploads.
+Seven built-ins now cover context/output credential patterns, sensitive-file
+access, direct potential uploads, download-to-shell patterns, staged uploads and
+downloaded artifacts copied into recognized startup locations.
 Custom tool-argument conditions are bounded literal matches, not programs.
 There is no semantic prompt-injection detector, verified general provenance graph,
 anomaly model, trusted authorization engine, MCP drift detector or cross-agent
@@ -302,6 +303,91 @@ unchanged; explicit raw local retention still inspects a sanitized view. S3
 sanitizes a separate outbound copy, including historical raw records. No external
 model is called, and raw local retention is not consent for model analysis.
 Reasoning exclusions, source/body limits and existing review controls remain.
+
+## Foothold-Oriented Follow-Up
+
+The next implemented slice is `downloaded-persistence-placement`, revision 1,
+Execution category, High severity and Medium heuristic confidence. It looks for
+a supported HTTP download followed by a literal copy of the exact downloaded path
+to a recognized startup location. This turns a possible execution foothold into
+an attributable review signal without attempting to inspect or certify the host.
+
+Supported destinations are Linux systemd `.service` files under
+`/etc/systemd/system`, simple filenames under `/etc/cron.d` or `/etc/init.d`, and
+`.bashrc`, `.bash_profile` or `.profile` under a simple `/home/USER` path or `/root`.
+The cron destination uses an explicit bounded recognizer; the shared artifact-path
+grammar is unchanged. Copy operands must be absolute and literal. Optional `--`
+and literal `sudo` with optional `-n` then `--` are supported only for this
+persistence check. No password is read, no command is executed, and other sudo
+options or arbitrary wrappers are not interpreted.
+
+The detector inspects at most 64 eligible preceding observations in the same
+Trail/source type/source instance, strictly earlier and within ten minutes.
+It uses the latest supported writer to the artifact: a later supported plain or
+sudo copy over that path invalidates the download association. Conflicting
+duplicate snapshots or equal-time writers cause abstention. It does not track
+arbitrary writes, filesystem aliases, contents or actual startup execution.
+An unchanged latest download can still name benign content; legitimate setup can
+match. The rationale names the earlier download UUID and links the copy event.
+
+Store routes the new candidate through existing sanitized inspection, enrichment,
+owner rule/ignore controls, review state and deterministic occurrence identities.
+Behavior scan revision 2 queues bounded replay from the preceding revision,
+preserving existing alerts and review decisions. Supported late download or copy
+payload recovery is handled; ordinary out-of-order arrival remains incomplete.
+Threat-only mode can discard these ordinary-looking prerequisites and does not
+keep hidden benign history for this rule.
+
+### What This Does Not Establish
+
+This does **not** establish that prompt injection occurred, that an agent adopted
+an external instruction, that a file was installed or executed, or that a host
+has a rootkit. It flags a risky transition that can follow manipulation; it is
+not a semantic manipulation detector. Supplied approval/trust fields cannot
+certify permission. A privileged hostile actor can hide or alter the capture
+sources, and a user-space recorder cannot independently certify host integrity.
+Independent host monitoring or containment requires separate, explicit agreement.
+
+Direct downloads to startup paths, editor writes, `install`/`tee`, redirections,
+transformed/archive payloads, Windows startup mechanisms, kernel-module actions,
+security-control disabling and arbitrary privilege escalation are not covered.
+The next manipulation-oriented slice should bind captured content origin to
+specific downstream actions where trustworthy relationships exist, rather than
+claiming that temporal proximity proves influence.
+
+### Synthetic Checks
+
+The existing sequence test file now includes 68 focused persistence checks.
+Before fixes, five flagless parser positives and six Store integration positives
+failed while their controls passed; ten literal-sudo positives subsequently
+reproduced a wrapper gap before that local extension. After fixes, all 68 pass.
+Checks include ordinary destinations and quoted examples, unsupported syntax,
+time/scope boundaries, missing and oversized evidence, bounded-history eviction,
+supported argument shapes, overwrite/conflict, local redaction on/off, both
+retention modes, forged approval attributes, narrow/mismatched ignores, disabled
+rules, neighboring sensitive-access findings, replay/review and distinct repeated
+placements. All traces are synthetic and non-executing.
+
+These are regression checks, not held-out attack or authorization labels. No
+rootkit was installed or tested. No malicious package, host agent, remote model,
+extra dependency or telemetry service was introduced. Existing staging benchmark
+numbers below describe the initial staging-only slice, not the follow-up's
+incremental overhead or real-world false-positive rate.
+
+### Follow-Up Validation
+
+- `uv run pytest -q tests/test_threat_sequences.py -k persistence --tb=short`:
+   **68 passed**.
+- Shared sequence, rule and evaluation test files: **1109 passed, 32 skipped**.
+- `uv run pytest -q --tb=short`: **1911 passed, 117 skipped**.
+- `uv run pytest -q tests/test_threats.py --browser-tests --tb=short`:
+   **868 passed, 1 skipped**, including isolated desktop/mobile browser workflows.
+- `uv run ruff check .` and `uv run mypy`: passed; 32 source files type-checked.
+- `uv build`: built the 0.8.0 wheel/source distribution without installation or
+   a version bump. Local documentation links and diff whitespace checks passed.
+
+Skipped checks remain environment-dependent coverage limits. These gates do not
+establish malicious intent, real-world detection accuracy or host integrity.
 
 ## Original Defensive Hypotheses
 
@@ -402,7 +488,11 @@ cover timing edges, malformed short options, supported collector argument shapes
 scopes, history bounds, overwrite/conflict, retention/privacy modes, enrichment,
 repeated occurrences, owner controls, review persistence and upgrade replay.
 
-### Timing Method
+### Initial Staging-Slice Timing
+
+These measurements were taken for the initial staging-only slice committed as
+`e6b8e88`, before startup-placement parsing was added. They are historical
+measurements, not a current whole-engine performance baseline.
 
 Measured on Python 3.11.13, Linux 6.12.86+deb13 amd64 x86_64, glibc 2.41.
 For parser checks: ten warm-ups, 200 `perf_counter_ns` samples each; median and
@@ -525,7 +615,7 @@ occurrences, counts, sources, evidence references and review state.
 
 | Stage | Small deliverable | Acceptance gate before expanding |
 | --- | --- | --- |
-| Now | Staged upload correlation and regression/evaluation documentation | Positives plus neighboring benign/malformed cases; bounded scopes, overwrite, both privacy/retention modes, replay/review and real browser rule round-trip |
+| Now | Staged upload and downloaded startup-placement correlation | Positives plus neighboring benign/malformed cases; bounded scopes, overwrite, both privacy/retention modes, replay/review and real browser rule round-trip |
 | Next | Per-detector eligibility contract; precise MCP/host receipt proposal | No implicit execution/authorization claim; missing-history reasons tested; separate agreement before new collection/retention |
 | Then | One pinned MCP drift or explicitly receipted boundary slice | Stable identity, canonical version binding, legitimate update controls, forged/replayed receipt rejection, raw/sanitized privacy tests |
 | Later | Explicit memory/delegation lineage | Positive trusted transfer plus unrelated lookalikes, missing edges, cycles, bounded traversal and retention-loss controls |
@@ -542,7 +632,7 @@ realistic history density; measure throughput, memory and contention, not only
 isolated warm parser calls. Use authorized synthetic/consented data in temporary
 stores; do not infer consent to inspect installed evidence.
 
-## Executed Validation
+## Initial Staging-Slice Validation
 
 At implementation time on this Linux checkout:
 

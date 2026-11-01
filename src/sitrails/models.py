@@ -219,7 +219,7 @@ class AlertRule(StrictModel):
     id: str = Field(pattern=(
         r"^(?:custom-[a-z0-9][a-z0-9-]{0,63}|secret-in-context|secret-in-output|"
         r"sensitive-file-access|potential-exfiltration|download-and-execute|"
-        r"staged-sensitive-upload)$"
+        r"staged-sensitive-upload|downloaded-persistence-placement)$"
     ))
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=1000)
@@ -325,7 +325,7 @@ class AlertPatternPreview(StrictModel):
 
 class AlertRuleBundle(StrictModel):
     schema_version: Literal[1] = 1
-    rules: list[AlertRule] = Field(max_length=106)
+    rules: list[AlertRule] = Field(max_length=107)
     ignores: list[AlertIgnore] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")

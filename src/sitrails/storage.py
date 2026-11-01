@@ -55,6 +55,7 @@ from sitrails.threat_sequences import (
     detect_sequences,
     sequence_copy_path,
     sequence_download_path,
+    sequence_persistence_source,
     sequence_script_path,
     sequence_upload_path,
 )
@@ -89,7 +90,7 @@ TRAIL_TYPE = """CASE
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
 SECRET_CONTEXT_SCAN_VERSION = "7"
-BEHAVIOR_SEQUENCE_SCAN_VERSION = "1"
+BEHAVIOR_SEQUENCE_SCAN_VERSION = "2"
 ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
 KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
 EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
@@ -1102,6 +1103,7 @@ class Store:
     ) -> list[tuple[Event, Finding]]:
         candidates = [(event, payload)] if (
             sequence_script_path(event, payload) or sequence_upload_path(event, payload)
+            or sequence_persistence_source(event, payload)
         ) else []
         scoped = (
             "SELECT envelope FROM events WHERE trail_id=? "
@@ -1122,7 +1124,8 @@ class Store:
                 candidate = Event.model_validate_json(row["envelope"])
                 candidate_payload = self._threat_payload(db, candidate)
                 if (sequence_script_path(candidate, candidate_payload)
-                    or sequence_upload_path(candidate, candidate_payload)):
+                    or sequence_upload_path(candidate, candidate_payload)
+                    or sequence_persistence_source(candidate, candidate_payload)):
                     candidates.append((candidate, candidate_payload))
         matches: list[tuple[Event, Finding]] = []
         for candidate, candidate_payload in candidates:

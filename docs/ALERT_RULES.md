@@ -376,6 +376,36 @@ the earlier copy event UUID; it does not prove contents, execution, delivery,
 authorization or malicious intent. Legitimate backups/support uploads can match.
 Captured approval or verification claims do not override owner-configured rules.
 
+The **Downloaded artifact in startup location** built-in (revision 1, High
+severity, Medium heuristic confidence) correlates a supported HTTP(S) curl/wget
+download with a later literal copy of that exact file into one of these locations:
+
+- `/etc/systemd/system/NAME.service`
+- `/etc/cron.d/NAME` or `/etc/init.d/NAME`, with letters, digits, underscores or
+  hyphens in the final name
+- `/home/USER/.bashrc`, `.bash_profile` or `.profile`, or those files under `/root`
+
+The copy supports `cp`, optional standalone `--`, and exactly two absolute
+operands. Literal `sudo cp`, `sudo -- cp`, `sudo -n cp` and `sudo -n -- cp` forms
+are also supported for this rule; alternate-user, environment-preserving and
+password-input options are not. Artifact paths retain the existing bounded ASCII
+POSIX grammar. The explicit startup destination check permits `/etc/cron.d/`
+without broadening the shared path grammar or staged-upload rule.
+
+It uses the same Trail/source identity, ten-minute window and 64-predecessor
+bounds as other saved-file sequences. A later supported copy over the downloaded
+artifact invalidates the association; conflicting duplicate or equal-time writers
+cause abstention. The finding links to the copy and names the download event UUID.
+The Execution category denotes a possible future-execution foothold, not proof
+of execution now. Legitimate setup can match, and captured approval claims do not
+certify authorization. Contents, symlinks, installation, persistence, manipulation
+and host compromise are not verified. Missing or discarded history prevents a match.
+
+This is not a rootkit scanner. Direct downloads into startup paths, arbitrary
+file-edit tools, `install`/`tee`, redirections, archives, Windows persistence,
+kernel-module operations and security-control tampering are outside this slice.
+No host sensor, execution, forwarding or extra benign retention was added.
+
 Download-to-shell findings cover a recognized curl/wget command directly piped
 to a shell reading its program from stdin. Supported `env`/`command` wrappers and
 stdin/output redirections are considered. A shell's `-c` command or script-file
@@ -393,8 +423,8 @@ commands, and inferred working directories are not supported for this sequence.
 
 Sequence checks reconstruct retained evidence across restarts. Missing antecedent
 objects or payloads prevent a match. Threat-only mode can discard the benign
-download, shell or ordinary-looking upload event, so it does not provide general
-saved-file sequence coverage.
+download, shell, startup-copy or ordinary-looking upload event, so it does not
+provide general saved-file sequence coverage.
 No extra benign history is retained just to enable this rule. These checks do not
 prove that the file remained unchanged, was executed successfully, or was malicious.
 They are bounded patterns, not a shell interpreter or data-flow engine; legitimate
@@ -405,7 +435,9 @@ Supported sensitive-copy payload recovery also rechecks at most 64 following
 candidate tool observations. Ordinary late arrival of an antecedent after its
 target was scanned does not guarantee an immediate recheck. A separate behavior
 scan revision queues a bounded replay of retained history for the new staging
-rule without rewriting evidence or historical review decisions.
+rule without rewriting evidence or historical review decisions. Behavior scan
+revision 2 also queues retained-history replay for startup-placement correlation;
+recovered download payloads recheck bounded future startup-copy candidates.
 
 Tool definitions supplied by an OTLP source can be retained as sanitized
 `tool.declared` evidence. This is not complete MCP transport capture, a trusted
@@ -799,7 +831,7 @@ import without changing the saved library. Existing findings and review decision
 are retained. The API's `PUT /api/alert-rules` performs this replacement;
 `POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-All six built-ins are exported with `"detector": "builtin"` and an initially
+All seven built-ins are exported with `"detector": "builtin"` and an initially
 empty `conditions` array. Keep their IDs and detector unchanged. Their name,
 description, category, severity setting, and enabled state can be edited. Optional
 tool conditions narrow built-in matches; all must match available tool arguments.

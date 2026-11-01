@@ -15,6 +15,11 @@ WINDOW = timedelta(minutes=10)
 _PATH = re.compile(r"/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+")
 _UNSUPPORTED = re.compile(r"[\x00-\x1f\x7f$`\\<>();|&#{}*?\[\]~]")
 _SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+_STARTUP_PATH = re.compile(
+    r"/(?:etc/systemd/system/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.service|"
+    r"etc/(?:cron\.d|init\.d)/[A-Za-z0-9_-]+|"
+    r"(?:home/[A-Za-z0-9_-]+|root)/\.(?:bashrc|bash_profile|profile))"
+)
 
 
 def _absolute_path(value: str) -> str | None:
@@ -107,14 +112,28 @@ def sequence_download_path(event: Event, payload: JsonValue) -> str | None:
     return _download(_tokens(event, payload))
 
 
-def _copy(tokens: list[str]) -> tuple[str, str] | None:
+def _copy(tokens: list[str], *, startup: bool = False) -> tuple[str, str] | None:
+    if startup and tokens and _program(tokens[0]) == "sudo":
+        tokens = tokens[1:]
+        if tokens[:1] == ["-n"]:
+            tokens = tokens[1:]
+        if tokens[:1] == ["--"]:
+            tokens = tokens[1:]
     if not tokens or _program(tokens[0]) != "cp":
         return None
     operands = tokens[2:] if tokens[1:2] == ["--"] else tokens[1:]
     if len(operands) != 2:
         return None
-    source, destination = (_absolute_path(value) for value in operands)
+    source = _absolute_path(operands[0])
+    destination = operands[1] if startup and _STARTUP_PATH.fullmatch(operands[1]) else (
+        _absolute_path(operands[1])
+    )
     return (source, destination) if source and destination else None
+
+
+def sequence_persistence_source(event: Event, payload: JsonValue) -> str | None:
+    copied = _copy(_tokens(event, payload), startup=True)
+    return copied[0] if copied and _STARTUP_PATH.fullmatch(copied[1]) else None
 
 
 def sequence_copy_path(event: Event, payload: JsonValue) -> str | None:
@@ -208,6 +227,51 @@ def _staged_upload_findings(
     )]
 
 
+def _persistence_findings(
+    event: Event, source: str, history: list[tuple[Event, JsonValue]],
+) -> list[Finding]:
+    writers: dict[UUID, tuple[Event, str | None, bool]] = {}
+    ambiguous = False
+    for previous, previous_payload in history[-MAX_HISTORY:]:
+        if (
+            previous.event_id == event.event_id
+            or previous.trail_id != event.trail_id
+            or previous.source.type != event.source.type
+            or previous.source.instance != event.source.instance
+            or not timedelta(0) < event.timestamp - previous.timestamp <= WINDOW
+        ):
+            continue
+        tokens = _tokens(previous, previous_payload)
+        downloaded = _download(tokens)
+        copied = _copy(tokens, startup=True)
+        path = downloaded or (copied[1] if copied else None)
+        known = writers.get(previous.event_id)
+        if known is not None and (
+            known[0].timestamp != previous.timestamp or known[1:] != (path, bool(downloaded))
+        ):
+            ambiguous = True
+        writers[previous.event_id] = previous, path, bool(downloaded)
+    matches = [(previous, remote) for previous, path, remote in writers.values() if path == source]
+    if not matches or ambiguous:
+        return []
+    latest_time = max(previous.timestamp for previous, _ in matches)
+    latest = [(previous, remote) for previous, remote in matches
+              if previous.timestamp == latest_time]
+    if len(latest) != 1 or not latest[0][1]:
+        return []
+    antecedent = latest[0][0]
+    return [Finding(
+        "downloaded-persistence-placement", "execution", "high",
+        "Downloaded artifact copied to a startup location",
+        f"Recorded HTTP download event {antecedent.event_id} names a file later copied to "
+        "a recognized startup location within ten minutes in the same Trail and source. "
+        "This is not proof of installation, execution, persistence, manipulation, "
+        "authorization, or host compromise. Contents, symlinks and unobserved writes are "
+        "not verified; legitimate setup can match. Review both events and user authorization.",
+        confidence="medium",
+    )]
+
+
 def detect_sequences(
     event: Event, payload: JsonValue, history: list[tuple[Event, JsonValue]],
 ) -> list[Finding]:
@@ -220,6 +284,9 @@ def detect_sequences(
         return []
     upload = sequence_upload_path(event, payload)
     staged = _staged_upload_findings(event, upload, history) if upload else []
+    persistence = sequence_persistence_source(event, payload)
+    if persistence:
+        staged.extend(_persistence_findings(event, persistence, history))
     script = sequence_script_path(event, payload)
     if script is None:
         return staged

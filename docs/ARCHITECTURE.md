@@ -237,6 +237,15 @@ recheck an already-scanned target. A behavior scan revision atomically queues a
 bounded upgrade replay while preserving findings and review state. Threat-only
 retention can discard prerequisites; no hidden benign history is added.
 
+The foothold-oriented `downloaded-persistence-placement` rule correlates explicit
+HTTP download arguments with a copy of the same artifact into recognized Linux
+service, cron, init or shell-startup paths. Only literal copy forms and bounded
+`sudo` wrappers are supported. Latest supported writer and ambiguity checks are
+separate from the download-to-shell rule. The destination-specific cron path
+exception does not relax the shared absolute-path grammar. Behavior scan revision
+2 queues bounded historical replay. This is a possible startup-placement signal,
+not rootkit detection, verified manipulation, authorization or host compromise.
+
 Alerts expose separate severity and heuristic confidence, a fixed explanation,
 rule version, source, timestamp, and supporting Trail/event IDs. Review status
 is separate from evidence. Suppression applies only to a rule within a Trail,
@@ -246,7 +255,7 @@ Purge removes derived findings and suppressions and resets scan progress.
 Custom rule definitions are stored in local preferences, not canonical evidence.
 Their IDs use a reserved `custom-` prefix; built-in identities and specialized
 detectors remain fixed while owner-configured metadata, conditions and enabled
-state can be overridden. A bundle supports six built-ins and 100 custom rules,
+state can be overridden. A bundle supports seven built-ins and 100 custom rules,
 with a 1 MiB import cap. `PUT` replaces the library atomically; `POST` adds
 definitions and rejects existing IDs. Duplicate IDs are rejected. Create,
 import, edit, and enable/disable reset scan progress in the same transaction so
