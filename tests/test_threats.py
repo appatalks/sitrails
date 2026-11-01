@@ -2059,7 +2059,7 @@ def test_alert_ignore_editor_browser(settings, request, width, experimental):
                 assert page.locator("#alert-rules-panel").evaluate(
                     "element => element.getBoundingClientRect().height >= 240"
                 )
-                expect(page.locator("#rules-list .rule-item")).to_have_count(5)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
                 assert not failures
             finally:
                 browser.close()
@@ -2101,7 +2101,7 @@ async def test_rule_import_is_atomic_and_rejects_secrets(client):
     await http.post("/api/alert-rules", json={"rules": [custom_rule()]})
     conflicting = {"rules": [custom_rule(id="custom-new"), custom_rule()]}
     assert (await http.post("/api/alert-rules", json=conflicting)).status_code == 409
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 6
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 7
     secret = custom_rule(id="custom-secret", description="password=synthetic-secret-canary")
     assert (await http.post("/api/alert-rules", json={"rules": [secret]})).status_code == 409
     assert "synthetic-secret-canary" not in str(app.state.store.preferences("alert-rules"))
@@ -2365,7 +2365,7 @@ def test_builtin_rule_overrides_control_detection_and_retention(tmp_path, rule_i
     assert alert["rule_version"] == next(
         rule["version"] for rule in store.alert_rules()["rules"] if rule["id"] == rule_id
     )
-    assert len(Store(store.home).alert_rules()["rules"]) == 5
+    assert len(Store(store.home).alert_rules()["rules"]) == 6
 
 
 async def test_near_limit_complete_library_formatted_export_round_trip(client):
@@ -2405,22 +2405,22 @@ async def test_complete_library_round_trip_preserves_custom_rule_capacity(client
         {key: value for key, value in rule.items() if key not in {"builtin", "version"}}
         for rule in exported["rules"]
     ]
-    assert len(exported["rules"]) == 105
+    assert len(exported["rules"]) == 106
     response = await http.put("/api/alert-rules", json=exported)
     assert response.status_code == 200
-    assert len(response.json()["rules"]) == 105
+    assert len(response.json()["rules"]) == 106
     invalid = {"rules": [*custom, custom_rule(id="custom-one-too-many")]}
     assert (await http.put("/api/alert-rules", json=invalid)).status_code == 422
     assert (await http.put("/api/alert-rules", json={"rules": [], "ignores": []})).json() == {
         **(await http.get("/api/alert-rules")).json(), "ignores": [],
     }
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 5
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 6
 
 
 async def test_complete_rule_library_json_round_trip(client):
     http, app = client
     original = (await http.get("/api/alert-rules")).json()
-    assert len(original["rules"]) == 5
+    assert len(original["rules"]) == 6
     assert len(original["ignores"]) == 2
     bundle = {**original, "rules": [
         {key: value for key, value in rule.items() if key not in {"builtin", "version"}}
@@ -2448,11 +2448,11 @@ async def test_rule_library_api_and_historical_rescan(client):
     http, app = client
     app.state.store.append(tool_event(), {"arguments": {"command": "wget example.invalid"}})
     assert (await http.get("/api/alerts")).json()["total"] == 0
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 5
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 6
     bundle = {"schema_version": 1, "rules": [custom_rule()]}
     created = await http.post("/api/alert-rules", json=bundle)
     assert created.status_code == 200
-    assert len(created.json()["rules"]) == 6
+    assert len(created.json()["rules"]) == 7
     assert (await http.get("/api/alerts")).json()["total"] == 1
     assert (await http.post("/api/alert-rules", json=bundle)).status_code == 409
     invalid = await http.post("/api/alert-rules", json={"rules": [custom_rule(id="builtin")]})
@@ -2467,9 +2467,9 @@ async def test_rule_library_api_and_historical_rescan(client):
     updated = await http.put("/api/alert-rules/custom-network-tool", json=disabled)
     assert updated.status_code == 200
     assert (await http.get("/api/alerts")).json()["total"] == 2
-    assert len(Store(app.state.store.home).alert_rules()["rules"]) == 6
+    assert len(Store(app.state.store.home).alert_rules()["rules"]) == 7
     assert (await http.delete("/api/alert-rules/custom-network-tool")).status_code == 200
-    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 5
+    assert len((await http.get("/api/alert-rules")).json()["rules"]) == 6
     assert (await http.delete("/api/alert-rules/download-and-execute")).status_code == 404
     assert (await http.get("/api/alerts")).json()["total"] == 2
 
@@ -4394,7 +4394,8 @@ def test_download_rule_metadata_and_upload_version():
     from sitrails.threats import BUILTIN_RULES
 
     rules = {rule["id"]: rule for rule in BUILTIN_RULES}
-    assert len(rules) == 5
+    assert len(rules) == 6
+    assert rules["staged-sensitive-upload"]["version"] == 1
     assert rules["download-and-execute"]["version"] == 3
     assert "recorded download followed by" in rules["download-and-execute"]["description"]
     assert rules["potential-exfiltration"]["version"] == 2
@@ -4739,7 +4740,7 @@ def test_near_limit_rules_export_import_browser(settings, request):
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
                 page.goto(base + "/#alerts")
-                expect(page.locator("#rules-list .rule-item")).to_have_count(105)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(106)
                 with page.expect_download() as downloaded:
                     page.locator("#rules-export").click()
                 exported = downloaded.value.path()
@@ -4759,7 +4760,7 @@ def test_near_limit_rules_export_import_browser(settings, request):
                     page.locator("#rule-import-confirm").click()
                 assert imported.value.status == 200
                 expect(page.locator("#rule-import-dialog")).not_to_be_visible()
-                expect(page.locator("#rules-list .rule-item")).to_have_count(105)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(106)
                 assert store.alert_rules() == original
             finally:
                 browser.close()
@@ -4786,7 +4787,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.on("pageerror", lambda failure: failures.append(str(failure)))
                 page.goto(base)
                 page.locator("#nav-alerts").click()
-                expect(page.locator("#rules-list .rule-item")).to_have_count(5)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
                 expect(page.locator("#rules-export")).to_be_enabled()
                 page.get_by_role("button", name="New rule", exact=True).click()
                 page.locator("#rule-id").fill("custom-download")
@@ -4798,7 +4799,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 page.get_by_role("button", name="Remove condition").last.click()
                 page.locator("#rule-save").click()
                 expect(page.locator("#rule-editor-dialog")).not_to_be_visible()
-                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(7)
                 expect(page.locator(".alert-item")).to_contain_text("Review downloads")
                 custom = page.locator('[data-rule-id="custom-download"]')
                 custom.get_by_role("button", name="Edit Review downloads", exact=True).click()
@@ -4814,7 +4815,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                         page.get_by_role("button", name="Export all rules and ignores").click()
                 exported = json.loads(downloaded.value.path().read_text())
                 assert exported["schema_version"] == 1
-                assert len(exported["rules"]) == 6
+                assert len(exported["rules"]) == 7
                 assert len(exported["ignores"]) == 2
                 assert exported["rules"][-1]["id"] == "custom-download"
                 assert all("builtin" not in rule for rule in exported["rules"])
@@ -4835,9 +4836,9 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                     "buffer": json.dumps(imported).encode(),
                 })
                 expect(page.locator("#rule-import-preview")).to_contain_text("custom-imported")
-                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
-                page.locator("#rule-import-confirm").click()
                 expect(page.locator("#rules-list .rule-item")).to_have_count(7)
+                page.locator("#rule-import-confirm").click()
+                expect(page.locator("#rules-list .rule-item")).to_have_count(8)
                 expect(page.locator("#rules-list img")).to_have_count(0)
                 builtin = page.locator('[data-rule-id="sensitive-file-access"]')
                 expect(builtin).to_contain_text("Adjusted built-in path rule")
@@ -4864,7 +4865,7 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 expect(builtin).to_contain_text("Enabled")
                 custom.get_by_role("button", name="Delete Review network downloads").click()
                 page.locator("#rule-delete-confirm").click()
-                expect(page.locator("#rules-list .rule-item")).to_have_count(6)
+                expect(page.locator("#rules-list .rule-item")).to_have_count(7)
                 expect(page.locator(".alert-item").first).to_be_visible()
                 page.screenshot(path=str(tmp_path / "rules-desktop.png"), full_page=True)
                 page.set_viewport_size({"width": 390, "height": 844})

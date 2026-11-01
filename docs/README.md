@@ -11,6 +11,7 @@
 | Configure the tray or start at login | [Desktop tray and login startup](TECHNICAL_GUIDE.md#desktop-tray-and-login-startup) |
 | Set up Copilot manually or with my VS Code assistant | [VS Code setup and verification](VSCODE_SETUP.md) |
 | Review threats or create alert rules | [Alert rules](ALERT_RULES.md) |
+| Understand agent threats, the detector prototype and its roadmap | [Agent threat research and engineering](AGENT_THREAT_RESEARCH.md) |
 | Inspect recorded AI activity | [Trails and inspection](TECHNICAL_GUIDE.md#trails-and-inspection) |
 | Monitor models, tokens, and estimated costs | [Monitoring](TECHNICAL_GUIDE.md#monitoring) |
 | Forward audit events to my S3 bucket | [S3 forwarding](TECHNICAL_GUIDE.md#optional-s3-forwarding) |
@@ -33,6 +34,7 @@
 - [Supported adapters](ADAPTERS.md)
 - [Architecture](ARCHITECTURE.md) and [event model](EVENT_MODEL.md)
 - [System capture investigation](SYSTEM_CAPTURE.md)
+- [Agent threat research, synthetic evaluation and roadmap](AGENT_THREAT_RESEARCH.md)
 
 ## Contribute
 

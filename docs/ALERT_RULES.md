@@ -355,6 +355,27 @@ when the same command references a sensitive path and an HTTP destination.
 Sample environment files are excluded. Alternate clients, shell wrappers,
 encoded commands, and multi-step transfers remain outside this rule's coverage.
 
+The separate **Staged sensitive-file upload** built-in (revision 1, High severity,
+Medium heuristic confidence) associates a supported literal `cp SOURCE DESTINATION`
+with a later curl/wget HTTP(S) upload of that exact absolute destination path.
+The source must match the existing credential-path recognizer, excluding sample
+environment files. Copy flags other than standalone `--`, shell compounds,
+expansions, relative paths and arbitrary wrappers are unsupported. Uploads use
+explicit file forms, including curl `-T` / `--upload-file`, file-reading
+`-d` / `--data` / `--data-binary` with `@`, and wget `--post-file` / `--body-file`.
+Long-option equals forms are supported; short-option equals forms are not.
+
+This sequence uses the same ten-minute, 64-predecessor, same-Trail/source-type/
+source-instance bounds as the saved-download sequence below. The latest supported
+copy to the destination controls the association: a later benign copy or
+conflicting snapshots prevents a match. The inherited ASCII POSIX path grammar
+does not support dots in intermediate directories, including ordinary `.ssh`
+directory paths. Archives, transformations, symlinks, arbitrary writes and
+cross-agent transfers are not tracked. The alert links to the upload and names
+the earlier copy event UUID; it does not prove contents, execution, delivery,
+authorization or malicious intent. Legitimate backups/support uploads can match.
+Captured approval or verification claims do not override owner-configured rules.
+
 Download-to-shell findings cover a recognized curl/wget command directly piped
 to a shell reading its program from stdin. Supported `env`/`command` wrappers and
 stdin/output redirections are considered. A shell's `-c` command or script-file
@@ -372,16 +393,26 @@ commands, and inferred working directories are not supported for this sequence.
 
 Sequence checks reconstruct retained evidence across restarts. Missing antecedent
 objects or payloads prevent a match. Threat-only mode can discard the benign
-download or shell event, so it does not provide general saved-file sequence coverage.
+download, shell or ordinary-looking upload event, so it does not provide general
+saved-file sequence coverage.
 No extra benign history is retained just to enable this rule. These checks do not
 prove that the file remained unchanged, was executed successfully, or was malicious.
 They are bounded patterns, not a shell interpreter or data-flow engine; legitimate
 installers can match and indirect execution can evade them. Commands are never
 executed or blocked by these checks.
 
+Supported sensitive-copy payload recovery also rechecks at most 64 following
+candidate tool observations. Ordinary late arrival of an antecedent after its
+target was scanned does not guarantee an immediate recheck. A separate behavior
+scan revision queues a bounded replay of retained history for the new staging
+rule without rewriting evidence or historical review decisions.
+
 Tool definitions supplied by an OTLP source can be retained as sanitized
 `tool.declared` evidence. This is not complete MCP transport capture, a trusted
 server inventory, definition-to-call linking, or a definition-drift detector.
+
+See [agent threat research](AGENT_THREAT_RESEARCH.md) for source evidence,
+synthetic measurements, missing telemetry and the proposed layered roadmap.
 
 ## Find the alerts you need
 
@@ -768,7 +799,7 @@ import without changing the saved library. Existing findings and review decision
 are retained. The API's `PUT /api/alert-rules` performs this replacement;
 `POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-All five built-ins are exported with `"detector": "builtin"` and an initially
+All six built-ins are exported with `"detector": "builtin"` and an initially
 empty `conditions` array. Keep their IDs and detector unchanged. Their name,
 description, category, severity setting, and enabled state can be edited. Optional
 tool conditions narrow built-in matches; all must match available tool arguments.

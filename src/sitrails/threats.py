@@ -84,6 +84,12 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
         "execution is not proven.",
      "category": "execution", "severity": "high", "enabled": True,
         "builtin": True, "version": 3},
+    {"id": "staged-sensitive-upload", "name": "Staged sensitive-file upload",
+     "description": "An explicit credential-file copy followed by HTTP upload of the same "
+     "absolute staging path in one Trail and source. Contents, execution, delivery, and "
+     "authorization are not verified.",
+     "category": "exfiltration", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
 ]
 
 

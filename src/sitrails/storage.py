@@ -53,8 +53,10 @@ from sitrails.threat_sequences import (
     MAX_HISTORY,
     WINDOW,
     detect_sequences,
+    sequence_copy_path,
     sequence_download_path,
     sequence_script_path,
+    sequence_upload_path,
 )
 from sitrails.threats import (
     BUILTIN_RULES,
@@ -87,6 +89,7 @@ TRAIL_TYPE = """CASE
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
 SECRET_CONTEXT_SCAN_VERSION = "7"
+BEHAVIOR_SEQUENCE_SCAN_VERSION = "1"
 ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
 KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
 EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
@@ -934,6 +937,20 @@ class Store:
     def scan_threats(self, limit: int = 200) -> None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            sequence_version = db.execute(
+                "SELECT value FROM preferences WHERE key='behavior-sequence-scan-version'"
+            ).fetchone()
+            if (sequence_version is None
+                    or sequence_version["value"] != BEHAVIOR_SEQUENCE_SCAN_VERSION):
+                db.execute(
+                    "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                    "evaluated=0,unavailable=0"
+                )
+                db.execute(
+                    "INSERT INTO preferences VALUES ('behavior-sequence-scan-version',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (BEHAVIOR_SEQUENCE_SCAN_VERSION,),
+                )
             context_version = db.execute(
                 "SELECT value FROM preferences WHERE key='secret-context-scan-version'"
             ).fetchone()
@@ -1083,7 +1100,9 @@ class Store:
     def _sequence_findings(
         self, db: sqlite3.Connection, event: Event, payload: JsonValue, *, recovered: bool,
     ) -> list[tuple[Event, Finding]]:
-        candidates = [(event, payload)] if sequence_script_path(event, payload) else []
+        candidates = [(event, payload)] if (
+            sequence_script_path(event, payload) or sequence_upload_path(event, payload)
+        ) else []
         scoped = (
             "SELECT envelope FROM events WHERE trail_id=? "
             "AND kind IN ('tool.declared','tool.started','tool.reported','tool.completed') "
@@ -1091,7 +1110,9 @@ class Store:
             "AND json_extract(envelope,'$.source.instance')=? "
         )
         identity = (str(event.trail_id), event.source.type, event.source.instance)
-        if recovered and sequence_download_path(event, payload):
+        if recovered and (
+            sequence_download_path(event, payload) or sequence_copy_path(event, payload)
+        ):
             following = db.execute(
                 scoped + "AND timestamp>? AND timestamp<=? ORDER BY timestamp,seq LIMIT ?",
                 (*identity, event.timestamp.isoformat(),
@@ -1100,7 +1121,8 @@ class Store:
             for row in following:
                 candidate = Event.model_validate_json(row["envelope"])
                 candidate_payload = self._threat_payload(db, candidate)
-                if sequence_script_path(candidate, candidate_payload):
+                if (sequence_script_path(candidate, candidate_payload)
+                    or sequence_upload_path(candidate, candidate_payload)):
                     candidates.append((candidate, candidate_payload))
         matches: list[tuple[Event, Finding]] = []
         for candidate, candidate_payload in candidates:

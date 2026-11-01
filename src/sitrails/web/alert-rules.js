@@ -351,7 +351,7 @@ export function createRuleManager({api, node, onChanged}) {
     try {
       if (file.size > 1048576) throw new Error("Rule imports are limited to 1 MiB.");
       const bundle = JSON.parse(await file.text());
-      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 105 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100))) throw new Error("Expected a version 1 bundle with up to 100 custom rules, 5 built-ins, and 100 ignore entries.");
+      if (bundle.schema_version !== 1 || !Array.isArray(bundle.rules) || bundle.rules.length > 106 || (bundle.ignores !== undefined && (!Array.isArray(bundle.ignores) || bundle.ignores.length > 100))) throw new Error("Expected a version 1 bundle with up to 100 custom rules, 6 built-ins, and 100 ignore entries.");
       $("rule-import-preview").append(node("p", `${bundle.rules.length} rules ready for validation`));
       for (const rule of bundle.rules) $("rule-import-preview").append(node("p", `${rule.name || "Unnamed"} / ${rule.id || "Missing ID"}`));
       for (const entry of bundle.ignores || []) $("rule-import-preview").append(node("p", `Ignore: ${entry.name || "Unnamed"} / ${entry.rule_id || "Missing rule"}`));
