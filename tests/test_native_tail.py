@@ -39,6 +39,70 @@ def drain(capture):
     pytest.fail("Native bounded ingestion did not finish")
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_native_unchanged_scan_uses_one_connection_per_file(settings, native, monkeypatch, suffix):
+    for _ in range(2):
+        path = native / f"{uuid4()}{suffix}"
+        if suffix == ".jsonl":
+            write_log(path, [{"kind": 0, "v": native_document()}])
+        else:
+            path.write_text(json.dumps(native_document()))
+    glass = AgentGlass(True, settings.max_body_bytes)
+    capture = recorder(settings, native, glass=glass)
+    drain(capture)
+    imported = capture.state.imported_events
+    original_connect = sqlite3.connect
+    connections = []
+
+    def connect(*args, **kwargs):
+        connections.append(args[0])
+        return original_connect(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", connect)
+        capture.scan()
+    assert not capture.state.errors
+    assert capture.state.imported_events == imported
+    assert capture.coverage_gaps == 0
+    assert len(connections) <= 2
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_native_deleted_source_releases_working_memory(settings, native, retain):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    glass = AgentGlass(True, settings.max_body_bytes)
+    capture = CopilotCollector(
+        native, store, True, settings.max_body_bytes, on_session_update=glass.sync_copilot,
+    )
+    path = native / f"{uuid4()}.jsonl"
+    write_log(path, [{"kind": 0, "v": native_document()}])
+    drain(capture)
+    tailer = capture._native_tailer
+    assert tailer is not None
+    assert path in tailer._hydrated
+    with path.open("a") as handle:
+        handle.write('{"kind":1,"k":["requests",0,"message","text"],"v":"pending')
+    capture.scan()
+    assert path in tailer.streams
+    evidence = store.trails()
+    path.unlink()
+    capture.scan()
+    assert not capture.state.errors
+    assert path not in tailer.streams
+    assert path not in tailer._hydrated
+    assert path not in tailer._active
+    assert store.trails() == evidence
+    with tailer.store.connection() as db:
+        for table in ("source_cursors", "native_requests"):
+            count = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            assert count > 0 if retain else count == 0
+    write_log(path, [{"kind": 0, "v": native_document()}])
+    drain(capture)
+    assert not capture.state.errors
+    assert path in tailer._hydrated
+
+
 def test_native_threat_only_keeps_routine_working_state_off_disk(settings, native):
     store = Store(settings.home)
     store.save_preferences({"audit_trails_enabled": False})

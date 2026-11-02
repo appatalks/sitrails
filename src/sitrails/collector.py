@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import UUID
 
@@ -58,18 +59,20 @@ def discover_directories(roots: list[Path] | None = None) -> list[Path]:
         if not root.is_dir():
             continue
         children = []
-        for directory in root.iterdir():
-            children.append(directory)
-            if len(children) > MAX_DISCOVERY_ENTRIES:
-                raise ValueError("Discovery root exceeds the 10000-entry limit")
-        for directory in sorted(children):
-            if directory.is_symlink() or not directory.is_dir():
+        with os.scandir(root) as entries:
+            for entry in entries:
+                children.append(entry)
+                if len(children) > MAX_DISCOVERY_ENTRIES:
+                    raise ValueError("Discovery root exceeds the 10000-entry limit")
+        for directory in sorted(children, key=lambda entry: entry.name):
+            if directory.is_symlink() or not directory.is_dir(follow_symlinks=False):
                 continue
-            candidate = directory / "chatSessions"
+            source = Path(directory.path)
+            candidate = source / "chatSessions"
             if candidate.is_dir() and not candidate.is_symlink():
                 result.append(candidate)
-            elif (directory / "events.jsonl").is_file():
-                result.append(directory)
+            elif (source / "events.jsonl").is_file():
+                result.append(source)
             if len(result) > MAX_FILES:
                 raise ValueError("Too many session directories; select a source manually")
     return result
@@ -107,7 +110,7 @@ class CopilotCollector:
         self._tailer = SDKJSONLTailer(store, self.adapter) if self.sdk_mode else None
         self._native_tailer = NativeTailer(store, self.adapter) if not self.sdk_mode else None
 
-    def scan(self) -> None:
+    def scan(self, *, checkpoint_db: sqlite3.Connection | None = None) -> None:
         try:
             if self.directory.is_symlink() or not self.directory.is_dir():
                 raise CaptureFormatError("Selected source directory is missing or symlinked")
@@ -134,7 +137,9 @@ class CopilotCollector:
                 for path in paths:
                     if (
                         path.stat().st_mtime >= self.since or path in self._signatures
-                        or self.store.source_checkpoint(checkpoint_key(path)) is not None
+                        or self.store.source_checkpoint(
+                            checkpoint_key(path), db=checkpoint_db,
+                        ) is not None
                     ):
                         eligible.append(path)
                 paths = eligible
@@ -149,6 +154,8 @@ class CopilotCollector:
                 self._coverage_gaps.pop(vanished, None)
                 self._partials.discard(vanished)
                 self._backlogs.discard(vanished)
+                if self._native_tailer is not None:
+                    self._native_tailer.forget(vanished)
             for path in sorted(paths):
                 try:
                     info = path.stat()
@@ -302,30 +309,38 @@ class AutomaticCopilotCollector:
         self.directories_found = len(directories)
         for vanished in set(self.collectors) - directories:
             self.collectors.pop(vanished)
-        for directory in sorted(directories):
-            try:
-                if directory not in self.collectors:
-                    source = directory.resolve()
-                    home = self.store.home.resolve()
-                    if home == source or home.is_relative_to(source) or source.is_relative_to(home):
-                        raise ValueError("Recorder storage overlaps a discovered source")
-                    self.collectors[directory] = CopilotCollector(
-                        directory,
-                        self.store,
-                        self.capture_content,
-                        self.max_body_bytes,
-                        self.since,
-                        self.on_session_update,
-                        self.capture_reasoning,
-                    )
-                collector = self.collectors[directory]
-                before = collector.state.imported_events
-                collector.scan()
-                self.state.imported_events += collector.state.imported_events - before
-                errors.extend(collector.state.errors)
-            except (OSError, ValueError) as exc:
-                errors.append(f"Unable to watch a discovered source ({type(exc).__name__})")
-                logger.warning("Copilot source discovery failed (%s)", type(exc).__name__)
+        try:
+            with (self.store.connection() if directories else nullcontext()) as checkpoint_db:
+                for directory in sorted(directories):
+                    try:
+                        if directory not in self.collectors:
+                            source = directory.resolve()
+                            home = self.store.home.resolve()
+                            if (
+                                home == source or home.is_relative_to(source)
+                                or source.is_relative_to(home)
+                            ):
+                                raise ValueError("Recorder storage overlaps a discovered source")
+                            self.collectors[directory] = CopilotCollector(
+                                directory,
+                                self.store,
+                                self.capture_content,
+                                self.max_body_bytes,
+                                self.since,
+                                self.on_session_update,
+                                self.capture_reasoning,
+                            )
+                        collector = self.collectors[directory]
+                        before = collector.state.imported_events
+                        collector.scan(checkpoint_db=checkpoint_db)
+                        self.state.imported_events += collector.state.imported_events - before
+                        errors.extend(collector.state.errors)
+                    except (OSError, ValueError) as exc:
+                        errors.append(f"Unable to watch a discovered source ({type(exc).__name__})")
+                        logger.warning("Copilot source discovery failed (%s)", type(exc).__name__)
+        except (OSError, sqlite3.Error) as exc:
+            errors.append(f"Unable to read Copilot checkpoints ({type(exc).__name__})")
+            logger.warning("Copilot checkpoint discovery failed (%s)", type(exc).__name__)
         self.state.files = sum(c.state.files for c in self.collectors.values())
         self.state.partial_files = sum(c.state.partial_files for c in self.collectors.values())
         self.state.backlog_files = sum(c.state.backlog_files for c in self.collectors.values())

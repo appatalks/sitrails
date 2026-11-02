@@ -128,6 +128,12 @@ Discovery repeats during polling, so new workspaces/sessions are picked up
 without restarting. The explicit-directory override preserves deliberate
 history import and nonstandard installations. Nothing discovers arbitrary
 network traffic, processes, unsupported agents, or provider credentials.
+Root enumeration reuses directory-entry type metadata while retaining entry
+limits and symlink checks. Archive eligibility shares one scan-scoped SQLite
+connection rather than reopening the database per file; checkpoint decisions
+remain fresh on every scan, including checkpoints added for unchanged archives.
+Empty discovery scans do not open a checkpoint connection. The polling cadence
+and five-minute startup cutoff are unchanged.
 
 Polling runs in a worker thread, serialized with manual rescans. Per-file errors
 do not discard healthy files; health is visibly degraded until repaired.
@@ -136,6 +142,11 @@ reported without content-bearing exception messages. Deleted sources do not
 delete imported evidence. Shutdown stops polling and waits for in-flight
 storage work; imported active sessions are not falsely marked interrupted
 by proxy recovery.
+
+Unchanged native-file scans share one checkpoint/coverage read while retaining
+file identity and content-anchor checks. Disappearing files release transient
+parsers and preview bookkeeping, plus reusable rows in memory-only native working
+state; durable checkpoints and recorded evidence are preserved.
 
 EVA uses a read-only connection with query-only mode, snapshot reads, row/body
 bounds, a progress deadline, and `data_version` for commits with unchanged file
@@ -155,7 +166,9 @@ Objects contain canonical UTF-8 JSON addressed by SHA-256 of the stored bytes,
 redacted by default but potentially unredacted after an explicit local opt-out.
 Readback verifies the digest. This detects accidental corruption, not
 malicious database rewriting; no signed ledger or tamper-proof claim is made.
-Missing payloads do not erase event metadata.
+Existing verified objects are reused without another temporary write or disk
+sync. New objects retain the atomic write-and-sync path. Missing payloads do not
+erase event metadata.
 
 Failure to persist a request blocks forwarding with 503. A terminal persistence
 failure cannot change already-sent HTTP bytes: it latches a degraded recording
@@ -218,6 +231,8 @@ backlog is disclosed rather than silently truncated. Findings and the cursor
 commit together, with deterministic event/rule/version identities. A new rule
 version of a built-in requires an explicit rescan/migration strategy; changing
 the version constant alone does not replay already checked evidence.
+Caught-up scans use a read-only event/version check, avoiding write transactions
+and rule loading until new events or a supported version replay require work.
 
 The first rule set inspects bounded structured tool arguments from proxy,
 SDK, native-session, and OTLP evidence. It does not classify ordinary prompts,

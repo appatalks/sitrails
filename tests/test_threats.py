@@ -54,6 +54,50 @@ def ignore_rule(**changes):
     }
 
 
+@pytest.mark.parametrize("retain", [True, False])
+def test_idle_threat_scan_is_read_only_and_resumes_for_new_events(tmp_path, monkeypatch, retain):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": retain})
+    store.append(tool_event("user.message"), {"content": "Routine synthetic activity"})
+    store.scan_threats()
+    statements = []
+    original_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        database = original_connect(*args, **kwargs)
+        database.set_trace_callback(statements.append)
+        return database
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", connect)
+        store.scan_threats()
+        store.scan_threats()
+    assert statements
+    assert not any(statement.lstrip().upper().startswith(
+        ("BEGIN", "INSERT", "UPDATE", "DELETE"),
+    ) for statement in statements)
+    assert not any("key='alert-rules'" in statement for statement in statements)
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticIdleResume123456789"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+@pytest.mark.parametrize("key", ["secret-context-scan-version", "behavior-sequence-scan-version"])
+def test_idle_threat_scan_still_applies_version_replays(tmp_path, key):
+    store = Store(tmp_path / "data")
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticIdleReplay123456789"})
+    store.scan_threats()
+    with store.connection() as db:
+        version = db.execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()[0]
+        db.execute("UPDATE preferences SET value='0' WHERE key=?", (key,))
+    store.scan_threats()
+    with store.connection() as db:
+        current = db.execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()[0]
+        assert current == version
+        assert db.execute("SELECT checked FROM threat_scan").fetchone()[0] == 1
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
 def test_reset_threat_alerts_preserves_evidence_rules_and_scan_cursor(tmp_path):
     store = Store(tmp_path / "data")
     store.save_preferences({"experimental_secret_detection_enabled": True})
