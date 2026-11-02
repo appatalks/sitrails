@@ -728,6 +728,19 @@ class NativeTailer:
         )
         return result
 
+    def _source_state(self, source: str) -> tuple[dict[str, JsonValue] | None, int]:
+        with self.store.connection() as db:
+            row = db.execute(
+                "SELECT checkpoint FROM source_cursors WHERE source=?", (source,),
+            ).fetchone()
+            saved = object_value(parse_json(row[0])) if row is not None else None
+            gaps = db.execute(
+                "SELECT count(*) FROM native_requests WHERE source=? "
+                "AND generation='state' AND json_extract(summary,'$.oversized')=1",
+                (source,),
+            ).fetchone()[0] if saved is not None else 0
+        return saved, gaps
+
     def scan(self, path: Path) -> tuple[TrailImport | None, bool]:
         if isinstance(self.store, Store) and (
             not self.store.audit_trails_enabled or self.store.audit_resume_after is not None
@@ -741,28 +754,25 @@ class NativeTailer:
         result = None
         partial = False
         try:
+            source = checkpoint_key(path)
+            saved, self.gaps = self._source_state(source)
             for _ in range(MAX_RECORDS):
-                before = self.store.source_checkpoint(checkpoint_key(path))
-                batch, partial = self._scan(path, MAX_BATCH_BYTES - total)
+                before = (
+                    canonical(saved) if saved is not None and "pending" in saved else None
+                )
+                batch, partial = self._scan(path, MAX_BATCH_BYTES - total, saved)
                 total += self.bytes_read
                 if batch is not None:
                     result = batch
-                after = self.store.source_checkpoint(checkpoint_key(path))
+                if self.bytes_read or before is not None:
+                    saved, self.gaps = self._source_state(source)
                 if (
                     partial or not self.backlog or total >= MAX_BATCH_BYTES
                     or time.monotonic() >= deadline
-                    or before == after and self.bytes_read == 0
+                    or self.bytes_read == 0 and (before is None or before == canonical(saved))
                 ):
                     break
             self.bytes_read = total
-            saved = self.store.source_checkpoint(checkpoint_key(path))
-            if saved is not None:
-                with self.store.connection() as db:
-                    self.gaps = db.execute(
-                        "SELECT count(*) FROM native_requests WHERE source=? "
-                        "AND generation='state' AND json_extract(summary,'$.oversized')=1",
-                        (checkpoint_key(path),),
-                    ).fetchone()[0]
             if saved is not None and (result is not None or path not in self._hydrated):
                 live = self._live(path, saved)
                 if live is not None:
@@ -774,6 +784,16 @@ class NativeTailer:
 
     def acknowledge_update(self, path: Path) -> None:
         self._hydrated.add(path)
+
+    def forget(self, path: Path) -> None:
+        self.streams.pop(path, None)
+        self._hydrated.discard(path)
+        self._active.pop(path, None)
+        if isinstance(self.store, _EphemeralNativeState):
+            source = checkpoint_key(path)
+            with self.store.connection() as db:
+                db.execute("DELETE FROM native_requests WHERE source=?", (source,))
+                db.execute("DELETE FROM source_cursors WHERE source=?", (source,))
 
     def _live(self, path: Path, checkpoint: dict[str, JsonValue]) -> TrailImport | None:
         source = checkpoint_key(path)
@@ -824,12 +844,13 @@ class NativeTailer:
         self._active[path] = active
         return replace(last, events=events, relationships=relationships, truncated=truncated)
 
-    def _scan(self, path: Path, allowance: int) -> tuple[TrailImport | None, bool]:
+    def _scan(
+        self, path: Path, allowance: int, saved: dict[str, JsonValue] | None,
+    ) -> tuple[TrailImport | None, bool]:
         self.bytes_read = 0
         if path.is_symlink():
             raise CaptureFormatError("Symlinked session files are not collected")
         source = checkpoint_key(path)
-        saved = self.store.source_checkpoint(source)
         if saved is not None and "pending" in saved:
             return self._normalize(source, saved), False
         info = path.stat()

@@ -365,6 +365,12 @@ class ObjectStore:
         path = self.path / digest
         if path.is_symlink():
             raise OSError("Symlinked objects are not permitted")
+        try:
+            self.get(digest)
+        except FileNotFoundError:
+            pass
+        else:
+            return digest
         fd, name = tempfile.mkstemp(dir=self.path, prefix=".write-")
         temporary = Path(name)
         try:
@@ -937,6 +943,17 @@ class Store:
 
     def scan_threats(self, limit: int = 200) -> None:
         with self.connection() as db:
+            state = db.execute(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE seq>threat_scan.last_seq),"
+                "(SELECT value FROM preferences WHERE key='behavior-sequence-scan-version'),"
+                "(SELECT value FROM preferences WHERE key='secret-context-scan-version') "
+                "FROM threat_scan WHERE id=1"
+            ).fetchone()
+            if (
+                not state[0] and state[1] == BEHAVIOR_SEQUENCE_SCAN_VERSION
+                and state[2] == SECRET_CONTEXT_SCAN_VERSION
+            ):
+                return
             db.execute("BEGIN IMMEDIATE")
             sequence_version = db.execute(
                 "SELECT value FROM preferences WHERE key='behavior-sequence-scan-version'"

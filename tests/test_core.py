@@ -1473,6 +1473,9 @@ def test_object_integrity_traversal_and_missing_payload(settings):
     path.write_text('{"modified":true}')
     with pytest.raises(ValueError, match="integrity"):
         store.objects.get(saved.payload_ref)
+    with pytest.raises(ValueError, match="integrity"):
+        store.objects.put({"safe": "evidence"})
+    assert path.read_text() == '{"modified":true}'
     with pytest.raises(ValueError):
         store.objects.get("../sitrails.db")
     assert store.export(saved.trail_id)["unavailable_payloads"] == [saved.payload_ref]
@@ -1503,6 +1506,27 @@ def test_symlinks_and_lock(settings, tmp_path):
     store.release()
     other.acquire()
     other.release()
+
+
+def test_object_deduplication_syncs_only_new_payloads(settings, monkeypatch):
+    store = Store(settings.home)
+    original_fsync = os.fsync
+    syncs = []
+
+    def fsync(descriptor):
+        syncs.append(descriptor)
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    refs = [store.objects.put({"safe": "same payload"}) for _ in range(4)]
+    assert len(set(refs)) == 1
+    assert len(syncs) == 1
+    other = store.objects.put({"safe": "different payload"})
+    assert other != refs[0]
+    assert len(syncs) == 2
+    assert store.objects.get(refs[0]) == {"safe": "same payload"}
+    assert store.objects.get(other) == {"safe": "different payload"}
+    assert not list(store.objects.path.glob(".write-*"))
 
 
 def test_concurrent_object_deduplication(settings):

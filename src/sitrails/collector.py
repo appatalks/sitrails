@@ -149,6 +149,8 @@ class CopilotCollector:
                 self._coverage_gaps.pop(vanished, None)
                 self._partials.discard(vanished)
                 self._backlogs.discard(vanished)
+                if self._native_tailer is not None:
+                    self._native_tailer.forget(vanished)
             for path in sorted(paths):
                 try:
                     info = path.stat()
