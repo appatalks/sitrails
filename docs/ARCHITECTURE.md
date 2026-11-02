@@ -128,6 +128,12 @@ Discovery repeats during polling, so new workspaces/sessions are picked up
 without restarting. The explicit-directory override preserves deliberate
 history import and nonstandard installations. Nothing discovers arbitrary
 network traffic, processes, unsupported agents, or provider credentials.
+Root enumeration reuses directory-entry type metadata while retaining entry
+limits and symlink checks. Archive eligibility shares one scan-scoped SQLite
+connection rather than reopening the database per file; checkpoint decisions
+remain fresh on every scan, including checkpoints added for unchanged archives.
+Empty discovery scans do not open a checkpoint connection. The polling cadence
+and five-minute startup cutoff are unchanged.
 
 Polling runs in a worker thread, serialized with manual rescans. Per-file errors
 do not discard healthy files; health is visibly degraded until repaired.

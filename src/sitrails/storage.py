@@ -1642,11 +1642,15 @@ class Store:
             ).fetchall()
         return [(row["seq"], Event.model_validate_json(row["envelope"])) for row in rows]
 
-    def source_checkpoint(self, source: str) -> dict[str, JsonValue] | None:
-        with self.connection() as db:
-            row = db.execute(
-                "SELECT checkpoint FROM source_cursors WHERE source=?", (source,)
-            ).fetchone()
+    def source_checkpoint(
+        self, source: str, *, db: sqlite3.Connection | None = None,
+    ) -> dict[str, JsonValue] | None:
+        if db is None:
+            with self.connection() as connection:
+                return self.source_checkpoint(source, db=connection)
+        row = db.execute(
+            "SELECT checkpoint FROM source_cursors WHERE source=?", (source,)
+        ).fetchone()
         if row is None:
             return None
         value = parse_json(row[0])

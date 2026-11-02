@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -11,7 +13,7 @@ import pytest
 from test_copilot import native_document, sdk_records, write_log
 
 from sitrails.app import create_app
-from sitrails.collector import AutomaticCopilotCollector, discover_directories
+from sitrails.collector import AutomaticCopilotCollector, CopilotCollector, discover_directories
 from sitrails.config import Settings
 from sitrails.storage import Store
 
@@ -31,6 +33,130 @@ def sdk_directory(home, name):
     source.mkdir(parents=True)
     write_log(source / "events.jsonl", sdk_records())
     return source
+
+
+def test_discovery_reuses_directory_entry_metadata(discovery_home, monkeypatch):
+    root = discovery_home / "stores"
+    expected = []
+    for index in range(12):
+        candidate = root / f"workspace-{index}" / "chatSessions"
+        candidate.mkdir(parents=True)
+        expected.append(candidate)
+    original_stat = os.stat
+    original_lstat = os.lstat
+    child_stats = []
+
+    def stat(path, *args, **kwargs):
+        if Path(path).parent == root:
+            child_stats.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    def lstat(path, *args, **kwargs):
+        if Path(path).parent == root:
+            child_stats.append(path)
+        return original_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "stat", stat)
+        scoped.setattr(os, "lstat", lstat)
+        result = discover_directories([root])
+    assert result == sorted(expected)
+    assert not child_stats
+
+
+def test_discovery_entry_limit_counts_unsupported_files(discovery_home, monkeypatch):
+    root = discovery_home / "stores"
+    root.mkdir()
+    for index in range(3):
+        (root / f"unrelated-{index}").touch()
+    monkeypatch.setattr("sitrails.collector.MAX_DISCOVERY_ENTRIES", 2)
+    with pytest.raises(ValueError, match="entry limit"):
+        discover_directories([root])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Symlinks require Windows privileges")
+def test_discovery_still_rejects_symlinked_roots_and_children(discovery_home):
+    root = discovery_home / "stores"
+    root.mkdir()
+    external = discovery_home / "external"
+    (external / "chatSessions").mkdir(parents=True)
+    (root / "linked").symlink_to(external, target_is_directory=True)
+    assert discover_directories([root]) == []
+    linked_root = discovery_home / "linked-stores"
+    linked_root.symlink_to(root, target_is_directory=True)
+    with pytest.raises(ValueError, match="Symlinked"):
+        discover_directories([linked_root])
+
+
+def test_archived_discovery_shares_checkpoint_connection(settings, discovery_home, monkeypatch):
+    old = time.time() - 600
+    for index in range(12):
+        source = sdk_directory(discovery_home, f"archive-{index}")
+        os.utime(source / "events.jsonl", (old, old))
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    original_connect = sqlite3.connect
+    connections = []
+
+    def connect(*args, **kwargs):
+        connections.append(args[0])
+        return original_connect(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", connect)
+        collector.scan()
+        collector.scan()
+    assert not collector.state.errors
+    assert collector.state.files == 0
+    assert collector.directories_found == 12
+    assert collector.store.trails()["total"] == 0
+    assert len(connections) <= 2
+
+
+def test_empty_discovery_does_not_open_checkpoint_database(settings, discovery_home, monkeypatch):
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", lambda *args, **kwargs: pytest.fail("Unneeded database"))
+        collector.scan()
+    assert collector.state.status == "searching"
+    assert collector.directories_found == 0
+
+
+def test_archive_eligibility_observes_new_checkpoints(settings, discovery_home):
+    source = sdk_directory(discovery_home, "archive-with-new-checkpoint")
+    path = source / "events.jsonl"
+    old = time.time() - 600
+    os.utime(path, (old, old))
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+    collector.scan()
+    assert collector.state.files == 0
+    explicit = CopilotCollector(source, collector.store, False, settings.max_body_bytes)
+    explicit.scan()
+    assert not explicit.state.errors
+    assert path.stat().st_mtime == old
+    collector.scan()
+    assert not collector.state.errors
+    assert collector.state.files == 1
+    assert collector.store.trails()["total"] == 1
+
+
+def test_shared_checkpoint_connection_failure_is_masked_and_recovers(
+    settings, discovery_home, monkeypatch,
+):
+    sdk_directory(discovery_home, "healthy-sdk")
+    collector = AutomaticCopilotCollector(Store(settings.home), False, settings.max_body_bytes)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic-private-database-location")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", unavailable)
+        collector.scan()
+    assert collector.state.status == "degraded"
+    assert "OperationalError" in json.dumps(collector.disclosure())
+    assert "synthetic-private-database-location" not in json.dumps(collector.disclosure())
+    collector.scan()
+    assert collector.state.status == "watching"
+    assert collector.store.trails()["total"] == 1
 
 
 async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(
