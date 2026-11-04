@@ -11,6 +11,16 @@ App artwork is generated from the road-to-skyline bitmap design with
 PNG, multi-resolution Windows ICO, and macOS ICNS assets together. Reinstall the
 app launcher to apply updated artwork to native shortcuts.
 
+The whitepaper PDF is generated from `docs/assets/sitrails-whitepaper.html`.
+After updating the print source, regenerate it with Chrome from the repository
+root and inspect the resulting pages:
+
+```sh
+google-chrome --headless --disable-gpu --no-pdf-header-footer \
+	--print-to-pdf="$PWD/docs/Sitrails-Whitepaper.pdf" \
+	"file://$PWD/docs/assets/sitrails-whitepaper.html"
+```
+
 For backend reload during development:
 
 ```sh

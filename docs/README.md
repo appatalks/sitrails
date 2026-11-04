@@ -7,6 +7,7 @@
 | I want to... | Read |
 | --- | --- |
 | Understand the benefits, fit, and visibility gaps | [Benefits and coverage gaps](BENEFITS_AND_GAPS.md) |
+| Evaluate the evidence and security design | [Technical whitepaper (PDF)](Sitrails-Whitepaper.pdf) |
 | Install Sitrails and connect one or multiple AI harnesses | [Cross-platform setup and capture](SETUP.md) |
 | Configure the tray or start at login | [Desktop tray and login startup](TECHNICAL_GUIDE.md#desktop-tray-and-login-startup) |
 | Set up Copilot manually or with my VS Code assistant | [VS Code setup and verification](VSCODE_SETUP.md) |
@@ -28,6 +29,7 @@
 
 ## Technical Reference
 
+- [Technical whitepaper (PDF)](Sitrails-Whitepaper.pdf) and [print source](assets/sitrails-whitepaper.html)
 - [Complete setup and usage guide](TECHNICAL_GUIDE.md)
 - [CLI and API reference](TECHNICAL_GUIDE.md#command-line-and-api-reference)
 - [Configuration](TECHNICAL_GUIDE.md#configuration-and-privacy)

@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sitrails | Local-First Evidence and Threat Detection for AI Workflows</title>
+<meta name="author" content="Sitrails">
+<meta name="description" content="A technical whitepaper for security researchers and power users.">
+<style>
+@page {
+  size: A4;
+  margin: 20mm 20mm 22mm;
+  @top-left { content: "SITRAILS  /  TECHNICAL WHITEPAPER"; font: 700 8px "DejaVu Sans", sans-serif; color: #647779; }
+  @top-right { content: "VERSION 0.8.1"; font: 700 8px "DejaVu Sans", sans-serif; color: #647779; }
+  @bottom-left { content: "LOCAL-FIRST EVIDENCE FOR AI WORKFLOWS"; font: 8px "DejaVu Sans", sans-serif; color: #647779; }
+  @bottom-right { content: counter(page); font: 700 9px "DejaVu Sans", sans-serif; color: #185e61; }
+}
+@page :first {
+  @top-left { content: none; }
+  @top-right { content: none; }
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+* { box-sizing: border-box; }
+html { color: #202b2c; font-family: "Bitstream Charter", Georgia, serif; font-size: 11pt; }
+body { margin: 0; line-height: 1.52; }
+.cover { height: 254mm; break-after: page; position: relative; display: flex; flex-direction: column; }
+.cover-brand { display: flex; align-items: center; gap: 12px; color: #123f42; font: 800 17pt "DejaVu Sans", sans-serif; }
+.brand-mark { width: 14mm; height: 7mm; border-top: 4px solid #ed8b52; border-bottom: 4px solid #1b6c70; transform: skewX(-26deg); }
+.cover-topline { margin-top: 31mm; border-top: 2px solid #1b6c70; padding-top: 6mm; color: #1b6c70; font: 700 8pt "DejaVu Sans", sans-serif; text-transform: uppercase; }
+.cover h1 { margin: 10mm 0 7mm; max-width: 154mm; font: 700 33pt/1.12 "DejaVu Sans", sans-serif; color: #163d40; }
+.cover h1 span { color: #d97742; }
+.cover-subtitle { max-width: 135mm; margin: 0; color: #485e5f; font: 14pt/1.45 "Bitstream Charter", Georgia, serif; }
+.cover-bottom { margin-top: auto; padding-top: 6mm; border-top: 1px solid #bdcecc; display: flex; justify-content: space-between; gap: 10mm; font: 9pt/1.6 "DejaVu Sans", sans-serif; color: #526465; }
+.cover-bottom strong { display: block; color: #163d40; font-size: 8pt; text-transform: uppercase; }
+main { counter-reset: section; }
+h2, h3 { font-family: "DejaVu Sans", sans-serif; color: #173f42; break-after: avoid; }
+h2 { font-size: 16pt; line-height: 1.2; margin: 9mm 0 3mm; padding-bottom: 2mm; border-bottom: 1px solid #b9d1cf; }
+h2:first-child { margin-top: 0; }
+h3 { font-size: 11pt; margin: 6mm 0 2mm; }
+p { margin: 0 0 3.2mm; orphans: 3; widows: 3; }
+a { color: #12636a; text-decoration: underline; text-decoration-color: #9dc5c1; overflow-wrap: anywhere; }
+strong { color: #203d3e; }
+table { width: 100%; border-collapse: collapse; margin: 4mm 0 5mm; font: 9.2pt/1.45 "DejaVu Sans", sans-serif; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th { background: #e8f1ef; text-align: left; color: #153f42; font-size: 8pt; }
+th, td { padding: 2.4mm 2mm; border-bottom: 1px solid #d5e0dd; vertical-align: top; }
+th:first-child, td:first-child { width: 23%; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eef4f2; border-left: 3px solid #1b6c70; padding: 4mm; font: 8.5pt/1.5 "DejaVu Sans Mono", monospace; break-inside: avoid; }
+code { font: 0.9em "DejaVu Sans Mono", monospace; }
+ol, ul { padding-left: 6mm; margin: 2mm 0 5mm; }
+li { margin-bottom: 2mm; break-inside: avoid; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <div class="cover-brand"><span class="brand-mark"></span> SITRAILS</div>
+  <div class="cover-topline">Technical whitepaper</div>
+  <h1>Local-first evidence <span>&amp;</span> threat detection for AI workflows</h1>
+  <p class="cover-subtitle">A practical guide to understanding what your AI tools report, and what the evidence can really tell you.</p>
+  <div class="cover-bottom">
+    <div><strong>Prepared for</strong>Security researchers<br>and power users</div>
+    <div><strong>Publication</strong>Version 0.8.1<br>3 November 2026</div>
+    <div><strong>Scope</strong>Capture, detection<br>and trust boundaries</div>
+  </div>
+</section>
+<main>
+<h2>Why We Made Sitrails</h2>
+<p>Imagine asking an AI assistant to help with a project. It reads your request,
+suggests changes, and may ask tools to run commands or work with files. Later,
+you notice something unexpected and wonder: what was the assistant given, what
+did it say, and what did its tools report?</p>
+<p>Those answers may be scattered across a chat session, a tool log, and a
+model request. Some may not have been recorded at all. Sitrails brings
+supported records together on your own computer, so you can search them and
+investigate alerts without relying on a hosted audit service.</p>
+<p>We call a group of related recorded activity a <strong>Trail</strong>. A Trail
+can help you follow the available story, but it is not a security camera for
+your whole computer. It reflects what the connected sources reported and what
+your recording settings allowed Sitrails to keep.</p>
+<p>That distinction matters throughout this paper. Sitrails does not stop
+commands, verify that they ran, check whether credentials work, or decide
+whether someone meant harm. An alert is a reason to look more closely, not a
+verdict. This paper describes version 0.8.1; for later versions, consult the
+current documentation and source code.</p>
+
+<h2>What a Record Can Tell You</h2>
+<p>Suppose a Trail contains a request to copy a sensitive-looking file and a
+later request to upload a file with the same temporary name. That sequence is
+worth reviewing. But the recorded requests alone cannot tell you whether the
+copy succeeded, what the file contained, whether any bytes arrived at a remote
+service, or whether the work was authorized.</p>
+<p>A tool result may provide more context, but it is still a report from that
+source. To establish what actually happened, an investigator may need separate
+host, filesystem, or network evidence. A legitimate backup could also resemble
+the same pattern.</p>
+<p>Likewise, two events in the same Trail are not automatically cause and effect.
+Some relationships come from explicit identifiers in the source; others are
+limited associations between recorded arguments. Even an explicit identifier
+is not independently authenticated just because it appears in the record.
+Missing evidence means <strong>unknown</strong>, not safe. See the
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/EVENT_MODEL.md">event model</a>
+and <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/AGENT_THREAT_RESEARCH.md">agent threat research</a>
+for the distinctions in detail.</p>
+
+<h2>Where the Evidence Comes From</h2>
+<p>Sitrails collects from supported sources that are available and enabled. A
+source can provide useful evidence without providing the entire conversation or
+an independent account of what happened on the machine.</p>
+<ul>
+<li><strong>Copilot session files and SDK logs:</strong> supported saved messages,
+reported tool activity, timestamps, and revisions. These are source records, not
+necessarily the complete model input or proof of a tool's effects.</li>
+<li><strong>Copilot-oriented OpenTelemetry:</strong> supported traces and metrics
+sent to the local receiver. OpenTelemetry is a way for software to export
+activity data. The receiver is on by default, but you must configure the
+exporter separately; content requires its own exporter setting. Delivery can lag,
+and not every exporter or signal is supported.</li>
+<li><strong>OpenAI-compatible proxy:</strong> supported model requests deliberately
+routed through Sitrails, including chat completions, legacy completions, and
+embeddings. Traffic that bypasses it and unsupported protocols are not captured.
+Recording does not change the forwarded wire traffic.</li>
+<li><strong>EVA:</strong> ordinary conversation and memory snapshots with explicit
+origin links where available. Protected memory is excluded, and a snapshot does
+not prove that memory was later retrieved or influenced an answer.</li>
+<li><strong>LM Studio diagnostics:</strong> available formatted model inputs and
+completed outputs. These records lack prediction IDs, so request and response
+pairing is not guaranteed.</li>
+<li><strong>VS Code numeric usage:</strong> an optional source of selected token
+and credit numbers. It is not a transcript or a per-call provider invoice.</li>
+</ul>
+<p>By default, discovery looks for supported local Copilot stores, not every
+process or network connection. It normally selects sessions saved within five
+minutes before startup or changed afterward; an eligible session can include
+older saved history. Previously checkpointed SDK sources can catch up within
+defined limits. A local session does not automatically give Sitrails visibility
+into remote workers, containers, browser chats, or other applications. See
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/BENEFITS_AND_GAPS.md">coverage and gaps</a>
+and the <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ADAPTERS.md">adapter contracts</a>.</p>
+
+<h2>How Sitrails Keeps a Trail</h2>
+<p>Sitrails runs a local service, a command-line interface, and a browser
+interface served by that same service. It receives supported records, translates
+them into a common event format, applies your recording choices, and stores the
+result for search and review. A configured proxy is optional; passive sources do
+not need model traffic to pass through Sitrails.</p>
+<pre><code>Supported source or explicitly routed request
+  -> bounded parsing and a common event format
+  -> recording policy and local storage
+  -> Trails, alerts, search, and optional export</code></pre>
+<h3>Under the hood: storage and trust</h3>
+<p>Event metadata is stored in SQLite. Retained JSON objects are addressed by a
+SHA-256 digest, a fingerprint of their stored bytes. Sitrails verifies that
+fingerprint when reading an object, which can reveal corruption. It is not a
+signature or a tamper-proof ledger: a process with local write access can alter
+the store.</p>
+<p>The service listens on the local loopback address, and browser host and origin
+checks restrict cross-site access. It does not authenticate other local
+processes and is not a hardened multi-user boundary. Sitrails does not encrypt
+evidence at rest, so protect the data directory and backups and use full-disk
+encryption as appropriate. Detection never runs captured commands or visits
+suspicious destinations. See the <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/SECURITY.md">security model</a>
+and <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ARCHITECTURE.md">architecture</a>.</p>
+
+<h2>What an Alert Means</h2>
+<p>Sitrails checks recorded evidence against local rules. Some look for known
+credential shapes in supported model input or output. Others look at reported
+tool arguments for sensitive-file references, possible uploads, or certain
+download-and-run patterns. A match can draw your attention to an event and its
+supporting evidence; it does not establish intent, authorization, or success.</p>
+<p>Recognized credential formats can generate findings by default. Broader
+generic secret heuristics are experimental and require opt-in. These checks do
+not validate a credential with a provider. Severity describes potential impact;
+confidence describes the strength of the rule's heuristic, not a measured
+probability. The <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ALERT_RULES.md">alert rules guide</a>
+explains the individual rules and review controls.</p>
+
+<h3>A closer look: a possible staged upload</h3>
+<p>Return to the copy-and-upload example. An upload of a temporary file might
+look ordinary by itself. Sitrails can connect it to an earlier supported copy
+from a recognized sensitive path when both name the same staging path. This
+gives an investigator a more useful question: should this particular workflow
+have accessed and uploaded that material?</p>
+<p>The connection is deliberately narrow. Both observations must be in the same
+Trail and share a source type and source instance. The copy must have an
+earlier timestamp within ten minutes, and the rule looks at no more than 64
+preceding retained tool observations. It recognizes specific literal argument
+forms and checks for later supported copies and ambiguous records. Matching
+names do not prove file contents, execution, delivery, or authorization.</p>
+
+<h3>Under the hood: rules and their limits</h3>
+<p>Other sequence rules associate certain saved downloads with later shell use
+or copies into recognized Linux startup locations. They are not general
+data-flow, rootkit, or compromise detectors. Unsupported syntax, encoded or
+indirect operations, missing arguments, discarded prerequisites, and
+out-of-order records can leave gaps. Tool-behavior rules inspect supported
+structured arguments; they do not treat ordinary prompts, assistant prose, or
+tool output as executable commands.</p>
+<p>Tool arguments are inspected within a 64 KiB limit. The incremental scanner
+handles at most 200 recorded events per scan, so backlog and unavailable
+evidence matter when interpreting results. A new built-in rule version needs
+an explicit replay strategy; a version change alone does not rescan history.
+See <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ARCHITECTURE.md#threat-detection">threat detection architecture</a>.</p>
+<p>You can also define custom rules using case-insensitive literal matches on
+supported command, path, and tool fields. These rules are not scripts or a
+general shell parser, and may match a quoted example. Review decisions,
+Trail-scoped suppressions, and rule changes do not rewrite the underlying
+evidence. Narrow ignores can reduce noise but can hide future matches; literal
+ignore patterns may contain secrets and appear in rule exports.</p>
+<p>Sitrails does not currently offer a general prompt-injection detector, an
+authorization engine, complete MCP inventory or change detection, a verified
+provenance graph, or cross-agent propagation detection. Those are research or
+engineering directions, not guarantees of this release.</p>
+
+<h2>Your Data and Your Choices</h2>
+<p>Audit records can themselves be sensitive. They may contain code, private
+conversation, or credentials. Sitrails gives you choices about what to keep,
+but no setting turns a sensitive record into a risk-free one.</p>
+<h3>Redaction and content capture</h3>
+<p>By default, Sitrails masks recognized sensitive content in the event and
+payload before writing or hashing them. This is best-effort: it can miss
+credentials, personal information, or proprietary material. Metadata-only
+capture leaves out bodies altogether, but also limits the context and
+content-based detection available for an investigation.</p>
+<p>You can explicitly turn local redaction off. Detection still inspects a
+sanitized view, but local records, searches, and exports can then contain
+plaintext credentials. Turning redaction back on does not clean up older raw
+records; turning it off cannot recover values already erased. Even with
+redaction on, bounded secret-derived fingerprints and context can be retained
+for review. A separate in-memory reveal cache has limits and does not guarantee
+erasure from browser or process memory.</p>
+<p>Hidden model reasoning is not captured. A separate opt-in may retain
+supported provider-reported reasoning parts, but those are not a complete view
+of a model's internal state. Existing source and body limits still apply.</p>
+<h3>Retention and forwarding</h3>
+<p>Turning off <strong>Retain audit trails</strong> does not turn off best-effort
+threat inspection for selected sources, but routine benign events are not saved.
+Findings retain reduced linked evidence. This can leave less context and remove
+earlier observations needed by a sequence rule; turning retention back on does
+not recover the discarded history.</p>
+<p>Optional expiry deletes eligible inactive local Trails and their associated
+data. It does not erase the original source files, exports, or remote copies,
+and is not secure disk erasure.</p>
+<p>Optional S3 forwarding sends a separately sanitized copy, even when local
+redaction is off. Enabling it includes retained history. Sanitization is
+best-effort, so remote copies may still be sensitive; local purge does not
+delete them. You are responsible for the bucket's access, retention, and
+deletion policies. See the <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/PRIVACY.md">privacy disclosure</a>
+for details on these settings, reviewer metadata, and source state.</p>
+
+<h2>How We Evaluate Detection</h2>
+<p>We want a test to answer a precise question: did a rule recognize the
+pattern it was designed to recognize? That is different from asking whether
+the system can identify every real attack. Before judging a result, we also
+need to know whether the source delivered the relevant evidence and whether
+the recording settings allowed it to be inspected and retained.</p>
+<p>For the staged-upload rule, the documented regression set contains 16
+synthetic two-event traces: six supported examples of the target pattern, six
+controls expected not to alert, and four unsupported cases. The rule detected
+all six supported examples and alerted on none of the six controls. The four
+unsupported cases were excluded from those rates. The earlier single-event
+upload rule detected none of the six staged examples, although the sensitive
+copy could still have produced its own alert.</p>
+<p>These are small, hand-authored tests developed alongside the rule, not a
+held-out study of real deployments. Their labels describe a review pattern,
+not whether an action was malicious. The results are not estimates of
+real-world precision, recall, false-positive rates, or attacks prevented.</p>
+<p>Researchers can reproduce the aggregate-only checks in an isolated checkout:</p>
+<pre><code>uv run pytest -q -s tests/test_detection_evaluation.py -k staging
+uv run pytest -q tests/test_threat_sequences.py -k staged</code></pre>
+<p>Use synthetic or explicitly authorized data, temporary stores, and no real
+credentials or live targets. A stronger evaluation needs independently curated,
+held-out examples; legitimate administrative work; alternate and adversarial
+forms; missing and delayed records; source coverage; and different retention
+and redaction settings. Report unsupported and unavailable cases separately from
+negative results, along with false positives, false negatives, uncertainty, and
+resource use where appropriate. The <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/AGENT_THREAT_RESEARCH.md#evaluation-and-actual-measurements">research report</a>
+describes the corpus and its limitations.</p>
+
+<h2>Getting Value From a Pilot</h2>
+<p>Before relying on a dashboard or an empty alert list, check what your own
+setup can actually see:</p>
+<ol>
+<li><strong>List your tools and execution locations.</strong> Identify local apps,
+remote workers, and containers. Check which sources are supported and which
+need explicit routing or telemetry.</li>
+<li><strong>Choose your privacy settings.</strong> Decide whether you need
+content, how long to keep it, and whether to export it. Protect source logs,
+the local store, backups, rule exports, and any S3 copies.</li>
+<li><strong>Try a harmless example in each integration.</strong> Check the
+source, event type, available arguments, timestamps, and any expected alert.
+Confirm content export separately from the receiver being enabled.</li>
+<li><strong>Look for gaps.</strong> Review source health, scan backlog, and
+unavailable evidence. Repeat the check when the source, version, or settings
+change.</li>
+<li><strong>Investigate in context.</strong> Compare an alert with the task and,
+where needed, independent host or network records. Record your review decision;
+a suppression is not proof of safety.</li>
+</ol>
+<p>The <a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/SETUP.md">setup guide</a>,
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/TECHNICAL_GUIDE.md">technical guide</a>, and
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/DEVELOPMENT.md">development guide</a>
+provide the practical steps. Only test data and environments you are authorized
+to use.</p>
+
+<h2>Further Reading</h2>
+<ul>
+<li><a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ARCHITECTURE.md">Architecture</a>,
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ADAPTERS.md">adapter contracts</a>,
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/EVENT_MODEL.md">event model</a>,
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/SECURITY.md">security</a>,
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/PRIVACY.md">privacy</a>, and
+<a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/ALERT_RULES.md">alert rules</a>:
+implementation details for this version.</li>
+<li><a href="https://github.com/appatalks/sitrails/blob/v0.8.1/docs/AGENT_THREAT_RESEARCH.md">AI Agent Threat Detection: Research and Engineering</a>:
+the research survey, implementation scope, synthetic evaluation, and roadmap.</li>
+<li>Greshake et al., <a href="https://dl.acm.org/doi/10.1145/3605764.3623985">Not What You've Signed Up For</a>,
+ACM AISec 2023: indirect prompt injection through external content.</li>
+<li>Mothukuri and Parizi, <a href="https://proceedings.mlr.press/v306/mothukuri26a.html">Causal Detection of Multi-Step LLM Agent Attacks</a>,
+ICML 2026: research on dependencies and multi-step attacks. Sitrails' path
+matching is not a causal implementation of that work.</li>
+<li><a href="https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/">OWASP Top 10 for Agentic Applications for 2026</a>:
+a practitioner threat taxonomy, not an evaluation of Sitrails.</li>
+</ul>
+
+</main>
+</body>
+</html>
