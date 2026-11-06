@@ -237,7 +237,9 @@ def test_malformed_complete_record_does_not_advance_cursor_and_can_recover(setti
 
 
 @pytest.mark.parametrize("content", [True, False])
-def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, content):
+@pytest.mark.parametrize("retain", [True, False])
+def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, content, retain):
+    Store(settings.home).save_preferences({"audit_trails_enabled": retain})
     glass = AgentGlass(content, settings.max_body_bytes)
     recorder = collector(settings, sdk, content=content, glass=glass)
     recorder.scan()
@@ -329,6 +331,55 @@ def test_live_sdk_preview_survives_bounded_batches_and_restart(settings, sdk, mo
         handle.write(json.dumps(record("assistant.turn_end", {"turnId": "turn-1"}, 9)) + "\n")
     resumed.scan()
     assert new_glass.snapshot()["sessions"][0]["status"] == "ok"
+
+
+def test_sdk_live_preview_without_retention_stays_in_memory(settings, sdk, monkeypatch):
+    monkeypatch.setattr("sitrails.sdk_tail.MAX_BATCH_RECORDS", 2)
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    records = sdk_records()
+    records[1]["data"]["content"] = "Synthetic private input"
+    write_log(sdk / "events.jsonl", records)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+
+    session = glass.snapshot()["sessions"][0]
+    payload = session["items"][-1]["payload"]
+    assert payload["input"] == "Synthetic private input"
+    assert "I will call a tool" in payload["response"]
+    assert payload["tools"][0]["status"] == "ok"
+    assert recorder.store.trails()["total"] == 0
+    assert all(
+        b"Synthetic private input" not in file.read_bytes()
+        for file in settings.home.rglob("*") if file.is_file()
+    )
+    assert recorder._tailer._live_bytes <= settings.max_body_bytes
+    assert len(recorder._tailer._live_events) <= 256
+
+    new_glass = AgentGlass(True, settings.max_body_bytes)
+    resumed = collector(settings, sdk, glass=new_glass)
+    resumed.scan()
+    assert new_glass.snapshot()["sessions"] == []
+
+
+def test_sdk_live_preview_without_retention_is_bounded(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    records = [sdk_records()[0]]
+    for index in range(300):
+        item = record("user.message", {"content": f"Synthetic request {index}"}, 1)
+        item["id"] = f"bounded-{index}"
+        records.append(item)
+    write_log(sdk / "events.jsonl", records)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+
+    assert len(recorder._tailer._live_events) <= 256
+    assert recorder._tailer._live_bytes <= settings.max_body_bytes
+    session = glass.snapshot()["sessions"][0]
+    assert session["truncated"] is True
+    assert session["items"][-1]["payload"]["input"] == "Synthetic request 299"
+    assert recorder.store.trails()["total"] == 0
 
 
 def test_capture_policy_change_replays_bounded_history_for_payload_recovery(settings, sdk):

@@ -12,6 +12,7 @@ from test_copilot import CANARY, native_document, native_request, sdk_records, w
 from sitrails.app import create_app
 from sitrails.copilot import CopilotAdapter
 from sitrails.models import Actor, Event, Source
+from sitrails.storage import Store
 
 
 def trace(number: int, window_number: int | None = None) -> dict:
@@ -77,6 +78,39 @@ def trace(number: int, window_number: int | None = None) -> dict:
             }
         ]
     }
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_sdk_live_glass_without_audit_retention(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    directory = tmp_path / "sdk"
+    directory.mkdir()
+    records = sdk_records()
+    records[1]["data"]["content"] = "Synthetic live request"
+    path = directory / "events.jsonl"
+    write_log(path, records[:1])
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    configured = replace(settings, copilot_sessions=directory, proxy_enabled=False)
+
+    with serve(lambda port: create_app(replace(configured, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 844})
+                page.goto(base + "/#agent-glass")
+                with path.open("a") as handle:
+                    handle.write("".join(json.dumps(item) + "\n" for item in records[1:]))
+                expect(page.locator("#glass-grid")).to_contain_text(
+                    "Synthetic live request", timeout=12000
+                )
+                expect(page.locator("#glass-grid")).to_contain_text("I will call a tool")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                assert Store(settings.home).trails()["total"] == 0
+            finally:
+                browser.close()
 
 
 @pytest.mark.parametrize("width", [1540, 390])

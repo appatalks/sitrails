@@ -77,7 +77,9 @@ configured S3 forwarding can still send previously retained history and new find
 Source cursor/correlation metadata may remain for ingestion. Native Copilot working
 requests and resume state use bounded memory-only storage in this mode (64 MiB per
 native tailer); oversized or unsupported sources can still leave coverage gaps.
-The live Agent Glass view can continue displaying sanitized activity in memory.
+SDK Agent Glass previews also use sanitized, bounded memory-only recent events.
+Their suppressed history is not reconstructed after a recorder restart. The live
+Agent Glass view can continue displaying sanitized activity in memory.
 An "Audit trails off" banner appears in Trails and Monitoring while routine retention is disabled;
 Monitoring cannot accumulate routine usage in this mode.
 Re-enabling audit retention starts a new retention boundary instead of backfilling

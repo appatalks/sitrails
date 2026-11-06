@@ -4,6 +4,8 @@ import hashlib
 import os
 import stat
 import time
+from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid4
@@ -14,7 +16,7 @@ from sitrails.capture import CaptureFormatError, object_value
 from sitrails.copilot import MAX_FILES, CopilotAdapter, SDKProgress
 from sitrails.models import Actor, Event, TrailImport
 from sitrails.redaction import parse_json, sanitize
-from sitrails.storage import Store
+from sitrails.storage import Store, canonical
 
 MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_BATCH_BYTES = 8 * 1024 * 1024
@@ -74,6 +76,9 @@ class SDKJSONLTailer:
         self.bytes_read = 0
         self.imported_events = 0
         self._hydrated = False
+        self._live_events: deque[tuple[Event, JsonValue, int]] = deque()
+        self._live_bytes = 0
+        self._live_truncated = False
 
     def acknowledge_update(self) -> None:
         self._hydrated = True
@@ -174,9 +179,37 @@ class SDKJSONLTailer:
                 if batch.events:
                     self._hydrated = False
                 if batch.events or not self._hydrated:
-                    live = self.store.sdk_live_batch(
-                        batch, progress.turns, progress.current_request, self.adapter.max_body_bytes
-                    )
+                    if not self.store.audit_trails_enabled:
+                        for event, payload in batch.events:
+                            clean_event = Event.model_validate(
+                                sanitize(event.model_dump(mode="json"), omit_reasoning=False).value
+                            )
+                            clean_payload = sanitize(payload, omit_reasoning=False).value
+                            event_size = len(canonical(clean_event.model_dump(mode="json")))
+                            size = event_size + len(canonical(clean_payload))
+                            if size > self.adapter.max_body_bytes:
+                                clean_payload = None
+                                size = event_size + len(canonical(clean_payload))
+                                self._live_truncated = True
+                            self._live_events.append((clean_event, clean_payload, size))
+                            self._live_bytes += size
+                        while self._live_events and (
+                            len(self._live_events) > 256
+                            or self._live_bytes > self.adapter.max_body_bytes
+                        ):
+                            _, _, size = self._live_events.popleft()
+                            self._live_bytes -= size
+                            self._live_truncated = True
+                        live = replace(
+                            batch,
+                            events=[(event, payload) for event, payload, _ in self._live_events],
+                            truncated=batch.truncated or self._live_truncated,
+                        )
+                    else:
+                        live = self.store.sdk_live_batch(
+                            batch, progress.turns, progress.current_request,
+                            self.adapter.max_body_bytes,
+                        )
                     return live, partial
             return None, partial
 

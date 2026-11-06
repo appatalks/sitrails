@@ -199,7 +199,9 @@ Agent Glass rebuilds a bounded recent preview from normalized evidence plus
 active-turn/request context; its payload budget is the configured body limit.
 Long live previews are marked truncated, while durable Trail evidence remains
 available. Restart hydration and failed live callbacks do not require replaying
-the transcript. Changing body/reasoning capture policy or its size limit triggers
+the transcript. With audit retention off, the SDK preview instead keeps up to 256
+sanitized events within the body-size limit in memory; suppressed history is not
+restored after restart. Changing body/reasoning capture policy or its size limit triggers
 bounded replay so available bodies can be recovered as separate evidence.
 
 The core store schema remains **version 4**. Resume cursors, ID mappings, native
