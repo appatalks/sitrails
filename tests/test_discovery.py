@@ -185,7 +185,8 @@ async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(
             assert not status["copilot"]["errors"]
 
 
-def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_home):
+@pytest.mark.parametrize("retain", [True, False])
+def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_home, retain):
     sdk = sdk_directory(discovery_home, "recent-sdk")
     native = discovery_home / ".config/Code - Insiders/User/workspaceStorage/workspace/chatSessions"
     native.mkdir(parents=True)
@@ -200,6 +201,7 @@ def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_
     originals = {path: path.read_bytes() for path in [active, archived, sdk / "events.jsonl"]}
     stamps = {path: path.stat().st_mtime_ns for path in originals}
     store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
     collector = AutomaticCopilotCollector(store, False, settings.max_body_bytes)
     collector.scan()
     assert collector.state.status == "watching"
@@ -218,6 +220,12 @@ def test_auto_discovers_multiple_sources_and_skips_archives(settings, discovery_
     collector.scan()
     assert collector.state.imported_events == imported
     assert not list(store.objects.path.iterdir())
+    if not retain:
+        restarted_store = Store(settings.home)
+        restarted = AutomaticCopilotCollector(restarted_store, False, settings.max_body_bytes)
+        restarted.scan()
+        assert not restarted.state.errors
+        assert restarted_store.trails()["total"] == 0
 
 
 def test_discovery_finds_sources_created_after_startup(settings, discovery_home):

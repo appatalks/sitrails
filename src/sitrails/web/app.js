@@ -195,8 +195,14 @@ async function refreshStatus() {
   if (status.lmstudio?.capturing) active.push("LM Studio");
   $("recording").textContent = status.paused ? "Recording paused" : status.degraded ? "Recording degraded" : status.coverage_gaps > 0 ? "Recording with coverage gaps" : active.length > 1 ? "Recording AI activity" : active[0] === "Copilot" ? "Watching Copilot" : active[0] === "Copilot OTLP" ? "Listening for Copilot OTLP" : status.copilot?.status === "searching" ? "Discovering AI activity" : "Recording";
   $("recording-dot").classList.toggle("offline", status.degraded || status.paused);
-  $("content-mode").textContent = status.audit_trails_enabled === false ? "THREATS ONLY" : status.capture_content ? status.redaction_enabled === false ? "PAYLOADS ON · UNREDACTED" : "PAYLOADS ON · REDACTED" : "METADATA ONLY";
-  $("audit-retention-banner").hidden = status.audit_trails_enabled !== false;
+  $("content-mode").textContent = status.audit_trails_enabled === false ? "TEMPORARY TRAILS" : status.capture_content ? status.redaction_enabled === false ? "PAYLOADS ON · UNREDACTED" : "PAYLOADS ON · REDACTED" : "METADATA ONLY";
+  $("audit-retention-banner").hidden = status.audit_trails_enabled !== false && !status.temporary_retention?.trail_count;
+  if (status.temporary_retention) {
+    const temporary = status.temporary_retention;
+    const used = Math.ceil(temporary.usage_bytes / 104857.6) / 10;
+    const limit = temporary.limit_bytes / 1048576;
+    $("temporary-retention-status").textContent = `${used} / ${limit} MiB · ${temporary.evicted_trails} evicted · Cleared when the recorder stops`;
+  }
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
   $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
   $("capture-source").textContent = active.join(" + ") || "Waiting / paused";
@@ -296,7 +302,8 @@ async function refreshTrails() {
     top.append(heading, badge(trail.status));
     const source = (trail.source_types || "").split(",").map((kind) => SOURCE_NAMES[kind] || kind).join(" + ");
     const meta = node("div", undefined, "trail-meta"); meta.append(node("span", stamp(trail.last_activity)), node("span", `${trail.event_count} records`));
-    card.append(top, node("div", `${source} · ${trail.trail_type}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
+    const retention = trail.retention === "mixed" ? "Saved + temporary" : trail.retention === "temporary" ? "Temporary" : "Saved";
+    card.append(top, node("div", `${source} · ${trail.trail_type} · ${retention}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
     card.addEventListener("click", () => selectTrail(trail.trail_id).catch((e) => error(e.message)));
     list.append(card);
   }
@@ -333,7 +340,8 @@ function renderTrail() {
     button.addEventListener("click", () => openEvent(trail.title_event_id).catch((e) => error(e.message))); origin.append(button);
   }
   origin.append(node("span", ` · ${trail.model}`));
-  $("detail-summary").replaceChildren(badge(trail.status), node("span", `${trail.request_count} requests`), node("span", `${trail.event_count} evidence records`), node("span", trail.tokens === null ? "Usage unavailable" : `${trail.tokens} reported tokens`));
+  const retention = trail.retention === "mixed" ? "Saved + temporary" : trail.retention === "temporary" ? "Temporary" : "Saved";
+  $("detail-summary").replaceChildren(badge(trail.status), node("span", retention), node("span", `${trail.request_count} requests`), node("span", `${trail.event_count} evidence records`), node("span", trail.tokens === null ? "Usage unavailable" : `${trail.tokens} reported tokens`));
 }
 function renderTurns() {
   const select = $("turn-select"), chosen = state.turn;
@@ -534,6 +542,7 @@ async function showSettings() {
   $("setting-experimental-secret-detection").disabled = state.settings.capabilities?.experimental_secret_detection_enabled !== true;
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
   $("setting-retention").value = preferences.retention_days ?? 0;
+  $("setting-temporary-retention").value = preferences.temporary_retention_mib ?? 256;
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
   $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
@@ -637,6 +646,7 @@ $("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("settings-save").disabled = true;
   const preferences = {
     audit_trails_enabled: $("setting-audit-trails").checked,
+    temporary_retention_mib: Number($("setting-temporary-retention").value),
     redaction_enabled: $("setting-redaction").checked,
     retention_days: Number($("setting-retention").value),
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,

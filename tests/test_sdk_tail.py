@@ -285,6 +285,65 @@ def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, conte
         assert updated["items"][-1]["payload"]["response"] == "Finished quickly"
 
 
+def test_sdk_collector_supports_temporary_store(settings, sdk):
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore()
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = CopilotCollector(
+        sdk, store, True, settings.max_body_bytes, on_session_update=glass.sync_copilot,
+    )
+    try:
+        drain(recorder)
+        assert not recorder.state.errors
+        assert store.trails()["total"] == 1
+        assert glass.snapshot()["sessions"][0]["title"] == "Hello [REDACTED]"
+    finally:
+        store.close()
+
+
+def test_retention_off_sdk_trails_are_temporary_and_not_reimported(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    assert recorder.store.trails()["total"] == 1
+    assert glass.snapshot()["sessions"][0]["title"] == "Hello [REDACTED]"
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert not list(recorder.store.objects.path.iterdir())
+
+    restarted = collector(settings, sdk, glass=AgentGlass(True, settings.max_body_bytes))
+    restarted.scan()
+    assert restarted.store.trails()["total"] == 0
+
+
+def test_temporary_sdk_checkpoint_failure_rolls_back_evidence(settings, sdk, monkeypatch):
+    from sitrails.storage import TemporaryStore
+
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    recorder = collector(settings, sdk)
+
+    def fail(db, checkpoint):
+        raise sqlite3.OperationalError("synthetic checkpoint failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            TemporaryStore, "_write_durable_checkpoint", staticmethod(fail), raising=False,
+        )
+        recorder.scan()
+    assert recorder.state.status == "degraded"
+    assert recorder.store.source_checkpoint(checkpoint_key(sdk / "events.jsonl")) is None
+    assert recorder.store.trails()["total"] == 0
+    assert recorder.store._temporary.objects.usage_bytes == 0
+    assert not recorder.store._temporary._session_secrets
+    recorder.scan()
+    assert recorder.state.status == "watching"
+    assert recorder.store.trails()["total"] == 1
+
+
 def test_sdk_tool_context_survives_separate_start_and_completion_batches(settings, sdk):
     path = sdk / "events.jsonl"
     records = sdk_records()
@@ -348,7 +407,9 @@ def test_sdk_live_preview_without_retention_stays_in_memory(settings, sdk, monke
     assert payload["input"] == "Synthetic private input"
     assert "I will call a tool" in payload["response"]
     assert payload["tools"][0]["status"] == "ok"
-    assert recorder.store.trails()["total"] == 0
+    assert recorder.store.trails()["total"] == 1
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
     assert all(
         b"Synthetic private input" not in file.read_bytes()
         for file in settings.home.rglob("*") if file.is_file()
@@ -379,7 +440,9 @@ def test_sdk_live_preview_without_retention_is_bounded(settings, sdk):
     session = glass.snapshot()["sessions"][0]
     assert session["truncated"] is True
     assert session["items"][-1]["payload"]["input"] == "Synthetic request 299"
-    assert recorder.store.trails()["total"] == 0
+    assert recorder.store.trails()["total"] == 1
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 def test_capture_policy_change_replays_bounded_history_for_payload_recovery(settings, sdk):

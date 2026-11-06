@@ -1011,10 +1011,9 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
     event = store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    if retain_audit:
-        assert text not in json.dumps(store.objects.get(event.payload_ref))
-    else:
-        assert event.payload_ref is None
+    assert text not in json.dumps(store.object_get(event.payload_ref))
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == int(retain_audit)
     store.append(tool_event(kind), {"content": text + " password=synthetic-neighbor"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
@@ -1027,7 +1026,7 @@ def test_default_pattern_ignores_are_editable_and_fragment_scoped(
     }), replace_ignores=True)
     store.append(tool_event(kind), {"content": text})
     store.scan_threats()
-    assert store.threat_alerts(AlertQuery())["total"] == (3 if retain_audit else 2)
+    assert store.threat_alerts(AlertQuery())["total"] == 3
     with store.connection() as db:
         assert text not in " ".join(row[0] for row in db.execute("SELECT envelope FROM events"))
 
@@ -1158,7 +1157,7 @@ def test_large_raw_candidate_value_stays_bounded(tmp_path):
     candidate = Store(store.home).event_payload(event.event_id)["context_identifiers"][0]
     assert "secret_value" not in candidate
     assert len(candidate["secret_context"]) <= 240
-    assert value in json.dumps(store.objects.get(event.payload_ref))
+    assert value in json.dumps(store.object_get(event.payload_ref))
 
 
 def test_custom_detection_rule_rejects_secret_pattern_conditions():
@@ -1178,7 +1177,7 @@ def test_unredacted_local_payload_does_not_change_custom_rule_inputs(tmp_path):
     event = store.append(tool_event("tool.started"), {
         "arguments": {"command": "password=" + value},
     })
-    assert value in json.dumps(store.objects.get(event.payload_ref))
+    assert value in json.dumps(store.object_get(event.payload_ref))
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
 
@@ -1348,7 +1347,9 @@ def test_masked_cli_value_ignore_records_correct_candidate_status(
     store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     retained = store.append(tool_event(kind), {"content": text + " password=synthetic-neighbor"})
     store.scan_threats()
@@ -1489,7 +1490,9 @@ def test_user_text_pattern_capture_scope_edit_and_disable(tmp_path, retain_audit
     first = store.append(tool_event(kind), {"content": "token: documentation"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert bool(first.payload_ref) == retain_audit
+    assert first.payload_ref is not None
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == int(retain_audit)
     opposite = "assistant.message" if kind == "user.message" else "user.message"
     store.append(tool_event(opposite), {"content": "token: documentation"})
     store.scan_threats()
@@ -1499,7 +1502,7 @@ def test_user_text_pattern_capture_scope_edit_and_disable(tmp_path, retain_audit
                            replace_ignores=True)
     store.scan_threats()
     assert any(item["event_id"] == str(first.event_id)
-               for item in store.threat_alerts(AlertQuery())["items"]) == retain_audit
+               for item in store.threat_alerts(AlertQuery())["items"])
     store.append(tool_event(kind), {"content": "TOKEN: Walkthrough"})
     store.scan_threats()
     before = store.threat_alerts(AlertQuery())["total"]
@@ -1507,7 +1510,7 @@ def test_user_text_pattern_capture_scope_edit_and_disable(tmp_path, retain_audit
         "rules": [], "ignores": [{**changed, "enabled": False}],
     }), replace_ignores=True)
     store.scan_threats()
-    assert store.threat_alerts(AlertQuery())["total"] == before + int(retain_audit)
+    assert store.threat_alerts(AlertQuery())["total"] == before + 1
 
 
 def test_legacy_pattern_migration_preserves_disabled_and_deleted_entries(tmp_path):
@@ -1550,7 +1553,7 @@ def test_one_text_pattern_applies_to_context_and_output_by_default(tmp_path, ret
     disabled = bundle.ignores[0].model_copy(update={"enabled": False})
     store.save_alert_rules(AlertRuleBundle(rules=[], ignores=[disabled]), replace_ignores=True)
     store.scan_threats()
-    assert store.threat_alerts(AlertQuery())["total"] == (4 if retain_audit else 2)
+    assert store.threat_alerts(AlertQuery())["total"] == 4
 
 
 @pytest.mark.parametrize("enabled", [0, 1, 2])
@@ -1671,7 +1674,7 @@ def test_empty_shell_token_assignment_does_not_become_a_secret(tmp_path):
     store = Store(tmp_path / "data")
     command = "GITHUB_TOKEN= gh pr view 13"
     event = store.append(tool_event("tool.completed"), {"arguments": {"command": command}})
-    assert store.objects.get(event.payload_ref)["arguments"]["command"] == command
+    assert store.object_get(event.payload_ref)["arguments"]["command"] == command
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
 
@@ -1697,7 +1700,7 @@ def test_shell_prompt_empty_assignment_does_not_hide_neighboring_secret(
     assert not clean.redactions.get("verified_secret_assignment")
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
     if retain_audit and redact_local:
-        assert "GITHUB_TOKEN= git" not in json.dumps(store.objects.get(clean.payload_ref))
+        assert "GITHUB_TOKEN= git" not in json.dumps(store.object_get(clean.payload_ref))
 
     secret = "synthetic-neighbor-password"
     payload["messages"][0]["parts"][0]["response"] += "\npassword=" + secret
@@ -1707,7 +1710,7 @@ def test_shell_prompt_empty_assignment_does_not_hide_neighboring_secret(
     assert recorded.redactions["verified_secret_assignment"] == 1
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 1
     if retain_audit and redact_local:
-        assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+        assert secret not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
@@ -1781,7 +1784,9 @@ def test_github_auth_fingerprint_is_not_credential_evidence(tmp_path, kind):
     store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 def test_github_auth_fingerprint_does_not_hide_neighboring_credentials(tmp_path):
@@ -1816,7 +1821,7 @@ def test_fingerprint_exception_does_not_exempt_other_credential_values(tmp_path,
     event = store.append(tool_event("tool.completed"), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert text not in json.dumps(store.objects.get(event.payload_ref))
+    assert text not in json.dumps(store.object_get(event.payload_ref))
 
 
 @pytest.mark.parametrize("retain_audit", [True, False])
@@ -1832,11 +1837,9 @@ def test_ignore_list_scopes_builtin_findings_and_preserves_redaction(tmp_path, r
     })
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    if retain_audit:
-        assert secret not in json.dumps(store.objects.get(event.payload_ref))
-    else:
-        assert store.trails()["total"] == 0
-        assert event.payload_ref is None
+    assert secret not in json.dumps(store.object_get(event.payload_ref))
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == int(retain_audit)
     commands = ("gh pr view 13", "GITHUB_TOKEN= gh-wrapper pr view 13",
                     "GITHUB_TOKEN=synthetic-token gh pr view 13",
                     "GITHUB_TOKEN= gh pr view 13; printf fixture",
@@ -2247,8 +2250,8 @@ def test_literal_credential_ignore_preserves_neighbor_and_redaction(tmp_path, wr
     recorded = store.append(tool_event("model.request"), {"content": [content, neighbor]})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
-    assert neighbor not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(store.object_get(recorded.payload_ref))
+    assert neighbor not in json.dumps(store.object_get(recorded.payload_ref))
     assert Store(store.home).alert_rules()["ignores"][0]["pattern"]["text"] == secret
 
 
@@ -2279,18 +2282,22 @@ def test_fingerprint_ignore_is_exact_scoped_and_keeps_redaction(
     recorded = store.append(tool_event(kind), {"content": [content, neighbor]})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1 + (kind == "model.response")
-    assert neighbor not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert neighbor not in json.dumps(store.object_get(recorded.payload_ref))
     assert secret not in json.dumps(store.alert_rules())
     reopened = Store(store.home)
     reopened.append(tool_event("model.request"), {"content": content})
     reopened.scan_threats()
-    assert reopened.threat_alerts(AlertQuery())["total"] == 1 + (kind == "model.response")
+    assert reopened.threat_alerts(AlertQuery())["total"] == (
+        (1 + (kind == "model.response")) if retain_audit else 0
+    )
     disabled = {**entry, "enabled": False}
     reopened.save_alert_rules(AlertRuleBundle.model_validate({"rules": [], "ignores": [disabled]}),
                               replace_ignores=True)
     reopened.append(tool_event("model.request"), {"content": content})
     reopened.scan_threats()
-    assert reopened.threat_alerts(AlertQuery())["total"] >= 2 + (kind == "model.response")
+    assert reopened.threat_alerts(AlertQuery())["total"] >= (
+        2 + (retain_audit and kind == "model.response")
+    )
     for file_path in reopened.home.rglob("*"):
         if file_path.is_file():
             assert secret.encode() not in file_path.read_bytes()
@@ -2321,8 +2328,8 @@ def test_value_ignore_covers_structured_authorization_values(tmp_path, field, ne
         remaining = next(item for item in identifiers
                          if item.get("fingerprint") == hashlib.sha256(other.encode()).hexdigest())
         assert remaining["ignore_status"] == "not_ignored"
-    assert secret not in json.dumps(store.objects.get(event.payload_ref))
-    assert other not in json.dumps(store.objects.get(event.payload_ref))
+    assert secret not in json.dumps(store.object_get(event.payload_ref))
+    assert other not in json.dumps(store.object_get(event.payload_ref))
 
 
 @pytest.mark.parametrize("header", [
@@ -2396,7 +2403,9 @@ def test_builtin_rule_overrides_control_detection_and_retention(tmp_path, rule_i
     }[rule_id]
     store.append(tool_event(kind), payload)
     store.scan_threats()
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
     assert store.threat_alerts(AlertQuery())["total"] == 0
     definition.update(name="Edited built-in", description="Review this fixture.", severity="medium")
     store.save_alert_rules(AlertRuleBundle.model_validate({"rules": [definition]}), rule_id)
@@ -2526,24 +2535,163 @@ def tool_event(kind="tool.started", **kwargs):
     )
 
 
+def test_retention_off_alerts_and_review_state_are_temporary(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event(), {"arguments": {"filePath": "/fixture/.env"}})
+    store.scan_threats()
+    alerts = store.threat_alerts(AlertQuery())
+    assert alerts["total"] == 1
+    alert_id = UUID(alerts["items"][0]["alert_id"])
+    store.review_alert(alert_id, "acknowledged")
+    assert store.threat_alerts(AlertQuery())["items"][0]["status"] == "acknowledged"
+    assert store.forwarding_batch(0) == []
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert Store(store.home).threat_alerts(AlertQuery())["total"] == 0
+
+
+def test_temporary_trail_eviction_removes_its_alerts():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    flagged = tool_event()
+    try:
+        store.append(flagged, {"arguments": {"filePath": "/fixture/.env"}})
+        store.scan_threats()
+        assert store.threat_alerts(AlertQuery())["total"] == 1
+        for index in range(5):
+            store.append(tool_event("user.message"), {"content": f"{index}" + "x" * 300_000})
+        assert store.trail(flagged.trail_id) is None
+        assert store.threat_alerts(AlertQuery())["total"] == 0
+        assert store.usage_bytes <= store.max_bytes
+    finally:
+        store.close()
+
+
+def test_temporary_alert_supports_scoped_secret_review(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    secret = "ghp_syntheticSessionOnlySecret123456789"
+    event = store.append(tool_event("model.request"), {"content": secret})
+    store.scan_threats()
+    descriptor = store.event_payload(event.event_id)
+    identifier = descriptor["context_identifiers"][0]
+    assert identifier["reveal_available"] is True
+    assert store.reveal_secret(event.event_id, UUID(identifier["reveal_id"])) == secret
+    alert = store.threat_alerts(AlertQuery())["items"][0]
+    draft = store.alert_ignore_draft(UUID(alert["alert_id"]))
+    assert draft["candidates"][0]["ignore_text"] == secret
+    assert all(secret.encode() not in path.read_bytes() for path in store.home.rglob("*")
+               if path.is_file())
+
+
+def test_temporary_unredacted_evidence_never_reaches_durable_files(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False, "redaction_enabled": False})
+    secret = "ghp_syntheticTemporaryUnredacted123456789"
+    captured = store.append(tool_event("model.request"), {"content": secret})
+    store.scan_threats()
+    assert store.object_get(captured.payload_ref)["content"] == secret
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert secret not in json.dumps(store.threat_alerts(AlertQuery()))
+    assert all(secret.encode() not in path.read_bytes() for path in store.home.rglob("*")
+               if path.is_file())
+    assert store.forwarding_batch(0) == []
+    reopened = Store(store.home)
+    assert reopened.trails()["total"] == 0
+    assert reopened.threat_alerts(AlertQuery())["total"] == 0
+
+
+def test_saved_and_temporary_alerts_are_paginated_and_reviewed_together(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event(), {"arguments": {"filePath": "/fixture/.env"}})
+    store.scan_threats()
+    saved = store.threat_alerts(AlertQuery())["items"][0]
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event(), {"arguments": {"filePath": "/other/.env"}})
+    store.scan_threats()
+    first = store.threat_alerts(AlertQuery(limit=1, offset=0))
+    second = store.threat_alerts(AlertQuery(limit=1, offset=1))
+    assert first["total"] == second["total"] == 2
+    assert first["items"][0]["alert_id"] != second["items"][0]["alert_id"]
+    temporary = next(item for item in [*first["items"], *second["items"]]
+                     if item["alert_id"] != saved["alert_id"])
+    store.review_alert(UUID(saved["alert_id"]), "resolved")
+    store.review_alert(UUID(temporary["alert_id"]), "acknowledged")
+    assert store.threat_alerts(AlertQuery(status="resolved"))["total"] == 1
+    assert store.threat_alerts(AlertQuery(status="acknowledged"))["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 1
+    assert Store(store.home).threat_alerts(AlertQuery())["total"] == 1
+
+
+def test_saved_and_temporary_duplicate_alert_preserves_saved_review_state(tmp_path):
+    store = Store(tmp_path / "data")
+    item = tool_event()
+    payload = {"arguments": {"filePath": "/fixture/.env"}}
+    store.append(item, payload)
+    store.scan_threats()
+    original = store.threat_alerts(AlertQuery())["items"][0]
+    store.review_alert(UUID(original["alert_id"]), "resolved")
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(item, payload)
+    store.scan_threats()
+    alerts = store.threat_alerts(AlertQuery())
+    assert alerts["total"] == 1
+    assert alerts["items"][0]["status"] == "resolved"
+    store.review_alert(UUID(original["alert_id"]), "acknowledged")
+    assert Store(store.home).threat_alerts(AlertQuery())["items"][0]["status"] == "acknowledged"
+
+
+def test_retention_off_does_not_create_new_durable_alerts_for_saved_backlog(tmp_path):
+    store = Store(tmp_path / "data")
+    store.append(tool_event(), {"arguments": {"filePath": "/fixture/.env"}})
+    store.save_preferences({"audit_trails_enabled": False})
+    store.scan_threats()
+    coverage = store.threat_alerts(AlertQuery())["coverage"]
+    assert coverage["saved_pending_paused"] == 1
+    assert coverage["pending"] == 0
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 0
+    store.save_preferences({"audit_trails_enabled": True})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+def test_temporary_capture_uses_enabled_experimental_detector(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({
+        "audit_trails_enabled": False, "experimental_secret_detection_enabled": True,
+    })
+    store.append(tool_event("model.request"), {
+        "messages": [{"role": "user", "content": "password=synthetic-unclassified-secret"}],
+    })
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
 def test_threat_only_retention_drops_benign_events_before_writing_payloads(tmp_path):
     store = Store(tmp_path / "data")
     store.save_preferences({"audit_trails_enabled": False})
     benign = store.append(tool_event(), {"arguments": {"command": "git status"}})
-    assert benign.payload_ref is None
-    assert store.trails()["total"] == 0
+    assert benign.payload_ref is not None
+    assert store.trails()["total"] == 1
+    assert store.object_get(benign.payload_ref) == {"arguments": {"command": "git status"}}
     assert not list(store.objects.path.iterdir())
     flagged = store.append(tool_event(), {"arguments": {"filePath": "/fixture/.env"}})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert store.trails()["total"] == 1
+    assert store.trails()["total"] == 2
     assert flagged.payload_ref is not None
-    assert len(list(store.objects.path.iterdir())) == 1
+    assert not list(store.objects.path.iterdir())
     reopened = Store(store.home)
     assert reopened.audit_trails_enabled is False
+    assert reopened.trails()["total"] == 0
     reopened.append(tool_event(), {"arguments": {"command": "git status"}})
     assert reopened.trails()["total"] == 1
-    assert len(list(store.objects.path.iterdir())) == 1
+    assert not list(store.objects.path.iterdir())
 
 
 async def test_threat_only_proxy_retains_findings_without_routine_context(client):
@@ -2557,7 +2705,7 @@ async def test_threat_only_proxy_retains_findings_without_routine_context(client
     assert app.state.store.audit_trails_enabled is False
     benign = {"model": "fixture", "messages": [{"role": "user", "content": "Routine input"}]}
     assert (await http.post("/v1/chat/completions", json=benign)).status_code == 200
-    assert app.state.store.trails()["total"] == 0
+    assert app.state.store.trails()["total"] == 1
     assert not list(app.state.store.objects.path.iterdir())
     secret = "sk-syntheticThreatOnlyContext123456789"
     flagged = {"model": "fixture", "messages": [
@@ -2567,16 +2715,15 @@ async def test_threat_only_proxy_retains_findings_without_routine_context(client
     assert (await http.post("/v1/chat/completions", json=flagged)).status_code == 200
     report = (await http.get("/api/alerts")).json()
     assert report["total"] == 1
-    trail = app.state.store.trails()["items"][0]
+    trail = app.state.store.trail(UUID(report["items"][0]["trail_id"]))
     assert trail["status"] == "ok"
-    assert trail["event_count"] == 1
+    assert trail["event_count"] >= 2
     descriptor = (await http.get(f"/api/events/{report['items'][0]['event_id']}/payload")).json()
     payload = (await http.get(f"/api/objects/{descriptor['payload_ref']}")).text
-    assert "Routine private context" not in payload
+    assert "Routine private context" in payload
     assert secret not in payload
-    assert "threat_only" in payload
     assert "context_identifiers" in descriptor
-    assert len(app.state.store.forwarding_batch(0)) == 1
+    assert app.state.store.forwarding_batch(0) == []
     compatibility = dict(preferences)
     compatibility.pop("audit_trails_enabled")
     assert (await http.put("/api/settings", json=compatibility)).status_code == 200
@@ -2587,7 +2734,7 @@ def test_threat_only_late_context_and_custom_rules_are_retained(tmp_path):
     store = Store(tmp_path / "data")
     store.save_preferences({"audit_trails_enabled": False})
     original = store.append(tool_event("user.message"))
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
     enrichment = original.model_copy(update={
         "event_id": uuid4(), "kind": "capture.payload",
         "attributes": {"enriches_event_id": str(original.event_id)},
@@ -2604,7 +2751,11 @@ def test_threat_only_late_context_and_custom_rules_are_retained(tmp_path):
     }, "output": "Routine output"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 2
-    assert store.objects.get(flagged.payload_ref) == {"arguments": {"command": "wget --version"}}
+    assert store.object_get(flagged.payload_ref) == {
+        "arguments": {"command": "wget --version", "description": "Routine unrelated content"},
+        "output": "Routine output",
+    }
+    assert not list(store.objects.path.iterdir())
 
 
 def test_threat_only_session_import_retains_only_matches_and_checkpoints(tmp_path):
@@ -2624,14 +2775,14 @@ def test_threat_only_session_import_retains_only_matches_and_checkpoints(tmp_pat
     batch.tokens = 123456
     assert store.import_session(batch, checkpoint=checkpoint, sdk_links={
         "benign": benign.event_id, "flagged": flagged.event_id,
-    }) == 1
+    }) == 2
     assert store.source_checkpoint("fixture-source") == checkpoint[1]
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert store.trails()["items"][0]["event_count"] == 1
-    assert len(list(store.objects.path.iterdir())) == 1
-    assert store.trails()["items"][0]["tokens"] is None
-    assert store.sdk_event(benign.trail_id, "benign") is None
+    assert store.trails()["items"][0]["event_count"] == 2
+    assert not list(store.objects.path.iterdir())
+    assert store.trails()["items"][0]["tokens"] == 123456
+    assert store.sdk_event(benign.trail_id, "benign") is not None
     assert store.sdk_event(benign.trail_id, "flagged") is not None
 
 
@@ -2647,10 +2798,11 @@ def test_reenabling_audit_retention_does_not_backfill_suppressed_history(tmp_pat
     store.save_preferences({"audit_trails_enabled": True})
     assert store.audit_resume_after is not None
     store.append(suppressed, {"arguments": {"command": "git status"}})
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
     fresh = tool_event().model_copy(update={"timestamp": now() + timedelta(seconds=1)})
     store.append(fresh, {"arguments": {"command": "git status"}})
-    assert store.trails()["total"] == 1
+    assert store.trails()["total"] == 2
+    assert Store(store.home).trails()["total"] == 1
     assert Store(store.home).audit_resume_after == store.audit_resume_after
 
 
@@ -2669,7 +2821,8 @@ def test_threat_only_proxy_tool_findings_do_not_require_benign_parent_events(tmp
     ], [relation(response, request, "caused_by"), relation(tool, response, "references")], "ok")
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert store.trails()["items"][0]["event_count"] == 1
+    assert store.trails()["items"][0]["event_count"] == 3
+    assert len(store.relationships(request.trail_id)) == 2
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 0
 
@@ -2756,7 +2909,7 @@ def test_threat_only_settings_browser_preserves_findings_and_history(settings, r
             page.reload()
             page.get_by_role("tab", name="Recording", exact=True).click()
             expect(toggle).not_to_be_checked()
-            expect(page.locator("#content-mode")).to_have_text("THREATS ONLY")
+            expect(page.locator("#content-mode")).to_have_text("TEMPORARY TRAILS")
             with httpx.Client(base_url=base, trust_env=False) as client:
                 assert client.post("/v1/chat/completions", json={
                     "model": "fixture", "messages": [{"role": "user", "content": "Routine"}],
@@ -2767,12 +2920,14 @@ def test_threat_only_settings_browser_preserves_findings_and_history(settings, r
                         "role": "user", "content": "ghp_syntheticThreatOnlyBrowser123456789",
                     }],
                 }).status_code == 200
+                trails = client.get("/api/trails").json()["items"]
+                assert sum(item["retention"] == "temporary" for item in trails) == 2
             page.locator("#section-select").select_option("alerts")
             expect(page.locator(".alert-item")).to_have_count(1)
             page.locator(".alert-details summary").click()
             expect(page.locator(".alert-captured-secret")).to_contain_text("GitHub")
             expect(page.locator(".alert-recorded-evidence")).to_contain_text(
-                "Full payload was not retained (threat-only mode)"
+                "Sanitized recorded payload"
             )
             page.locator("#section-select").select_option("settings")
             page.get_by_role("tab", name="Recording", exact=True).click()
@@ -2785,7 +2940,10 @@ def test_threat_only_settings_browser_preserves_findings_and_history(settings, r
                         "role": "user", "content": "New retained audit input",
                     }],
                 }).status_code == 200
-            assert store.trails()["total"] == 3
+            assert store.trails()["total"] == 2
+            page.locator("#section-select").select_option("trails")
+            expect(page.locator("#audit-retention-banner")).to_be_visible()
+            expect(page.locator(".trail-card").filter(has_text="Temporary")).to_have_count(2)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
         finally:
             browser.close()
@@ -2829,7 +2987,7 @@ def test_output_secrets_redacted_retained_and_enriched(tmp_path, retain_audit):
     assert report["total"] == 1
     assert report["items"][0]["rule_id"] == "secret-in-output"
     assert secret not in json.dumps(report)
-    assert secret not in json.dumps(store.objects.get(original.payload_ref))
+    assert secret not in json.dumps(store.object_get(original.payload_ref))
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
     enrichment = original.model_copy(update={
@@ -2912,7 +3070,7 @@ def test_context_secret_identifiers_preserve_masked_identity_not_payload(tmp_pat
     assert hashlib.sha256(secret.encode()).hexdigest() in alert["explanation"]
     assert secret not in json.dumps(alert)
     assert secret not in recorded.model_dump_json()
-    payload = store.objects.get(recorded.payload_ref)
+    payload = store.object_get(recorded.payload_ref)
     assert "ghp_" not in json.dumps(payload)
     assert "3456" not in json.dumps(payload)
     assert "[REDACTED]" in json.dumps(payload)
@@ -2976,7 +3134,7 @@ def test_session_secret_reveal_is_scoped_bounded_and_not_persisted(tmp_path):
     with pytest.raises(LookupError):
         store.reveal_secret(other.event_id, identity)
     assert secret not in json.dumps(store.event(event.event_id))
-    assert secret not in json.dumps(store.objects.get(event.payload_ref))
+    assert secret not in json.dumps(store.object_get(event.payload_ref))
     for path in store.home.rglob("*"):
         if path.is_file():
             assert secret.encode() not in path.read_bytes()
@@ -3087,7 +3245,7 @@ def test_context_secret_scan_redacts_values_and_deduplicates_enrichment(tmp_path
     assert report["items"][0]["event_id"] == str(original.event_id)
     assert report["items"][0]["rule_id"] == "secret-in-context"
     assert secret not in json.dumps(report)
-    assert secret not in json.dumps(store.objects.get(original.payload_ref))
+    assert secret not in json.dumps(store.object_get(original.payload_ref))
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
     late_original = store.append(tool_event("user.message"))
@@ -3138,7 +3296,7 @@ def test_real_context_patterns_are_alerted_only_after_redaction(tmp_path, secret
     report = store.threat_alerts(AlertQuery())
     assert report["total"] == 1
     assert secret not in json.dumps(report)
-    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 async def test_secret_context_proxy_alert_is_redacted_and_reviewable(client):
@@ -3558,7 +3716,7 @@ def test_unexpired_aws_signed_url_is_contextual(
         "AWS SigV4 signed URL (not validated)"
     )
     for sensitive in (access_id, signature):
-        assert sensitive not in json.dumps(store.objects.get(event.payload_ref))
+        assert sensitive not in json.dumps(store.object_get(event.payload_ref))
         assert sensitive not in json.dumps(descriptor)
 
 
@@ -3581,7 +3739,9 @@ def test_expired_signed_url_recording_preserves_neighboring_credential(
     store.append(tool_event(kind), {"content": json.dumps(url)})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     other = "ghp_syntheticExpiredUrlNeighbor123456789"
     recorded = store.append(tool_event(kind), {"content": json.dumps(url + " " + other)})
@@ -3594,7 +3754,7 @@ def test_expired_signed_url_recording_preserves_neighboring_credential(
     if redact_local:
         for value in (aws_signed_url["access_id"], aws_signed_url["signature"],
                       aws_signed_url["session"], other):
-            assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+            assert value not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 def test_url_expiry_is_decided_at_capture_without_rewriting_history(
@@ -3686,7 +3846,7 @@ def test_expired_url_query_ignore_covers_only_exact_neighbor(
     identifiers = store.event_payload(recorded.event_id)["context_identifiers"]
     assert sorted(item["ignore_status"] for item in identifiers) == ["ignored", "not_ignored"]
     for value in (first, second, aws_signed_url["signature"]):
-        assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+        assert value not in json.dumps(store.object_get(recorded.payload_ref))
         assert value not in json.dumps(identifiers)
 
 
@@ -3714,7 +3874,7 @@ def test_html_escaped_signed_url_recording_and_neighbor(
     if redact_local:
         for value in (aws_signed_url["access_id"], aws_signed_url["signature"],
                       aws_signed_url["session"], other):
-            assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+            assert value not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("mode,target", [
@@ -3830,7 +3990,7 @@ def test_context_secret_formats_inside_masked_fields(tmp_path, field, secret):
     report = store.threat_alerts(AlertQuery())
     assert report["total"] == 1
     assert recorded.redactions["sensitive_field"] == 1
-    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(store.object_get(recorded.payload_ref))
     assert secret not in json.dumps(report)
 
 
@@ -3864,7 +4024,7 @@ def test_contextual_secret_observability(tmp_path, kind, template, provider):
     assert report["total"] == 1
     descriptor = store.event_payload(recorded.event_id)
     assert provider in json.dumps(descriptor["context_identifiers"])
-    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(store.object_get(recorded.payload_ref))
     assert secret not in json.dumps(recorded.model_dump(mode="json"))
     assert secret not in json.dumps(report)
     assert hashlib.sha256(secret.encode()).hexdigest() in json.dumps(descriptor)
@@ -3887,7 +4047,9 @@ def test_review_metadata_does_not_generate_secret_alerts(tmp_path, payload):
     store.append(tool_event("user.message"), {"content": payload})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
@@ -3910,7 +4072,9 @@ def test_authorization_prose_is_redacted_without_alerts(tmp_path, kind, text):
     assert recorded.redactions["authorization"] > 0
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("kind", ["user.message", "tool.completed"])
@@ -3921,7 +4085,7 @@ def test_masked_assignment_does_not_hide_neighboring_secret(tmp_path, kind, mask
     recorded = store.append(tool_event(kind), {"content": f"token={masked}"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert masked not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert masked not in json.dumps(store.object_get(recorded.payload_ref))
 
     store.append(tool_event(kind), {"content": f"token={masked} password={secret}"})
     store.scan_threats()
@@ -3935,7 +4099,7 @@ def test_similar_assignment_values_still_alert(tmp_path, value):
     recorded = store.append(tool_event("user.message"), {"content": f"token={value}"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
-    assert value not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert value not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 def test_masked_assignment_is_not_retained_in_threat_only_mode(tmp_path):
@@ -3944,7 +4108,9 @@ def test_masked_assignment_is_not_retained_in_threat_only_mode(tmp_path):
     store.append(tool_event("user.message"), {"content": 'token="abcd********"'})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("kind", ["model.request", "tool.completed"])
@@ -3965,7 +4131,9 @@ def test_masked_diagnostic_recording_preserves_neighbors(
     store.append(tool_event(kind), {"content": rendered})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     secret = "ghp_syntheticDiagnosticNeighbor123456789"
     rendered = text + f" password={secret}"
@@ -3975,7 +4143,7 @@ def test_masked_diagnostic_recording_preserves_neighbors(
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["credential_format"] == 1
-    assert secret not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert secret not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("field", ["password", "api_key", "AccountKey"])
@@ -3985,7 +4153,7 @@ def test_structured_masked_diagnostics_do_not_alert(tmp_path, field, value):
     recorded = store.append(tool_event("model.request"), {field: value})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.objects.get(recorded.payload_ref) == {field: "[REDACTED]"}
+    assert store.object_get(recorded.payload_ref) == {field: "[REDACTED]"}
 
 
 @pytest.mark.parametrize("kind", [
@@ -4006,7 +4174,9 @@ def test_assignment_expressions_do_not_alert_without_ignores(
     store.append(tool_event(kind), {"content": f"password={expression}"})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     recorded = store.append(tool_event(kind), {
         "content": f"password={expression} token=synthetic-neighbor",
@@ -4014,7 +4184,7 @@ def test_assignment_expressions_do_not_alert_without_ignores(
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["verified_secret_assignment"] == 1
-    assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+    assert "synthetic-neighbor" not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("kind", [
@@ -4041,7 +4211,9 @@ def test_graphql_and_masked_marker_recording_preserve_neighbors(
     store.append(tool_event(kind), {"content": rendered})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     rendered = text + "\npassword=synthetic-neighbor"
     for _ in range(layers):
@@ -4051,7 +4223,7 @@ def test_graphql_and_masked_marker_recording_preserve_neighbors(
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["verified_secret_assignment"] == 1
     if redact_local:
-        assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+        assert "synthetic-neighbor" not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("kind", [
@@ -4078,7 +4250,7 @@ def test_regex_authorization_alternative_recording_preserves_neighbors(
     assert store.threat_alerts(AlertQuery())["total"] == 1
     assert recorded.redactions["verified_secret_assignment"] == 1
     if redact_local:
-        assert "synthetic-neighbor" not in json.dumps(store.objects.get(recorded.payload_ref))
+        assert "synthetic-neighbor" not in json.dumps(store.object_get(recorded.payload_ref))
 
 
 @pytest.mark.parametrize("payload", [
@@ -4134,7 +4306,9 @@ def test_review_balanced_references_preserve_neighbors(tmp_path, kind, retain_au
     store.append(tool_event(kind), {"content": text})
     store.scan_threats()
     assert store.threat_alerts(AlertQuery())["total"] == 0
-    assert store.trails()["total"] == int(retain_audit)
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == int(retain_audit)
 
     store.append(tool_event(kind), {"content": text + " token=synthetic-neighbor"})
     store.scan_threats()
@@ -4153,7 +4327,7 @@ def test_authorization_placeholder_fields_do_not_alert(tmp_path, text):
     store = Store(tmp_path / "data")
     event = store.append(tool_event("model.request"), {"authorization": text})
     store.scan_threats()
-    assert text not in json.dumps(store.objects.get(event.payload_ref))
+    assert text not in json.dumps(store.object_get(event.payload_ref))
     assert store.threat_alerts(AlertQuery(min_confidence=""))["total"] == 0
 
 
@@ -4175,7 +4349,7 @@ def test_credential_authorization_has_medium_confidence(tmp_path, text, retain_a
     assert alert["confidence"] == "medium"
     assert alert["severity"] == "medium"
     assert event.redactions["verified_authorization"] == 1
-    assert text not in json.dumps(store.objects.get(event.payload_ref))
+    assert text not in json.dumps(store.object_get(event.payload_ref))
     assert store.threat_alerts(AlertQuery(min_confidence="high"))["total"] == 0
 
 
@@ -4290,7 +4464,7 @@ def test_review_sensitive_fragments_never_reach_stored_metadata(tmp_path, kind):
     serialized = json.dumps({
         "event": store.event(event.event_id),
         "descriptor": descriptor,
-        "payload": store.objects.get(event.payload_ref),
+        "payload": store.object_get(event.payload_ref),
         "alerts": store.threat_alerts(AlertQuery()),
         "forwarding": store.forwarding_batch(0),
     }, default=str)
@@ -4309,7 +4483,7 @@ def test_review_stored_sas_fingerprint_and_reveal_exclude_suffix(tmp_path, suffi
     identifier = store.event_payload(event.event_id)["context_identifiers"][0]
     assert identifier["fingerprint"] == hashlib.sha256(secret.encode()).hexdigest()
     assert store.reveal_secret(event.event_id, UUID(identifier["reveal_id"])) == secret
-    assert suffix in json.dumps(store.objects.get(event.payload_ref))
+    assert suffix in json.dumps(store.object_get(event.payload_ref))
 
 
 def test_secret_receipt_upgrade_rescans_once_without_resetting_review(tmp_path):

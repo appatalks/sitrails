@@ -499,7 +499,7 @@ class Monitoring:
     def report(self, options: MonitoringQuery) -> dict[str, JsonValue]:
         anchor = now()
         start, end = time_window(options.after, options.before, anchor)
-        with self.store.connection() as db:
+        with self.store.review_connection() as db:
             rows = db.execute(
                 "SELECT seq,envelope FROM events WHERE kind IN "
                 "('model.response','model.error','model.cancelled','assistant.message',"

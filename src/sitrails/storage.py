@@ -12,16 +12,16 @@ import stat
 import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import lru_cache
 from importlib import import_module
 from importlib.resources import files
 from pathlib import Path
-from threading import RLock
-from typing import BinaryIO
-from uuid import UUID, uuid5
+from threading import RLock, local
+from typing import BinaryIO, cast
+from uuid import UUID, uuid4, uuid5
 
 from pydantic import JsonValue
 
@@ -98,6 +98,8 @@ AUXILIARY_SECRET_RECEIPTS = frozenset({
     "authorization", "unverified_authorization", "secret_assignment",
     "sensitive_field", "reasoning_omitted", "expired_aws_signed_url",
 })
+MAX_TEMP_SOURCE_REVISIONS = 20000
+_temporary_import_context = local()
 
 
 def _experimental_secret_detection_enabled(db: sqlite3.Connection) -> bool:
@@ -399,6 +401,23 @@ class ObjectStore:
             raise ValueError("Object integrity check failed")
         return parse_json(data)
 
+    def size(self, digest: str) -> int:
+        if not DIGEST.fullmatch(digest):
+            raise ValueError("Invalid object digest")
+        path = self.path / digest
+        if path.is_symlink():
+            raise OSError("Symlinked objects are not permitted")
+        return path.stat().st_size
+
+    def remove(self, digest: str) -> bool:
+        if not DIGEST.fullmatch(digest):
+            return False
+        path = self.path / digest
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+            return True
+        return False
+
 
 class Store:
     def __init__(self, home: Path):
@@ -422,6 +441,8 @@ class Store:
         epoch = self.preferences("capture-epoch")
         self.capture_after = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
         preferences = self.preferences()
+        configured = UserPreferences.model_validate(preferences if preferences is not None else {})
+        self.temporary_limit_bytes = configured.temporary_retention_mib * 1024 * 1024
         self.audit_trails_enabled = (
             not isinstance(preferences, dict)
             or preferences.get("audit_trails_enabled") is not False
@@ -436,6 +457,16 @@ class Store:
         self._recent_inputs: OrderedDict[UUID, Event] = OrderedDict()
         self._session_secrets: OrderedDict[str, str] = OrderedDict()
         self._session_secrets_lock = RLock()
+        self._temporary: TemporaryStore | None = None
+        self._temporary_closed = False
+        self._temporary_policy_lock = RLock()
+        self._temporary_policy_dirty = True
+        if not self.audit_trails_enabled:
+            self._temporary = TemporaryStore(
+                max_bytes=self.temporary_limit_bytes, checkpoint_db=self.db,
+            )
+            self._temporary.redaction_enabled = self.redaction_enabled
+            self._temporary.capture_after = self.capture_after
 
     def _remember_secret(self, identity: str, value: str) -> None:
         if len(value.encode()) > 4096:
@@ -447,6 +478,14 @@ class Store:
                 self._session_secrets.popitem(last=False)
 
     def reveal_secret(self, event_id: UUID, identity: UUID) -> str:
+        with self._temporary_policy_lock:
+            if self._temporary is not None:
+                with self._temporary.connection() as db:
+                    temporary = db.execute(
+                        "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
+                    ).fetchone()
+                if temporary is not None:
+                    return self._temporary.reveal_secret(event_id, identity)
         identifiers = self.event_payload(event_id)["context_identifiers"]
         if not isinstance(identifiers, list) or not any(
             isinstance(item, dict) and item.get("reveal_id") == str(identity)
@@ -461,7 +500,7 @@ class Store:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db, timeout=5)
+        connection = sqlite3.connect(self.db, timeout=5, uri=True)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=5000")
@@ -470,6 +509,138 @@ class Store:
                 yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def review_connection(self) -> Iterator[sqlite3.Connection]:
+        with self._temporary_policy_lock:
+            with self._review_connection_locked() as connection:
+                yield connection
+
+    @contextmanager
+    def _review_connection_locked(self) -> Iterator[sqlite3.Connection]:
+        temporary = self._temporary
+        with temporary._budget_lock if temporary is not None else nullcontext():
+            with self.connection() as connection:
+                if temporary is None:
+                    yield connection
+                    return
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute(
+                    "ATTACH DATABASE ? AS temporary_evidence", (temporary._uri,),
+                )
+                choose_temporary_title = (
+                    "p.title IS NULL OR (t.title IS NOT NULL AND "
+                    "((p.title_kind='memory' AND t.title_kind='user_input') OR "
+                    "(p.title_kind=t.title_kind AND t.title_timestamp<p.title_timestamp)))"
+                )
+                title_columns = ",".join(
+                    f"CASE WHEN {choose_temporary_title} THEN t.{name} ELSE p.{name} END AS {name}"
+                    for name in ("title", "title_event_id", "title_timestamp", "title_kind")
+                )
+                connection.executescript(
+                    "CREATE TEMP VIEW trails (trail_id,started_at,last_activity,ended_at,status,"
+                    "active_count,request_count,model,agent,error_count,cancelled_count,tokens,"
+                    "capture_mode,title,title_event_id,title_timestamp,title_kind) AS "
+                    "SELECT t.trail_id,min(t.started_at,coalesce(p.started_at,t.started_at)),"
+                    "max(t.last_activity,coalesce(p.last_activity,t.last_activity)),"
+                    "CASE WHEN t.status='active' OR p.status='active' "
+                    "OR t.active_count+coalesce(p.active_count,0)>0 THEN NULL "
+                    "ELSE max(coalesce(t.ended_at,''),coalesce(p.ended_at,'')) END,"
+                    "CASE WHEN t.status='active' OR p.status='active' "
+                    "OR t.active_count+coalesce(p.active_count,0)>0 THEN 'active' "
+                    "WHEN t.status='error' OR p.status='error' THEN 'error' "
+                    "WHEN t.status='cancelled' OR p.status='cancelled' THEN 'cancelled' "
+                    "ELSE 'ok' END,"
+                    "t.active_count+coalesce(p.active_count,0),"
+                    "CASE WHEN p.trail_id IS NOT NULL AND t.capture_mode='session' "
+                    "AND EXISTS(SELECT 1 FROM temporary_evidence.events e "
+                    "WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.name')='Copilot VS Code session') "
+                    "THEN (SELECT count(DISTINCT coalesce("
+                    "json_extract(e.envelope,'$.attributes.request_id'),e.event_id)) "
+                    "FROM events e WHERE e.trail_id=t.trail_id AND e.kind='user.message') "
+                    "WHEN p.trail_id IS NOT NULL AND t.capture_mode='session' "
+                    "AND EXISTS(SELECT 1 FROM temporary_evidence.events e "
+                    "WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.name')='EVA SQLite') "
+                    "THEN (SELECT count(DISTINCT coalesce("
+                    "json_extract(e.envelope,'$.attributes.source_row_id'),e.event_id)) "
+                    "FROM events e WHERE e.trail_id=t.trail_id AND e.kind='eva.turn.user') "
+                    "WHEN p.trail_id IS NOT NULL AND t.capture_mode='session' "
+                    "AND EXISTS(SELECT 1 FROM temporary_evidence.events e "
+                    "WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.type')='copilot_otel') "
+                    "THEN (SELECT count(DISTINCT json_extract(e.envelope,'$.span_id')) "
+                    "FROM events e WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.type')='copilot_otel' AND "
+                    "json_extract(e.envelope,'$.attributes.operation')='chat') "
+                    "ELSE t.request_count+coalesce(p.request_count,0) END,"
+                    "CASE WHEN p.last_activity>t.last_activity THEN p.model ELSE t.model END,"
+                    "CASE WHEN p.last_activity>t.last_activity THEN p.agent ELSE t.agent END,"
+                    "t.error_count+coalesce(p.error_count,0),"
+                    "t.cancelled_count+coalesce(p.cancelled_count,0),"
+                    "CASE WHEN p.trail_id IS NOT NULL AND t.capture_mode='session' "
+                    "AND EXISTS(SELECT 1 FROM temporary_evidence.events e "
+                    "WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.name')='Copilot VS Code session') "
+                    "THEN (SELECT sum(coalesce(input_tokens,0)+coalesce(output_tokens,0)) "
+                    "FROM (SELECT json_extract(e.envelope,'$.attributes.usage.input_tokens') "
+                    "input_tokens,json_extract(e.envelope,'$.attributes.usage.output_tokens') "
+                    "output_tokens,row_number() OVER (PARTITION BY coalesce("
+                    "json_extract(e.envelope,'$.attributes.request_id'),e.event_id) "
+                    "ORDER BY e.timestamp DESC,e.seq DESC) rank FROM events e "
+                    "WHERE e.trail_id=t.trail_id AND e.kind='assistant.message') "
+                    "WHERE rank=1 AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL)) "
+                    "WHEN p.trail_id IS NOT NULL AND t.capture_mode='session' "
+                    "AND EXISTS(SELECT 1 FROM temporary_evidence.events e "
+                    "WHERE e.trail_id=t.trail_id AND "
+                    "json_extract(e.envelope,'$.source.type')='copilot_otel') "
+                    "THEN (SELECT sum(coalesce(json_extract(e.envelope,"
+                    "'$.attributes.usage.input_tokens'),0)+coalesce(json_extract(e.envelope,"
+                    "'$.attributes.usage.output_tokens'),0)) FROM events e "
+                    "WHERE e.trail_id=t.trail_id AND e.kind='usage.reported' "
+                    "AND json_extract(e.envelope,'$.source.type')='copilot_otel') "
+                    "WHEN t.tokens IS NULL AND p.tokens IS NULL THEN NULL "
+                    "ELSE coalesce(t.tokens,0)+coalesce(p.tokens,0) END,"
+                    "t.capture_mode," + title_columns + " "
+                    "FROM temporary_evidence.trails t LEFT JOIN main.trails p "
+                    "ON p.trail_id=t.trail_id UNION ALL "
+                    "SELECT * FROM main.trails WHERE trail_id NOT IN "
+                    "(SELECT trail_id FROM temporary_evidence.trails);"
+                    "CREATE TEMP VIEW events AS "
+                    "SELECT seq+(SELECT coalesce(max(seq),0) FROM main.events) AS seq,"
+                    "event_id,trail_id,timestamp,kind,status,envelope,search_text "
+                    "FROM temporary_evidence.events UNION ALL "
+                    "SELECT * FROM main.events WHERE event_id NOT IN "
+                    "(SELECT event_id FROM temporary_evidence.events);"
+                    "CREATE TEMP VIEW relationships AS "
+                    "SELECT * FROM temporary_evidence.relationships UNION ALL "
+                    "SELECT relationship_id,source_event_id,target_event_id,envelope "
+                    "FROM temporary_evidence.external_relationships WHERE relationship_id "
+                    "NOT IN (SELECT relationship_id FROM temporary_evidence.relationships) "
+                    "UNION ALL "
+                    "SELECT * FROM main.relationships WHERE relationship_id NOT IN "
+                    "(SELECT relationship_id FROM temporary_evidence.relationships) "
+                    "AND relationship_id NOT IN "
+                    "(SELECT relationship_id FROM temporary_evidence.external_relationships);"
+                    "CREATE TEMP VIEW threat_alerts AS "
+                    "SELECT * FROM main.threat_alerts UNION ALL "
+                    "SELECT * FROM temporary_evidence.threat_alerts WHERE alert_id NOT IN "
+                    "(SELECT alert_id FROM main.threat_alerts);"
+                    "CREATE TEMP VIEW threat_suppressions AS "
+                    "SELECT * FROM main.threat_suppressions UNION "
+                    "SELECT * FROM temporary_evidence.threat_suppressions;"
+                )
+                yield connection
+
+    def object_get(self, digest: str) -> JsonValue:
+        try:
+            return self.objects.get(digest)
+        except FileNotFoundError:
+            with self._temporary_policy_lock:
+                if self._temporary is None:
+                    raise
+                return self._temporary.objects.get(digest)
 
     def migrate(self) -> None:
         with self.connection() as db:
@@ -560,11 +731,18 @@ class Store:
         days = preferences.get("retention_days", 0) if isinstance(preferences, dict) else 0
         return days if type(days) is int and days in {0, 1, 3, 7, 14, 30, 90} else 0
 
+    def _expire_external_relationships(self, db: sqlite3.Connection) -> None:
+        return None
+
     def expire_evidence(self, anchor: datetime | None = None) -> dict[str, int]:
         days = self.retention_days()
         counts = {"trails": 0, "events": 0, "objects": 0}
+        temporary_counts = dict(counts)
+        if self._temporary is not None:
+            self._sync_temporary_policy()
+            temporary_counts = self._temporary.expire_evidence(anchor)
         if not days:
-            return counts
+            return temporary_counts
         cutoff = ((anchor or now()) - timedelta(days=days)).isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -574,7 +752,7 @@ class Store:
             )
             counts["trails"] = db.execute("SELECT count(*) FROM expired_trails").fetchone()[0]
             if not counts["trails"]:
-                return counts
+                return temporary_counts
             db.execute(
                 "CREATE TEMP TABLE expired_events AS SELECT event_id,envelope FROM events "
                 "WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
@@ -584,6 +762,12 @@ class Store:
                 "SELECT DISTINCT json_extract(envelope,'$.payload_ref') digest "
                 "FROM expired_events WHERE json_extract(envelope,'$.payload_ref') IS NOT NULL"
             ).fetchall()
+            reveal_ids = [
+                row[0] for row in db.execute(
+                    "SELECT json_extract(identifier.value,'$.reveal_id') FROM expired_events e,"
+                    "json_each(e.envelope,'$.attributes.context_identifiers') identifier"
+                ) if isinstance(row[0], str)
+            ]
             db.execute(
                 "UPDATE trails SET title_event_id=NULL,title=NULL,title_timestamp=NULL,"
                 "title_kind=NULL WHERE title_event_id IN (SELECT event_id FROM expired_events)"
@@ -593,6 +777,7 @@ class Store:
                 "(SELECT event_id FROM expired_events) OR target_event_id IN "
                 "(SELECT event_id FROM expired_events)"
             )
+            self._expire_external_relationships(db)
             db.execute(
                 "DELETE FROM sdk_records WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
             )
@@ -612,11 +797,12 @@ class Store:
                     "SELECT 1 FROM events WHERE json_extract(envelope,'$.payload_ref')=? LIMIT 1",
                     (digest,),
                 ).fetchone() is None:
-                    path = self.objects.path / digest
-                    if path.is_file() and not path.is_symlink():
-                        path.unlink()
+                    if self.objects.remove(digest):
                         counts["objects"] += 1
-        return counts
+        with self._session_secrets_lock:
+            for identity in reveal_ids:
+                self._session_secrets.pop(identity, None)
+        return {key: counts[key] + temporary_counts[key] for key in counts}
 
     def purge_evidence(self) -> dict[str, int]:
         if self._lock is not None:
@@ -857,6 +1043,8 @@ class Store:
                 "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                 "evaluated=0,unavailable=0"
             )
+        with self._temporary_policy_lock:
+            self._temporary_policy_dirty = True
 
     def delete_alert_rule(self, rule_id: str) -> None:
         if not rule_id.startswith("custom-"):
@@ -870,8 +1058,19 @@ class Store:
             ignores = [item for item in self._alert_ignores(db) if item.rule_id != rule_id]
             encoded = AlertRuleBundle(rules=remaining, ignores=ignores).model_dump_json()
             db.execute("UPDATE preferences SET value=? WHERE key='alert-rules'", (encoded,))
+        with self._temporary_policy_lock:
+            self._temporary_policy_dirty = True
 
     def alert_ignore_draft(self, alert_id: UUID) -> dict[str, JsonValue]:
+        with self._temporary_policy_lock:
+            if self._temporary is not None:
+                with self._temporary.connection() as db:
+                    temporary = db.execute(
+                        "SELECT 1 FROM threat_alerts WHERE alert_id=?", (str(alert_id),)
+                    ).fetchone()
+                if temporary is not None:
+                    self._sync_temporary_policy()
+                    return self._temporary.alert_ignore_draft(alert_id)
         with self.connection() as db:
             alert = db.execute(
                 "SELECT event_id,rule_id,title FROM threat_alerts WHERE alert_id=?",
@@ -942,6 +1141,15 @@ class Store:
             return {"entry": entry, "candidates": []}
 
     def scan_threats(self, limit: int = 200) -> None:
+        with self._temporary_policy_lock:
+            self._scan_threats_locked(limit)
+
+    def _scan_threats_locked(self, limit: int) -> None:
+        if self._temporary is not None:
+            self._sync_temporary_policy()
+            self._temporary.scan_threats(limit)
+        if not self.audit_trails_enabled:
+            return
         with self.connection() as db:
             state = db.execute(
                 "SELECT EXISTS(SELECT 1 FROM events WHERE seq>threat_scan.last_seq),"
@@ -1162,6 +1370,34 @@ class Store:
         return matches
 
     def threat_alerts(self, options: AlertQuery) -> dict[str, JsonValue]:
+        with self._temporary_policy_lock:
+            return self._threat_alerts_locked(options)
+
+    def _threat_alerts_locked(self, options: AlertQuery) -> dict[str, JsonValue]:
+        if self._temporary is None:
+            return self._stored_threat_alerts(options)
+        stored = self._stored_threat_alerts(options, combined=True)
+        temporary = self._temporary._stored_threat_alerts(
+            options.model_copy(update={"limit": 1, "offset": 0, "include_sources": False}),
+        )
+        stored_coverage = stored["coverage"]
+        temporary_coverage = temporary["coverage"]
+        assert isinstance(stored_coverage, dict) and isinstance(temporary_coverage, dict)
+        for field in ("checked", "tool_events", "evaluated", "unavailable"):
+            stored_coverage[field] = (
+                int(str(stored_coverage[field])) + int(str(temporary_coverage[field]))
+            )
+        saved_pending = int(str(stored_coverage["pending"]))
+        stored_coverage["pending"] = (
+            (saved_pending if self.audit_trails_enabled else 0)
+            + int(str(temporary_coverage["pending"]))
+        )
+        stored_coverage["saved_pending_paused"] = 0 if self.audit_trails_enabled else saved_pending
+        return stored
+
+    def _stored_threat_alerts(
+        self, options: AlertQuery, *, combined: bool = False,
+    ) -> dict[str, JsonValue]:
         lower, upper = time_window(options.after, options.before)
         conditions = []
         values: list[str | int] = []
@@ -1180,7 +1416,7 @@ class Store:
                 conditions.append(f"timestamp{operator}?")
                 values.append(bound)
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
-        with self.connection() as db:
+        with (self.review_connection() if combined else self.connection()) as db:
             db.execute("BEGIN")
             experimental_enabled = _experimental_secret_detection_enabled(db)
             visibility = ""
@@ -1191,7 +1427,9 @@ class Store:
                 )
                 # Removing TEXT affinity lets SQLite search the enrichment expression index.
                 enrichment = (
-                    "SELECT 1 FROM events e INDEXED BY events_enrichment "
+                    "SELECT 1 FROM events e "
+                    + ("" if combined else "INDEXED BY events_enrichment ")
+                    +
                     "WHERE e.kind='capture.payload' "
                     "AND json_extract(e.envelope,'$.attributes.enriches_event_id')=+a.event_id "
                     "AND e.trail_id=a.trail_id AND "
@@ -1223,10 +1461,10 @@ class Store:
                 + " ORDER BY a.timestamp DESC,a.alert_id LIMIT ? OFFSET ?",
                 [*values, options.limit, options.offset],
             ).fetchall()
-            coverage = dict(db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone())
+            coverage = dict(db.execute("SELECT * FROM main.threat_scan WHERE id=1").fetchone())
             coverage.pop("id")
             coverage["pending"] = db.execute(
-                "SELECT count(*) FROM events WHERE seq>?", (coverage["last_seq"],)
+                "SELECT count(*) FROM main.events WHERE seq>?", (coverage["last_seq"],)
             ).fetchone()[0]
             sources: list[str] = []
             if options.include_sources and visibility:
@@ -1259,13 +1497,23 @@ class Store:
             "No alerts does not establish safety. Missing context/redaction counts or redacted, "
             "missing, unsupported or oversized arguments can hide activity. "
             "Saved-file sequences require retained evidence from the same Trail and source "
-            "within ten minutes, limited to 64 preceding tool observations. Threat-only "
-            "retention can discard prerequisites; recovered downloads recheck at most 64 "
+            "within ten minutes, limited to 64 preceding tool observations. Prior threat-only "
+            "recording and temporary Trail eviction can discard prerequisites; recovered downloads "
+            "recheck at most 64 "
             "following tool observations. "
             "Counts include enrichment observations.",
         }
 
     def review_alert(self, alert_id: UUID, action: str) -> None:
+        with self._temporary_policy_lock:
+            if self._temporary is not None:
+                with self.connection() as db:
+                    saved = db.execute(
+                        "SELECT 1 FROM threat_alerts WHERE alert_id=?", (str(alert_id),)
+                    ).fetchone()
+                if saved is None:
+                    self._temporary.review_alert(alert_id, action)
+                    return
         with self.connection() as db:
             row = db.execute(
                 "SELECT trail_id,rule_id FROM threat_alerts WHERE alert_id=?", (str(alert_id),)
@@ -1612,6 +1860,11 @@ class Store:
         payload: JsonValue = None,
         relations: list[Relationship] | None = None,
     ) -> Event:
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                temporary = self._temporary_for_capture()
+                self._sync_temporary_policy()
+                return temporary.append(event, payload, relations)
         if not self._should_record(event, payload):
             return self._sanitize_event(event, payload)[0]
         with self.connection() as db:
@@ -1687,6 +1940,8 @@ class Store:
             )
 
     def sdk_seen(self, trail: UUID, original_id: str, generation: UUID) -> bool:
+        if self._temporary is not None and self._temporary.sdk_seen(trail, original_id, generation):
+            return True
         with self.connection() as db:
             return db.execute(
                 "SELECT 1 FROM sdk_records WHERE trail_id=? AND record_id=? AND generation=?",
@@ -1694,6 +1949,10 @@ class Store:
             ).fetchone() is not None
 
     def sdk_event(self, trail: UUID, original_id: str) -> Event | None:
+        if self._temporary is not None:
+            event = self._temporary.sdk_event(trail, original_id)
+            if event is not None:
+                return event
         with self.connection() as db:
             row = db.execute(
                 "SELECT e.envelope FROM sdk_records r JOIN events e ON e.event_id=r.event_id "
@@ -1708,6 +1967,10 @@ class Store:
         return Event.model_validate_json(row[0]) if row is not None else None
 
     def sdk_tool(self, trail: UUID, call: str) -> Event | None:
+        if self._temporary is not None:
+            event = self._temporary.sdk_tool(trail, call)
+            if event is not None:
+                return event
         with self.connection() as db:
             row = db.execute(
                 "SELECT envelope FROM events WHERE trail_id=? "
@@ -1766,7 +2029,7 @@ class Store:
                     ref = enrichment[0]
             payload: JsonValue = None
             if ref:
-                if (self.objects.path / ref).stat().st_size > max_bytes - size:
+                if self.objects.size(ref) > max_bytes - size:
                     truncated = True
                 else:
                     payload = self.objects.get(ref)
@@ -1791,6 +2054,18 @@ class Store:
         incremental: bool = False,
         session_counts: tuple[int, int] | None = None,
     ) -> int:
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                temporary = self._temporary_for_capture()
+                self._sync_temporary_policy()
+                if checkpoint is None and batch.events:
+                    return self._import_temporary_revisions(
+                        batch, temporary, incremental, session_counts,
+                    )
+                return temporary.import_session(
+                    batch, checkpoint=checkpoint, sdk_links=sdk_links,
+                    incremental=incremental, session_counts=session_counts,
+                )
         if len(batch.events) > 10000:
             raise ValueError("Session import exceeds the 10000-event limit")
         if any(event.trail_id != batch.trail_id for event, _ in batch.events):
@@ -2019,7 +2294,157 @@ class Store:
                 self._checkpoint(db, checkpoint)
         return inserted
 
+    def _import_temporary_revisions(
+        self, batch: TrailImport, temporary: TemporaryStore,
+        incremental: bool, session_counts: tuple[int, int] | None,
+    ) -> int:
+        source = "temporary-source-revisions:" + hashlib.sha256(
+            str(batch.trail_id).encode(),
+        ).hexdigest()
+        with temporary._budget_lock:
+            saved = self.source_checkpoint(source) or {}
+            revisions = saved.get("event_ids", [])
+            relationship_revisions = saved.get("relationship_ids", [])
+            if not isinstance(revisions, list) or not all(
+                isinstance(item, str) and DIGEST.fullmatch(item) for item in revisions
+            ) or not isinstance(relationship_revisions, list) or not all(
+                isinstance(item, str) and DIGEST.fullmatch(item) for item in relationship_revisions
+            ):
+                raise ValueError("Invalid temporary source revision checkpoint")
+            seen = {str(item) for item in revisions}
+            seen_relationships = {str(item) for item in relationship_revisions}
+            keyed = []
+            for event, payload in batch.events:
+                clean = sanitize(payload, omit_reasoning=False, identify=True)
+                revision = hashlib.sha256(canonical({
+                    "event_id": str(event.event_id), "payload": clean.value,
+                    "redactions": dict(clean.counts),
+                    "identifiers": cast(JsonValue, clean.identifiers),
+                })).hexdigest()
+                keyed.append((event, payload, revision))
+            keyed_relationships = [
+                (edge, hashlib.sha256(canonical(
+                    sanitize(edge.model_dump(mode="json"), omit_reasoning=False).value,
+                )).hexdigest()) for edge in batch.relationships
+            ]
+            incoming = {str(event.event_id) for event, _, _ in keyed}
+            endpoints = incoming | {
+                str(endpoint) for edge in batch.relationships
+                for endpoint in (edge.source_event_id, edge.target_event_id)
+            }
+            identities = sorted(endpoints)
+            existing: set[str] = set()
+            with temporary.connection() as db:
+                for offset in range(0, len(identities), 500):
+                    part = identities[offset:offset + 500]
+                    existing.update(row[0] for row in db.execute(
+                        "SELECT event_id FROM events WHERE event_id IN ("
+                        + ",".join("?" for _ in part) + ")", part,
+                    ))
+            retained = [
+                (event, payload) for event, payload, revision in keyed
+                if revision not in seen or str(event.event_id) in existing
+            ]
+            updated = seen | {revision for _, _, revision in keyed}
+            updated_relationships = seen_relationships | {
+                revision for _, revision in keyed_relationships
+            }
+            if len(updated) + len(updated_relationships) > MAX_TEMP_SOURCE_REVISIONS:
+                from sitrails.capture import CaptureFormatError
+
+                raise CaptureFormatError("Temporary source revision checkpoint exceeds its limit")
+            available = existing | {str(event.event_id) for event, _ in retained}
+            saved_endpoints: set[str] = set()
+            missing = sorted(endpoints - available)
+            saved_relationships: set[str] = set()
+            relation_ids = [str(edge.relationship_id) for edge, _ in keyed_relationships]
+            with self.connection() as db:
+                for offset in range(0, len(missing), 500):
+                    part = missing[offset:offset + 500]
+                    saved_endpoints.update(row[0] for row in db.execute(
+                        "SELECT event_id FROM events WHERE event_id IN ("
+                        + ",".join("?" for _ in part) + ")", part,
+                    ))
+                for offset in range(0, len(relation_ids), 500):
+                    part = relation_ids[offset:offset + 500]
+                    saved_relationships.update(row[0] for row in db.execute(
+                        "SELECT relationship_id FROM relationships WHERE relationship_id IN ("
+                        + ",".join("?" for _ in part) + ")", part,
+                    ))
+            external = [
+                edge for edge, revision in keyed_relationships
+                if str(edge.source_event_id) in available | saved_endpoints
+                and str(edge.target_event_id) in available | saved_endpoints
+                and (str(edge.source_event_id) not in available
+                     or str(edge.target_event_id) not in available)
+                and revision not in seen_relationships
+                and str(edge.relationship_id) not in saved_relationships
+            ]
+            checkpoint_value: dict[str, JsonValue] = {
+                "event_ids": cast(JsonValue, sorted(updated)),
+                "relationship_ids": cast(JsonValue, sorted(updated_relationships)),
+            }
+            if not retained:
+                if external:
+                    temporary.import_external_relationships(
+                        batch, external, (source, checkpoint_value),
+                    )
+                return 0
+            filtered = replace(
+                batch, events=retained,
+                relationships=[
+                    edge for edge in batch.relationships
+                    if str(edge.source_event_id) in available
+                    and str(edge.target_event_id) in available
+                ],
+                started_at=min(event.timestamp for event, _ in retained),
+            )
+            inserted = temporary.import_session(
+                filtered, checkpoint=(source, checkpoint_value),
+                incremental=incremental, session_counts=session_counts,
+                external_relationships=external,
+            )
+            if batch.events[0][0].source.name == "Copilot VS Code session":
+                with temporary.connection() as db:
+                    count = db.execute(
+                        "SELECT count(DISTINCT coalesce("
+                        "json_extract(envelope,'$.attributes.request_id'),event_id)) FROM events "
+                        "WHERE trail_id=? AND kind='user.message'", (str(batch.trail_id),),
+                    ).fetchone()[0]
+                    db.execute(
+                        "UPDATE trails SET request_count=? WHERE trail_id=?",
+                        (count, str(batch.trail_id)),
+                    )
+            return inserted
+
+    def filter_temporary_native_preview(self, batch: TrailImport) -> TrailImport:
+        if self.audit_trails_enabled or self._temporary is None:
+            return batch
+        identities = [str(event.event_id) for event, _ in batch.events]
+        visible: set[str] = set()
+        with self.review_connection() as db:
+            for offset in range(0, len(identities), 500):
+                part = identities[offset:offset + 500]
+                visible.update(row[0] for row in db.execute(
+                    "SELECT event_id FROM events WHERE event_id IN ("
+                    + ",".join("?" for _ in part) + ")", part,
+                ))
+        return replace(
+            batch,
+            events=[(event, payload) for event, payload in batch.events
+                    if str(event.event_id) in visible],
+            relationships=[edge for edge in batch.relationships
+                           if str(edge.source_event_id) in visible
+                           and str(edge.target_event_id) in visible],
+        )
+
     def refresh_otel_trace_stats(self, trail_id: UUID) -> None:
+        if not self.audit_trails_enabled:
+            temporary = self._temporary_for_capture()
+            with temporary._budget_lock:
+                temporary.refresh_otel_trace_stats(trail_id)
+                temporary._enforce_limit()
+            return
         with self.connection() as db:
             request_count = db.execute(
                 "SELECT count(DISTINCT json_extract(envelope,'$.span_id')) FROM events "
@@ -2049,6 +2474,12 @@ class Store:
             )
 
     def link_otel_trace_relationships(self, trail_id: UUID) -> None:
+        if not self.audit_trails_enabled:
+            temporary = self._temporary_for_capture()
+            with temporary._budget_lock:
+                temporary.link_otel_trace_relationships(trail_id)
+                temporary._enforce_limit()
+            return
         with self.connection() as db:
             rows = db.execute(
                 "SELECT envelope FROM events WHERE trail_id=? "
@@ -2120,7 +2551,16 @@ class Store:
             self._relationships(db, pending)
 
     def event_payload(self, event_id: UUID) -> dict[str, JsonValue]:
-        with self.connection() as db:
+        with self._temporary_policy_lock:
+            if self._temporary is not None:
+                with self._temporary.connection() as db:
+                    temporary = db.execute(
+                        "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
+                    ).fetchone()
+                if temporary is not None:
+                    self._sync_temporary_policy()
+                    return self._temporary.event_payload(event_id)
+        with self.review_connection() as db:
             row = db.execute(
                 "SELECT envelope FROM events WHERE event_id=?", (str(event_id),)
             ).fetchone()
@@ -2192,7 +2632,7 @@ class Store:
                             for item in identifiers
                         )):
                     try:
-                        payload = self.objects.get(selected.payload_ref)
+                        payload = self.object_get(selected.payload_ref)
                         regenerated = sanitize(
                             payload, omit_reasoning=False, identify=True, include_originals=True,
                         ).identifiers
@@ -2227,7 +2667,7 @@ class Store:
         }
 
     def event(self, event_id: UUID) -> JsonValue:
-        with self.connection() as db:
+        with self.review_connection() as db:
             row = db.execute(
                 "SELECT envelope FROM events WHERE event_id=?", (str(event_id),)
             ).fetchone()
@@ -2236,6 +2676,12 @@ class Store:
         return parse_json(row[0])
 
     def begin(self, event: Event, payload: JsonValue) -> None:
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                temporary = self._temporary_for_capture()
+                self._sync_temporary_policy()
+                temporary.begin(event, payload)
+            return
         if not self._should_record(event, payload):
             return
         with self.connection() as db:
@@ -2256,6 +2702,11 @@ class Store:
         status: Status,
         tokens: int | None = None,
     ) -> None:
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                temporary = self._temporary_for_capture()
+                temporary.finish(events, relations, status, tokens)
+            return
         if not self.audit_trails_enabled:
             self._finish_threat_request(events, relations, status)
             return
@@ -2380,19 +2831,48 @@ class Store:
             "events": "event_count",
             "duration": "activity_duration_ms",
         }[options.sort]
-        with self.connection() as db:
+        with self.review_connection() as db:
             total = db.execute("SELECT count(*) FROM trails t" + where, params).fetchone()[0]
             rows = db.execute(
                 SUMMARY + where + f" ORDER BY {order_by} {options.order.upper()},t.trail_id "
                 "LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
-        return {"items": [dict(row) for row in rows], "total": total}
+            items = self._label_trail_retention(db, rows)
+        return {"items": items, "total": total}
+
+    def _label_trail_retention(
+        self, db: sqlite3.Connection, rows: list[sqlite3.Row],
+    ) -> list[dict[str, JsonValue]]:
+        items: list[dict[str, JsonValue]] = [dict(row) for row in rows]
+        if not items:
+            return items
+        if self._temporary is None:
+            mode = "temporary" if isinstance(self, TemporaryStore) else "saved"
+            for item in items:
+                item["retention"] = mode
+            return items
+        identities = [str(item["trail_id"]) for item in items]
+        placeholders = ",".join("?" for _ in identities)
+        saved = {row[0] for row in db.execute(
+            f"SELECT trail_id FROM main.trails WHERE trail_id IN ({placeholders})", identities,
+        )}
+        temporary = {row[0] for row in db.execute(
+            "SELECT trail_id FROM temporary_evidence.trails "
+            f"WHERE trail_id IN ({placeholders})", identities,
+        )}
+        for item in items:
+            identity = str(item["trail_id"])
+            item["retention"] = (
+                "mixed" if identity in saved and identity in temporary
+                else "temporary" if identity in temporary else "saved"
+            )
+        return items
 
     def facets(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {}
         truncated = False
-        with self.connection() as db:
+        with self.review_connection() as db:
             for name, path in (
                 ("sources", "source.type"),
                 ("models", "attributes.model"),
@@ -2409,12 +2889,20 @@ class Store:
         return result
 
     def trail(self, trail_id: UUID) -> dict[str, JsonValue] | None:
+        with self.review_connection() as db:
+            row = db.execute(SUMMARY + " WHERE t.trail_id=?", (str(trail_id),)).fetchone()
+            return self._label_trail_retention(db, [row])[0] if row else None
+
+    def recording_trail(self, trail_id: UUID) -> dict[str, JsonValue] | None:
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                return self._temporary_for_capture().trail(trail_id)
         with self.connection() as db:
             row = db.execute(SUMMARY + " WHERE t.trail_id=?", (str(trail_id),)).fetchone()
         return dict(row) if row else None
 
     def active_session_count(self) -> int:
-        with self.connection() as db:
+        with self.review_connection() as db:
             row = db.execute(
                 "SELECT count(*) FROM trails WHERE capture_mode='session' AND status='active'"
             ).fetchone()
@@ -2444,8 +2932,78 @@ class Store:
                     (canonical(self.audit_resume_after.isoformat()).decode(),),
                 )
         if key == "user-settings" and isinstance(value, dict):
+            configured = UserPreferences.model_validate(value)
+            self.temporary_limit_bytes = configured.temporary_retention_mib * 1024 * 1024
             self.audit_trails_enabled = value.get("audit_trails_enabled") is not False
             self.redaction_enabled = value.get("redaction_enabled") is not False
+            if not self.audit_trails_enabled and self._temporary is None:
+                self._temporary = TemporaryStore(
+                    max_bytes=self.temporary_limit_bytes, checkpoint_db=self.db,
+                )
+                self._temporary.capture_after = self.capture_after
+            if self._temporary is not None:
+                self._temporary.redaction_enabled = self.redaction_enabled
+                self._temporary.set_limit(self.temporary_limit_bytes)
+        if key in {"user-settings", "alert-rules"}:
+            with self._temporary_policy_lock:
+                self._temporary_policy_dirty = True
+
+    def temporary_retention_status(self) -> dict[str, JsonValue]:
+        with self._temporary_policy_lock:
+            temporary = self._temporary
+            if temporary is None:
+                return {
+                    "enabled": False, "limit_bytes": self.temporary_limit_bytes,
+                    "usage_bytes": 0, "evicted_trails": 0, "trail_count": 0,
+                }
+            with temporary._budget_lock:
+                with temporary.connection() as db:
+                    trail_count = db.execute("SELECT count(*) FROM trails").fetchone()[0]
+                return {
+                    "enabled": not self.audit_trails_enabled, "limit_bytes": temporary.max_bytes,
+                    "usage_bytes": temporary.usage_bytes,
+                    "evicted_trails": temporary.evicted_trails, "trail_count": trail_count,
+                }
+
+    def close_temporary(self) -> None:
+        with self._temporary_policy_lock:
+            temporary = self._temporary
+            self._temporary = None
+            self._temporary_closed = True
+            if temporary is not None:
+                temporary.close()
+
+    def _temporary_for_capture(self) -> TemporaryStore:
+        with self._temporary_policy_lock:
+            if self._temporary_closed:
+                raise OSError("temporary storage is closed")
+            if self._temporary is None:
+                self._temporary = TemporaryStore(
+                    max_bytes=self.temporary_limit_bytes, checkpoint_db=self.db,
+                )
+                self._temporary.redaction_enabled = self.redaction_enabled
+                self._temporary.capture_after = self.capture_after
+                self._temporary_policy_dirty = True
+            return self._temporary
+
+    def _sync_temporary_policy(self) -> None:
+        with self._temporary_policy_lock:
+            if self._temporary is None or not self._temporary_policy_dirty:
+                return
+            rules = self.preferences("alert-rules")
+            if rules is not None and rules != self._temporary.preferences("alert-rules"):
+                self._temporary.save_preferences(rules, "alert-rules")
+                with self._temporary.connection() as db:
+                    db.execute(
+                        "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                        "evaluated=0,unavailable=0"
+                    )
+            preferences = self.preferences()
+            if isinstance(preferences, dict):
+                desired = {**preferences, "audit_trails_enabled": True}
+                if desired != self._temporary.preferences():
+                    self._temporary.save_preferences(desired)
+            self._temporary_policy_dirty = False
 
     def events(
         self,
@@ -2458,7 +3016,7 @@ class Store:
         clauses, params = event_conditions(options)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         order = "timestamp,seq" if options.order == "time" else "seq"
-        with self.connection() as db:
+        with self.review_connection() as db:
             db.execute("BEGIN")
             event_rows = _grouped_event_rows(db, trail_id) if options.turn else EVENT_ROWS
             total = db.execute(
@@ -2529,7 +3087,7 @@ class Store:
         options = options or EventQuery(order="time", include_details=False)
         clauses, params = event_conditions(options.model_copy(update={"turn": "", "at": ""}))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        with self.connection() as db:
+        with self.review_connection() as db:
             db.execute("BEGIN")
             event_rows = _grouped_event_rows(db, trail_id)
             rows = db.execute(
@@ -2565,7 +3123,7 @@ class Store:
                 f"OR r.target_event_id IN ({placeholders}))"
             )
             params.extend([str(item) for item in event_ids] * 2)
-        with self.connection() as db:
+        with self.review_connection() as db:
             rows = db.execute(
                 "SELECT r.envelope FROM relationships r "
                 "JOIN events s ON s.event_id=r.source_event_id "
@@ -2596,7 +3154,7 @@ class Store:
             ref = item.get("payload_ref")
             if isinstance(ref, str) and ref not in payloads:
                 try:
-                    payloads[ref] = self.objects.get(ref)
+                    payloads[ref] = self.object_get(ref)
                 except (OSError, ValueError):
                     unavailable.append(ref)
                     continue
@@ -2614,6 +3172,361 @@ class Store:
             "payloads": payloads,
             "unavailable_payloads": unavailable,
         }
+
+
+class MemoryObjectStore(ObjectStore):
+    def __init__(self) -> None:
+        self._values: dict[str, bytes] = {}
+        self._lock = RLock()
+
+    def put(self, sanitized_value: JsonValue) -> str:
+        data = canonical(sanitized_value)
+        digest = hashlib.sha256(data).hexdigest()
+        with self._lock:
+            self._values[digest] = data
+        return digest
+
+    def get(self, digest: str) -> JsonValue:
+        if not DIGEST.fullmatch(digest):
+            raise ValueError("Invalid object digest")
+        with self._lock:
+            data = self._values.get(digest)
+        if data is None:
+            raise FileNotFoundError(digest)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Object integrity check failed")
+        return parse_json(data)
+
+    def close(self) -> None:
+        with self._lock:
+            self._values.clear()
+
+    def size(self, digest: str) -> int:
+        if not DIGEST.fullmatch(digest):
+            raise ValueError("Invalid object digest")
+        with self._lock:
+            data = self._values.get(digest)
+        if data is None:
+            raise FileNotFoundError(digest)
+        return len(data)
+
+    def remove(self, digest: str) -> bool:
+        if not DIGEST.fullmatch(digest):
+            return False
+        with self._lock:
+            return self._values.pop(digest, None) is not None
+
+    @property
+    def usage_bytes(self) -> int:
+        with self._lock:
+            return sum(len(value) for value in self._values.values())
+
+    def retain(self, digests: set[str]) -> None:
+        with self._lock:
+            self._values = {key: value for key, value in self._values.items() if key in digests}
+
+
+class TemporaryStore(Store):
+    objects: MemoryObjectStore
+
+    def __init__(
+        self, max_bytes: int = 256 * 1024 * 1024, checkpoint_db: Path | None = None,
+    ) -> None:
+        if max_bytes < 1024 * 1024:
+            raise ValueError("Temporary storage limit must be at least 1 MiB")
+        self.max_bytes = max_bytes
+        self.temporary_limit_bytes = max_bytes
+        self.evicted_trails = 0
+        self._budget_lock = RLock()
+        self._checkpoint_db = checkpoint_db
+        self._checkpoint_context = local()
+        self._uri = f"file:sitrails-{uuid4()}?mode=memory&cache=shared"
+        self._anchor = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
+        self._anchor.execute("PRAGMA auto_vacuum=FULL")
+        self.home = Path(os.devnull)
+        self.db = self.home
+        self.objects = MemoryObjectStore()
+        self._lock: BinaryIO | None = None
+        self.migrate()
+        with self.connection() as db:
+            db.execute(
+                "CREATE TABLE external_relationships(relationship_id TEXT PRIMARY KEY,"
+                "source_event_id TEXT NOT NULL,target_event_id TEXT NOT NULL,"
+                "owner_trail_id TEXT NOT NULL,"
+                "envelope TEXT NOT NULL CHECK(json_valid(envelope)))"
+            )
+        self._seed_alert_ignores()
+        self._upgrade_alert_patterns()
+        self._merge_default_alert_patterns()
+        self.capture_after: datetime | None = None
+        self.audit_trails_enabled = True
+        self.redaction_enabled = True
+        self.audit_resume_after: datetime | None = None
+        self._recent_inputs: OrderedDict[UUID, Event] = OrderedDict()
+        self._session_secrets: OrderedDict[str, str] = OrderedDict()
+        self._session_secrets_lock = RLock()
+        self._temporary: TemporaryStore | None = None
+        self._temporary_closed = False
+        self._temporary_policy_lock = RLock()
+        self._temporary_policy_dirty = False
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        with self._budget_lock:
+            connection = sqlite3.connect(self._uri, uri=True, timeout=5)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            if getattr(self._checkpoint_context, "attached", False):
+                assert self._checkpoint_db is not None
+                connection.execute(
+                    "ATTACH DATABASE ? AS durable_checkpoint", (str(self._checkpoint_db),),
+                )
+            try:
+                with connection:
+                    yield connection
+            finally:
+                connection.close()
+
+    def close(self) -> None:
+        with self._budget_lock:
+            self._anchor.close()
+            self.objects.close()
+            self._recent_inputs.clear()
+            with self._session_secrets_lock:
+                self._session_secrets.clear()
+
+    def _expire_external_relationships(self, db: sqlite3.Connection) -> None:
+        db.execute(
+            "DELETE FROM external_relationships WHERE owner_trail_id IN "
+            "(SELECT trail_id FROM expired_trails) OR source_event_id IN "
+            "(SELECT event_id FROM expired_events) OR target_event_id IN "
+            "(SELECT event_id FROM expired_events)"
+        )
+
+    @property
+    def usage_bytes(self) -> int:
+        with self.connection() as db:
+            pages = int(db.execute("PRAGMA page_count").fetchone()[0])
+            page_size = int(db.execute("PRAGMA page_size").fetchone()[0])
+        with self._session_secrets_lock:
+            secret_bytes = sum(
+                len(key.encode()) + len(value.encode())
+                for key, value in self._session_secrets.items()
+            )
+        return pages * page_size + self.objects.usage_bytes + secret_bytes
+
+    def _enforce_limit(self) -> None:
+        while self.usage_bytes > self.max_bytes:
+            with self.connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT trail_id FROM trails "
+                    "ORDER BY (status='active' OR active_count>0),"
+                    "CASE WHEN status='active' OR active_count>0 THEN started_at "
+                    "ELSE coalesce(ended_at,last_activity) END,trail_id LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    checkpoint = db.execute(
+                        "SELECT source FROM source_cursors ORDER BY rowid LIMIT 1"
+                    ).fetchone()
+                    if checkpoint is None:
+                        raise OSError("Temporary storage limit is below its required overhead")
+                    db.execute("DELETE FROM source_cursors WHERE source=?", (checkpoint[0],))
+                    continue
+                trail_id = row[0]
+                reveal_ids = [
+                    row[0] for row in db.execute(
+                        "SELECT json_extract(identifier.value,'$.reveal_id') FROM events e,"
+                        "json_each(e.envelope,'$.attributes.context_identifiers') identifier "
+                        "WHERE e.trail_id=?", (trail_id,),
+                    ) if isinstance(row[0], str)
+                ]
+                db.execute(
+                    "UPDATE trails SET title_event_id=NULL WHERE title_event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?)", (trail_id,),
+                )
+                db.execute(
+                    "DELETE FROM relationships WHERE source_event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?) OR target_event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?)", (trail_id, trail_id),
+                )
+                db.execute(
+                    "DELETE FROM external_relationships WHERE owner_trail_id=? "
+                    "OR source_event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?) OR target_event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?)",
+                    (trail_id, trail_id, trail_id),
+                )
+                db.execute("DELETE FROM sdk_records WHERE trail_id=?", (trail_id,))
+                db.execute(
+                    "UPDATE sdk_records SET event_id=NULL WHERE event_id IN "
+                    "(SELECT event_id FROM events WHERE trail_id=?)", (trail_id,),
+                )
+                db.execute("DELETE FROM events WHERE trail_id=?", (trail_id,))
+                db.execute("DELETE FROM trails WHERE trail_id=?", (trail_id,))
+                referenced = {
+                    row[0] for row in db.execute(
+                        "SELECT json_extract(envelope,'$.payload_ref') FROM events "
+                        "WHERE json_extract(envelope,'$.payload_ref') IS NOT NULL"
+                    ) if isinstance(row[0], str)
+                }
+            self.objects.retain(referenced)
+            with self._session_secrets_lock:
+                for identity in reveal_ids:
+                    self._session_secrets.pop(identity, None)
+            self.evicted_trails += 1
+
+    def set_limit(self, max_bytes: int) -> None:
+        if max_bytes < 1024 * 1024:
+            raise ValueError("Temporary storage limit must be at least 1 MiB")
+        with self._budget_lock:
+            self.max_bytes = max_bytes
+            self._enforce_limit()
+
+    @staticmethod
+    def _write_durable_checkpoint(
+        db: sqlite3.Connection, checkpoint: tuple[str, dict[str, JsonValue]],
+    ) -> None:
+        source, value = checkpoint
+        db.execute(
+            "INSERT INTO durable_checkpoint.source_cursors VALUES (?,?) ON CONFLICT(source) "
+            "DO UPDATE SET checkpoint=excluded.checkpoint", (source, canonical(value).decode()),
+        )
+
+    @staticmethod
+    def _checkpoint(
+        db: sqlite3.Connection, checkpoint: tuple[str, dict[str, JsonValue]],
+    ) -> None:
+        for relationship in getattr(_temporary_import_context, "relationships", []):
+            db.execute(
+                "INSERT OR IGNORE INTO external_relationships VALUES (?,?,?,?,?)",
+                (str(relationship.relationship_id), str(relationship.source_event_id),
+                 str(relationship.target_event_id), _temporary_import_context.trail_id,
+                 relationship.model_dump_json()),
+            )
+        if any(row[1] == "durable_checkpoint" for row in db.execute("PRAGMA database_list")):
+            TemporaryStore._write_durable_checkpoint(db, checkpoint)
+        else:
+            Store._checkpoint(db, checkpoint)
+
+    def append(
+        self,
+        event: Event,
+        payload: JsonValue = None,
+        relations: list[Relationship] | None = None,
+    ) -> Event:
+        with self._budget_lock:
+            result = super().append(event, payload, relations)
+            self._enforce_limit()
+            return result
+
+    def begin(self, event: Event, payload: JsonValue) -> None:
+        with self._budget_lock:
+            super().begin(event, payload)
+            self._enforce_limit()
+
+    def finish(
+        self,
+        events: list[tuple[Event, JsonValue]],
+        relations: list[Relationship],
+        status: Status,
+        tokens: int | None = None,
+    ) -> None:
+        with self._budget_lock:
+            if events:
+                with self.connection() as db:
+                    active = db.execute(
+                        "SELECT active_count FROM trails WHERE trail_id=?",
+                        (str(events[0][0].trail_id),),
+                    ).fetchone()
+                if active is None:
+                    return
+            super().finish(events, relations, status, tokens)
+            self._enforce_limit()
+
+    def import_session(
+        self,
+        batch: TrailImport,
+        *,
+        checkpoint: tuple[str, dict[str, JsonValue]] | None = None,
+        sdk_links: dict[str, UUID | None] | None = None,
+        incremental: bool = False,
+        session_counts: tuple[int, int] | None = None,
+        external_relationships: list[Relationship] | None = None,
+    ) -> int:
+        with self._budget_lock:
+            with self._session_secrets_lock:
+                previous_secrets = set(self._session_secrets)
+            self._checkpoint_context.attached = (
+                checkpoint is not None and self._checkpoint_db is not None
+            )
+            _temporary_import_context.relationships = [
+                Relationship.model_validate(
+                    sanitize(item.model_dump(mode="json")).value if self.redaction_enabled
+                    else retain_unredacted(item.model_dump(mode="json"))
+                ) for item in external_relationships or []
+            ]
+            _temporary_import_context.trail_id = str(batch.trail_id)
+            try:
+                result = super().import_session(
+                    batch, checkpoint=checkpoint, sdk_links=sdk_links,
+                    incremental=incremental, session_counts=session_counts,
+                )
+            except BaseException:
+                with self.connection() as db:
+                    referenced = {
+                        row[0] for row in db.execute(
+                            "SELECT json_extract(envelope,'$.payload_ref') FROM events "
+                            "WHERE json_extract(envelope,'$.payload_ref') IS NOT NULL"
+                        ) if isinstance(row[0], str)
+                    }
+                self.objects.retain(referenced)
+                with self._session_secrets_lock:
+                    for identity in set(self._session_secrets) - previous_secrets:
+                        self._session_secrets.pop(identity, None)
+                raise
+            finally:
+                self._checkpoint_context.attached = False
+                _temporary_import_context.relationships = []
+            self._enforce_limit()
+            return result
+
+    def import_external_relationships(
+        self, batch: TrailImport, relationships: list[Relationship],
+        checkpoint: tuple[str, dict[str, JsonValue]],
+    ) -> None:
+        with self._budget_lock:
+            self._checkpoint_context.attached = self._checkpoint_db is not None
+            _temporary_import_context.trail_id = str(batch.trail_id)
+            _temporary_import_context.relationships = [
+                Relationship.model_validate(
+                    sanitize(item.model_dump(mode="json")).value if self.redaction_enabled
+                    else retain_unredacted(item.model_dump(mode="json"))
+                ) for item in relationships
+            ]
+            try:
+                with self.connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    event = self._sanitize_event(batch.events[0][0], None, local=True)[0]
+                    self._trail(db, event)
+                    db.execute(
+                        "UPDATE trails SET capture_mode='session',last_activity=?,status=?,"
+                        "model=? WHERE trail_id=?",
+                        (batch.last_activity.isoformat(), batch.status, sanitize(batch.model).value,
+                         str(batch.trail_id)),
+                    )
+                    self._checkpoint(db, checkpoint)
+            finally:
+                self._checkpoint_context.attached = False
+                _temporary_import_context.relationships = []
+            self._enforce_limit()
+
+    def scan_threats(self, limit: int = 200) -> None:
+        with self._budget_lock:
+            super().scan_threats(limit)
+            self._enforce_limit()
 
 
 def search_query(query: str) -> tuple[list[str], list[str]]:

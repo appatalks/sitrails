@@ -75,8 +75,8 @@ pipelines where the shell reads its program from stdin. A bounded saved-file
 sequence also correlates an explicit absolute download path with later shell
 use of that path in the same Trail and source within ten minutes. It requires
 retained evidence and inspects at most 64 preceding tool observations; recovery
-of a download payload rechecks at most 64 following observations. Threat-only
-retention can discard prerequisites and does not provide general sequence coverage.
+of a download payload rechecks at most 64 following observations. Evicted temporary
+Trails and historical threat-only recording can discard prerequisites.
 Matching paths do not prove unchanged file contents, successful execution, or
 causal influence. `.env.example`, `.env.sample`, `.env.template`, and `.env.dist` are
 excluded. Legitimate administration and installation can trigger these rules.

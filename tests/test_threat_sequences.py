@@ -504,7 +504,9 @@ def test_store_persistence_restart_enrichment_and_retention(
     alerts = store.threat_alerts(query)["items"]
     assert len(alerts) == int(audit)
     if not audit:
-        assert store.trails()["total"] == 0
+        assert store.trails()["total"] == int(recover != "none")
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
         return
     alert = alerts[0]
     assert alert["rule_id"] == "downloaded-persistence-placement"
@@ -636,9 +638,13 @@ def test_store_threat_only_does_not_retain_hidden_sequence_history(tmp_path) -> 
     retain(store, [*history, (current, payload)])
     store.scan_threats()
     report = store.threat_alerts(AlertQuery())
-    assert report["total"] == 0
-    assert store.trails()["total"] == 0
-    assert "Threat-only retention can discard prerequisites" in report["notice"]
+    assert report["total"] == 1
+    assert report["items"][0]["rule_id"] == "download-and-execute"
+    assert store.trails()["total"] == 1
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM threat_alerts").fetchone()[0] == 0
+    assert Store(store.home).threat_alerts(AlertQuery())["total"] == 0
 
 
 @pytest.mark.parametrize("difference", ["trail", "source_type", "source_instance"])
@@ -765,9 +771,12 @@ def test_store_staged_upload_policy_and_retention(tmp_path, audit_enabled, contr
     retain(store, [*history, (current, payload)])
     store.scan_threats()
     assert store.threat_alerts(AlertQuery(category="exfiltration"))["total"] == (
-        1 if audit_enabled and control in {"none", "forged"} else 0
+        1 if control in {"none", "forged"} else 0
     )
     assert store.threat_alerts(AlertQuery(category="sensitive_access"))["total"] == 1
+    if not audit_enabled:
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
 
 
 def test_store_staged_upload_upgrade_replay_and_repetitions(tmp_path) -> None:

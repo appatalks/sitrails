@@ -185,9 +185,9 @@ Immutable evidence is not rewritten, and discarded context cannot be reconstruct
 Multiple observations can still generate separate findings: matching redaction counts
 or identical threat-only receipt payloads do not prove they contained the same secret.
 
-With threat-only retention, the evidence panel states when the full payload was
-not retained. Only the available receipts and masked identifiers can be reviewed;
-there may be insufficient evidence to determine whether a match was a real credential.
+Historical threat-only findings may have only receipts and masked identifiers;
+the evidence panel identifies those reduced payloads. New temporary-retention
+findings use available memory-only payloads subject to capture and redaction settings.
 
 ## Secret patterns in context
 
@@ -338,8 +338,8 @@ as the context rule. It does not validate credentials, establish malicious
 intent, or prove disclosure beyond the recording source. Sensitive field names
 without observed credential values, omitted reasoning, and arbitrary unlabelled
 passwords do not trigger it.
-Late supported payload enrichments link to the original event. Threat-only mode
-retains reduced evidence for these findings too.
+Late supported payload enrichments link to the original event. Historical
+threat-only recordings may retain reduced evidence for these findings.
 
 Existing evidence is queued once for a bounded rescan on upgrade. Existing review
 decisions are retained for unchanged finding identities. Upload rules use revision 2
@@ -421,10 +421,9 @@ The explanation names the earlier event UUID, and the finding links to the later
 shell event. Relative paths, environment expansion, arbitrary wrappers, ambiguous
 commands, and inferred working directories are not supported for this sequence.
 
-Sequence checks reconstruct retained evidence across restarts. Missing antecedent
-objects or payloads prevent a match. Threat-only mode can discard the benign
-download, shell, startup-copy or ordinary-looking upload event, so it does not
-provide general saved-file sequence coverage.
+Sequence checks reconstruct saved evidence across restarts. Temporary evidence is
+available only until eviction or shutdown; older threat-only recordings may lack
+the benign prerequisite. Missing antecedent objects or payloads prevent a match.
 No extra benign history is retained just to enable this rule. These checks do not
 prove that the file remained unchanged, was executed successfully, or was malicious.
 They are bounded patterns, not a shell interpreter or data-flow engine; legitimate
@@ -691,9 +690,9 @@ never be entered in ignore values. Redaction can prevent a condition matching.
 Use the checkbox to disable an entry, the pencil to edit it, and the delete
 button to remove it. Saving queues retained evidence for a bounded rescan;
 existing findings remain unchanged. Disabling/removing an ignore can reveal
-previously skipped findings only where the evidence was retained. In threat-only
-mode, benign or fully ignored observations are not retained and cannot be
-reconstructed. Text patterns are evaluated before redaction on newly captured
+previously skipped findings only where the evidence remains available. Temporary
+observations cannot be reconstructed after eviction or shutdown; historical
+threat-only recordings may already lack benign observations. Text patterns are evaluated before redaction on newly captured
 text fields, not across unrelated fields. Content-free coverage receipts let a
 disabled or deleted pattern reveal previously ignored signals on retained events.
 Changing matched text creates a different receipt identity; a new pattern cannot

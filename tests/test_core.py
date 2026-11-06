@@ -6,7 +6,7 @@ import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,6 +28,331 @@ def event(trail=None, **kwargs):
         subject=kwargs.pop("subject", "Test evidence"),
         **kwargs,
     )
+
+
+def test_temporary_store_supports_trail_review_without_disk_evidence():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore()
+    item = event()
+    try:
+        store.append(item, {"content": "synthetic temporary evidence"})
+        assert store.trails()["total"] == 1
+        assert store.events(item.trail_id)["total"] == 1
+        exported = store.export(item.trail_id)
+        assert "synthetic temporary evidence" in json.dumps(exported["payloads"])
+    finally:
+        store.close()
+
+
+def test_temporary_store_evicts_oldest_completed_trails_at_limit():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    trails = []
+    try:
+        for index in range(5):
+            item = event()
+            trails.append(item.trail_id)
+            store.append(item, {"content": f"{index}" + "x" * 300_000})
+        assert store.usage_bytes <= store.max_bytes
+        assert store.evicted_trails > 0
+        assert store.trail(trails[0]) is None
+        assert store.trail(trails[-1]) is not None
+    finally:
+        store.close()
+
+
+def test_temporary_store_evicts_completed_before_active_trails():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    active = event().model_copy(update={"kind": "model.request"})
+    completed = event()
+    try:
+        store.begin(active, {"content": "active " + "a" * 300_000})
+        store.append(completed, {"content": "completed " + "b" * 300_000})
+        store.append(event(), {"content": "new " + "c" * 300_000})
+        store.append(event(), {"content": "newest " + "d" * 300_000})
+        assert store.trail(active.trail_id) is not None
+        assert store.trail(completed.trail_id) is None
+        assert store.usage_bytes <= store.max_bytes
+    finally:
+        store.close()
+
+
+def test_temporary_store_limits_active_requests_and_accepts_evicted_completion():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    first = event().model_copy(update={"kind": "model.request"})
+    second = event().model_copy(update={"kind": "model.request"})
+    try:
+        store.begin(first, {"content": "first " + "a" * 500_000})
+        store.begin(second, {"content": "second " + "b" * 500_000})
+        assert store.usage_bytes <= store.max_bytes
+        assert store.trail(first.trail_id) is None
+        response = event(first.trail_id).model_copy(update={"kind": "model.response"})
+        store.finish([(response, {"content": "done"})], [], "ok")
+    finally:
+        store.close()
+
+
+def test_temporary_store_evicts_oldest_started_active_trail():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    anchor = datetime.now(UTC)
+    older = event().model_copy(update={
+        "kind": "model.request", "timestamp": anchor - timedelta(seconds=20),
+    })
+    newer = event().model_copy(update={
+        "kind": "model.request", "timestamp": anchor - timedelta(seconds=10),
+    })
+    recent = event(older.trail_id).model_copy(update={"kind": "model.request", "timestamp": anchor})
+    try:
+        store.begin(older, {"content": "older " + "a" * 300_000})
+        store.begin(newer, {"content": "newer " + "b" * 300_000})
+        store.begin(recent, {"content": "recent " + "c" * 300_000})
+        assert store.trail(older.trail_id) is None
+        assert store.trail(newer.trail_id) is not None
+        assert store.usage_bytes <= store.max_bytes
+    finally:
+        store.close()
+
+
+def test_temporary_store_eviction_clears_scoped_secret_cache():
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    first = event().model_copy(update={"kind": "model.request"})
+    try:
+        store.append(first, {"content": "ghp_syntheticTemporarySecret123456789"})
+        identity = store.event_payload(first.event_id)["context_identifiers"][0]["reveal_id"]
+        assert identity in store._session_secrets
+        for index in range(5):
+            store.append(event(), {"content": f"{index}" + "x" * 300_000})
+        assert store.trail(first.trail_id) is None
+        assert identity not in store._session_secrets
+        assert store.usage_bytes <= store.max_bytes
+    finally:
+        store.close()
+
+
+def test_lowering_temporary_limit_evicts_existing_trails(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False, "temporary_retention_mib": 4})
+    trail_ids = []
+    for index in range(5):
+        item = event()
+        trail_ids.append(item.trail_id)
+        store.append(item, {"content": f"{index}" + "x" * 300_000})
+    assert store.trails()["total"] == 5
+    store.save_preferences({"audit_trails_enabled": False, "temporary_retention_mib": 1})
+    status = store.temporary_retention_status()
+    assert status["usage_bytes"] <= status["limit_bytes"] == 1024 * 1024
+    assert status["evicted_trails"] > 0
+    assert store.trail(trail_ids[0]) is None
+    assert store.trail(trail_ids[-1]) is not None
+
+
+def test_temporary_store_bounds_checkpoint_metadata():
+    from sitrails.models import TrailImport, now
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    item = event()
+    batch = TrailImport(item.trail_id, [], [], "ok", 0, "fixture", now(), now())
+    try:
+        for index in range(150):
+            store.import_session(batch, checkpoint=(f"source-{index}", {"padding": "x" * 10_000}))
+            assert store.usage_bytes <= store.max_bytes
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_temporary_store_supports_concurrent_capture_and_review(tmp_path, combined):
+    from sitrails.storage import TemporaryStore
+
+    store = Store(tmp_path / "data") if combined else TemporaryStore(max_bytes=16 * 1024 * 1024)
+    if combined:
+        store.save_preferences({"audit_trails_enabled": False, "temporary_retention_mib": 16})
+
+    def capture():
+        for _ in range(40):
+            store.append(event(), {"content": "synthetic concurrent activity"})
+
+    def review():
+        for _ in range(80):
+            store.trails(limit=10)
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(capture) for _ in range(2)]
+            futures += [executor.submit(review) for _ in range(2)]
+            for future in futures:
+                future.result()
+        assert store.trails()["total"] == 80
+    finally:
+        if isinstance(store, TemporaryStore):
+            store.close()
+        else:
+            store.close_temporary()
+
+
+async def test_retention_off_exposes_temporary_proxy_trail_without_disk_evidence(client):
+    http, app = client
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    preferences["audit_trails_enabled"] = False
+    assert (await http.put("/api/settings", json=preferences)).status_code == 200
+    request = {"model": "fixture", "messages": [{"role": "user", "content": "Routine input"}]}
+    assert (await http.post("/v1/chat/completions", json=request)).status_code == 200
+    trails = (await http.get("/api/trails")).json()
+    assert trails["total"] == 1
+    assert trails["items"][0]["retention"] == "temporary"
+    trail_id = trails["items"][0]["trail_id"]
+    events = (await http.get(f"/api/trails/{trail_id}/events")).json()
+    assert events["total"] >= 2
+    request_event = next(item for item in events["items"] if item["kind"] == "model.request")
+    descriptor = await http.get(f"/api/events/{request_event['event_id']}/payload")
+    assert descriptor.status_code == 200
+    payload = await http.get(f"/api/objects/{descriptor.json()['payload_ref']}")
+    assert "Routine input" in payload.text
+    relationships = await http.get(f"/api/trails/{trail_id}/relationships")
+    assert relationships.status_code == 200 and relationships.json()
+    exported = await http.get(f"/api/trails/{trail_id}/export")
+    assert exported.status_code == 200 and "Routine input" in exported.text
+    with sqlite3.connect(app.state.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert not list(app.state.store.objects.path.iterdir())
+
+
+async def test_temporary_retention_limit_is_configurable(client):
+    http, _ = client
+    preferences = (await http.get("/api/settings")).json()["preferences"]
+    assert preferences["temporary_retention_mib"] == 256
+    preferences["audit_trails_enabled"] = False
+    preferences["temporary_retention_mib"] = 1
+    assert (await http.put("/api/settings", json=preferences)).status_code == 200
+    status = (await http.get("/api/status")).json()["temporary_retention"]
+    assert status["limit_bytes"] == 1024 * 1024
+    assert status["usage_bytes"] <= status["limit_bytes"]
+    assert status["evicted_trails"] == 0
+    preferences["temporary_retention_mib"] = 0
+    assert (await http.put("/api/settings", json=preferences)).status_code == 422
+
+
+async def test_temporary_capture_restarts_with_empty_store(settings):
+    import httpx
+
+    from sitrails.app import create_app
+
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    upstream = httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"model": "fixture", "choices": [{"message": {"content": "ok"}}]},
+    ))
+    app = create_app(settings, upstream)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            request = {"model": "fixture", "messages": [{"role": "user", "content": "first"}]}
+            assert (await client.post("/v1/chat/completions", json=request)).status_code == 200
+            assert (await client.get("/api/trails")).json()["total"] == 1
+    assert app.state.store.trails()["total"] == 0
+    app = create_app(settings, httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"model": "fixture", "choices": [{"message": {"content": "ok"}}]},
+    )))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            assert (await client.get("/api/trails")).json()["total"] == 0
+            request = {"model": "fixture", "messages": [{"role": "user", "content": "second"}]}
+            assert (await client.post("/v1/chat/completions", json=request)).status_code == 200
+            assert (await client.get("/api/trails")).json()["total"] == 1
+
+
+def test_temporary_retention_preserves_saved_history_and_clears_on_close(tmp_path):
+    store = Store(tmp_path / "data")
+    saved = event()
+    store.append(saved, {"content": "saved evidence"})
+    store.save_preferences({"audit_trails_enabled": False})
+    temporary = event()
+    store.append(temporary, {"content": "temporary evidence"})
+    assert store.trails()["total"] == 2
+    assert "temporary evidence" in json.dumps(store.export(temporary.trail_id))
+    store.close_temporary()
+    assert store.trails()["total"] == 1
+    assert store.trail(saved.trail_id) is not None
+    assert store.trail(temporary.trail_id) is None
+    assert Store(store.home).trails()["total"] == 1
+    with pytest.raises(OSError, match="temporary.*closed"):
+        store.append(event(), {"content": "ghp_syntheticAfterClose123456789"})
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 1
+
+
+def test_temporary_and_saved_requests_share_trail_summary(tmp_path):
+    store = Store(tmp_path / "data")
+    first = event().model_copy(update={"kind": "model.request"})
+    response = event(first.trail_id).model_copy(update={"kind": "model.response"})
+    store.begin(first, {"messages": [{"role": "user", "content": "Saved request"}]})
+    store.finish([(response, {"content": "Saved response"})], [], "ok")
+    before = store.trail(first.trail_id)
+    store.save_preferences({"audit_trails_enabled": False})
+    next_request = event(first.trail_id).model_copy(update={"kind": "model.request"})
+    store.begin(next_request, {"messages": [{"role": "user", "content": "Temporary request"}]})
+    combined = store.trail(first.trail_id)
+    assert combined["retention"] == "mixed"
+    assert combined["request_count"] == 2
+    assert combined["event_count"] == 3
+    assert combined["started_at"] == before["started_at"]
+    assert combined["status"] == "active"
+    assert store.events(first.trail_id)["total"] == 3
+    store.save_preferences({"audit_trails_enabled": True})
+    assert store.trail(first.trail_id)["retention"] == "mixed"
+    assert store.temporary_retention_status()["trail_count"] == 1
+
+
+def test_temporary_active_sessions_are_counted(tmp_path):
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    item = event()
+    batch = TrailImport(item.trail_id, [(item, None)], [], "active", 0, "fixture", now(), now())
+    store.import_session(batch)
+    assert store.active_session_count() == 1
+    assert Store(store.home).active_session_count() == 0
+
+
+def test_temporary_snapshot_links_new_event_to_saved_event_after_restart(tmp_path):
+    from sitrails.capture import relation
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    saved = event()
+    first = TrailImport(saved.trail_id, [(saved, {"content": "saved"})], [], "ok", 0,
+                        "fixture", now(), now())
+    store.import_session(first)
+    store.save_preferences({"audit_trails_enabled": False})
+    store.import_session(first)
+    restarted = Store(store.home)
+    current = event(saved.trail_id)
+    updated = TrailImport(
+        saved.trail_id, [(saved, {"content": "saved"}), (current, {"content": "temporary"})],
+        [relation(current, saved, "followed_by")], "ok", 0, "fixture", now(), now(),
+    )
+    restarted.import_session(updated)
+    edges = restarted.relationships(saved.trail_id)
+    assert len(edges) == 1
+    assert edges[0]["source_event_id"] == str(current.event_id)
+    assert edges[0]["target_event_id"] == str(saved.event_id)
+    with restarted.connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Exercises native Windows storage ACLs")

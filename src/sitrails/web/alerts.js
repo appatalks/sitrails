@@ -230,7 +230,8 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
       if (offset && offset >= report.total) {offset = 0; return refresh();}
       const coverage = report.coverage;
       $("alerts-notice").textContent = report.notice;
-      $("alerts-coverage").textContent = `${coverage.checked.toLocaleString()} events scanned / ${coverage.evaluated.toLocaleString()} tool argument observations evaluated / ${coverage.unavailable.toLocaleString()} unavailable / ${coverage.pending.toLocaleString()} events pending`;
+      const paused = coverage.saved_pending_paused || 0;
+      $("alerts-coverage").textContent = `${coverage.checked.toLocaleString()} events scanned / ${coverage.evaluated.toLocaleString()} tool argument observations evaluated / ${coverage.unavailable.toLocaleString()} unavailable / ${coverage.pending.toLocaleString()} events pending${paused ? ` / ${paused.toLocaleString()} saved events paused` : ""}`;
       const selectedSource = $("alerts-source").value;
       $("alerts-source").replaceChildren(new Option("All sources", ""));
       for (const source of new Set([...report.sources, selectedSource].filter(Boolean))) $("alerts-source").add(new Option(source, source));

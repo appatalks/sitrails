@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from sitrails import __version__
 from sitrails.agent_glass import AgentGlass
 from sitrails.autostart import LoginSettings, LoginStartup
+from sitrails.capture import CaptureFormatError
 from sitrails.collector import AutomaticCopilotCollector, CopilotCollector
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
@@ -281,7 +282,10 @@ def create_app(
                             if vscode_usage is not None:
                                 vscode_usage.close()
                             await client.aclose()
-                            store.release()
+                            try:
+                                store.close_temporary()
+                            finally:
+                                store.release()
 
     app = FastAPI(
         title="Sitrails local API",
@@ -358,6 +362,9 @@ def create_app(
             "coverage_gaps": collector.coverage_gaps if collector else 0,
             "proxy_enabled": settings.proxy_enabled,
             "audit_trails_enabled": store.audit_trails_enabled,
+            "temporary_retention": await anyio.to_thread.run_sync(
+                store.temporary_retention_status
+            ),
             "redaction_enabled": store.redaction_enabled,
             "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
             if s3 else {"enabled": False},
@@ -746,6 +753,10 @@ def create_app(
                 })
             if "retention_days" not in desired.model_fields_set:
                 desired = desired.model_copy(update={"retention_days": preferences.retention_days})
+            if "temporary_retention_mib" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "temporary_retention_mib": preferences.temporary_retention_mib,
+                })
             if "redaction_enabled" not in desired.model_fields_set:
                 desired = desired.model_copy(update={
                     "redaction_enabled": preferences.redaction_enabled,
@@ -973,7 +984,7 @@ def create_app(
     @app.get("/api/objects/{digest}")
     async def object_payload(digest: str) -> Response:
         try:
-            result = await anyio.to_thread.run_sync(partial(store.objects.get, digest))
+            result = await anyio.to_thread.run_sync(partial(store.object_get, digest))
         except (ValueError, OSError):
             raise HTTPException(404, "Payload unavailable or failed integrity validation") from None
         return JSONResponse(result)
@@ -1027,6 +1038,9 @@ def create_app(
             except OTelFormatError as exc:
                 otel.record_rejection(str(exc))
                 raise HTTPException(400, str(exc)) from None
+            except CaptureFormatError as exc:
+                otel.record_rejection(str(exc))
+                raise HTTPException(503, str(exc)) from None
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
                 "application/json"
             ):
@@ -1052,6 +1066,9 @@ def create_app(
             except OTelFormatError as exc:
                 otel_metrics.record_rejection(str(exc))
                 raise HTTPException(400, str(exc)) from None
+            except CaptureFormatError as exc:
+                otel_metrics.record_rejection(str(exc))
+                raise HTTPException(503, str(exc)) from None
             if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == (
                 "application/json"
             ):

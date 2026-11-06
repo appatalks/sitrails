@@ -118,6 +118,119 @@ def test_eva_payloads_readonly_lineage_and_restart(settings, eva_db):
     assert restarted.imported_events == 0
 
 
+def test_temporary_eva_history_does_not_reappear_after_restart(settings, eva_db):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
+    collector.scan()
+    assert store.trails()["total"] == 2
+    restarted_store = Store(settings.home)
+    restarted = EvaCollector(eva_db, restarted_store, True, settings.max_body_bytes)
+    restarted.scan()
+    assert restarted_store.trails()["total"] == 0
+    with sqlite3.connect(eva_db) as db:
+        db.execute(
+            "UPDATE MemoryAtoms SET Value=?,UpdatedAt=? WHERE MemoryId='memory-one'",
+            ("Synthetic updated memory", "2026-10-04T17:00:03Z"),
+        )
+    restarted.scan()
+    assert restarted.status == "watching"
+    trails = restarted_store.trails()["items"]
+    assert len(trails) == 1
+    exported = json.dumps(restarted_store.export(UUID(trails[0]["trail_id"])))
+    assert "Synthetic updated memory" in exported
+    assert "concise answers" not in exported
+
+
+def test_temporary_eva_revision_preserves_saved_lineage_without_double_counting(settings, eva_db):
+    store = Store(settings.home)
+    collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
+    collector.scan()
+    saved = store.trails()["items"]
+    conversation = next(item for item in saved if item["model"] != "Memory store")
+    memory = next(item for item in saved if item["model"] == "Memory store")
+    store.save_preferences({"audit_trails_enabled": False})
+    with sqlite3.connect(eva_db) as db:
+        db.execute(
+            "UPDATE MemoryAtoms SET Value=?,UpdatedAt=? WHERE MemoryId='memory-one'",
+            ("Synthetic temporary memory revision", "2026-10-04T17:00:03Z"),
+        )
+    collector.scan()
+    assert collector.status == "watching"
+    assert (
+        store.trail(UUID(conversation["trail_id"]))["request_count"]
+        == conversation["request_count"]
+    )
+    edges = store.relationships(UUID(memory["trail_id"]))
+    assert len(edges) == 2
+    assert "Synthetic temporary memory revision" in json.dumps(
+        store.export(UUID(memory["trail_id"]))
+    )
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+
+
+def test_temporary_eva_revision_links_to_saved_conversation_after_restart(settings, eva_db):
+    store = Store(settings.home)
+    collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
+    collector.scan()
+    with store.connection() as db:
+        saved_relations = db.execute("SELECT count(*) FROM relationships").fetchone()[0]
+    store.save_preferences({"audit_trails_enabled": False})
+    temporary_collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
+    temporary_collector.scan()
+    restarted_store = Store(settings.home)
+    restarted = EvaCollector(eva_db, restarted_store, True, settings.max_body_bytes)
+    restarted.scan()
+    with sqlite3.connect(eva_db) as db:
+        db.execute(
+            "UPDATE MemoryAtoms SET Value=?,UpdatedAt=? WHERE MemoryId='memory-one'",
+            ("Synthetic fresh memory revision", "2026-10-04T17:00:03Z"),
+        )
+    restarted.scan()
+    assert restarted.status == "watching"
+    memory = next(item for item in restarted_store.trails()["items"]
+                  if item["model"] == "Memory store")
+    edges = restarted_store.relationships(UUID(memory["trail_id"]))
+    assert len(edges) == 2
+    newest = next(edge for edge in edges
+                  if edge["source_event_id"] != store.relationships(UUID(memory["trail_id"]))[0][
+                      "source_event_id"
+                  ])
+    assert restarted_store.event(UUID(newest["target_event_id"]))["kind"] == "eva.turn.user"
+    with restarted_store.connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == saved_relations
+
+
+def test_temporary_eva_new_link_between_saved_events_is_not_replayed(settings, eva_db):
+    store = Store(settings.home)
+    collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
+    collector.scan()
+    memory = next(item for item in store.trails()["items"] if item["model"] == "Memory store")
+    memory_id = UUID(memory["trail_id"])
+    store.save_preferences({"audit_trails_enabled": False})
+    EvaCollector(eva_db, store, True, settings.max_body_bytes).scan()
+    restarted_store = Store(settings.home)
+    restarted = EvaCollector(eva_db, restarted_store, True, settings.max_body_bytes)
+    restarted.scan()
+    with sqlite3.connect(eva_db) as db:
+        db.execute(
+            "INSERT INTO MemoryEvidenceLinks VALUES (?,?,?,?,?,?)",
+            ("link-two", "memory-one", "session-one", "turn-one", "2", "assistant"),
+        )
+    restarted.scan()
+    assert restarted.status == "watching"
+    assert len(restarted_store.relationships(memory_id)) == 2
+    assert restarted_store.trail(memory_id)["retention"] == "mixed"
+    with restarted_store.connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 2
+    fresh_store = Store(settings.home)
+    fresh_collector = EvaCollector(eva_db, fresh_store, True, settings.max_body_bytes)
+    fresh_collector.scan()
+    assert len(fresh_store.relationships(memory_id)) == 1
+    assert fresh_store.trail(memory_id)["retention"] == "saved"
+
+
 def test_eva_changes_and_new_links_are_preserved(settings, eva_db):
     store = Store(settings.home)
     collector = EvaCollector(eva_db, store, True, settings.max_body_bytes)
@@ -200,7 +313,9 @@ def test_eva_metadata_only_and_protected_scope(settings, eva_db, tmp_path):
     assert absent.status == "not_found"
 
 
-async def test_eva_api_cross_trail_inspection(settings, eva_db):
+@pytest.mark.parametrize("retain", [True, False])
+async def test_eva_api_cross_trail_inspection(settings, eva_db, retain):
+    Store(settings.home).save_preferences({"audit_trails_enabled": retain})
     app = create_app(replace(settings, eva_enabled=True, eva_db=eva_db, proxy_enabled=False))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -214,3 +329,6 @@ async def test_eva_api_cross_trail_inspection(settings, eva_db):
             parent = (await client.get(f"/api/events/{edges[0]['target_event_id']}")).json()
             assert parent["kind"] == "eva.turn.user"
             assert parent["trail_id"] != memory["trail_id"]
+            if not retain:
+                with app.state.store.connection() as db:
+                    assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0

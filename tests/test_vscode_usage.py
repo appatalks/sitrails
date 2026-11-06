@@ -12,7 +12,7 @@ from network import serve
 
 from sitrails.app import create_app
 from sitrails.capture import CaptureFormatError
-from sitrails.models import MonitoringQuery, UserPreferences
+from sitrails.models import Actor, Event, MonitoringQuery, Source, UserPreferences
 from sitrails.monitoring import Monitoring
 from sitrails.storage import Store
 from sitrails.vscode_usage import VSCodeUsageCollector
@@ -52,13 +52,15 @@ def database(root: Path, usage: dict | None = None) -> Path:
     return path
 
 
+@pytest.mark.parametrize("retain", [True, False])
 def test_numeric_collector_reads_only_allowed_fields_and_deduplicates_mutable_rows(
-    settings, tmp_path
+    settings, tmp_path, retain,
 ):
     root = tmp_path / "Code/agentSessionData"
     path = database(root)
     original = path.read_bytes()
     store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
     collector = VSCodeUsageCollector(store, [root])
     collector.scan()
     assert collector.status == "watching"
@@ -76,7 +78,7 @@ def test_numeric_collector_reads_only_allowed_fields_and_deduplicates_mutable_ro
     assert turns["models"][0]["input_tokens"] == 1000
     assert turns["models"][0]["total_tokens"] == 1100
     assert turns["models"][1]["total_tokens"] == 60
-    with store.connection() as db:
+    with store.review_connection() as db:
         text = "\n".join(row[0] for row in db.execute("SELECT envelope FROM events"))
     assert SECRET not in text
     assert "9999" not in text
@@ -113,6 +115,55 @@ def test_authorizer_denies_transcript_and_credential_reads():
             VSCodeUsageCollector._authorize(sqlite3.SQLITE_READ, table, column, None, None)
             == sqlite3.SQLITE_DENY
         )
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_usage_receipts_link_to_saved_or_temporary_sdk_events(settings, tmp_path, retain):
+    root = tmp_path / "agentSessionData"
+    database(root)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    parent = Event(
+        trail_id=uuid4(), kind="user.message", subject="Synthetic input",
+        source=Source(type="copilot_session", name="Copilot SDK session", instance="fixture"),
+        actor=Actor(type="human", name="User"), attributes={"original_event_id": "sdk-user-1"},
+    )
+    store.append(parent, {"content": "Synthetic request"})
+    collector = VSCodeUsageCollector(store, [root])
+    collector.scan()
+    assert collector.status == "watching"
+    edges = store.relationships(parent.trail_id)
+    assert edges and all(edge["target_event_id"] == str(parent.event_id) for edge in edges)
+    if not retain:
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    collector.close()
+
+
+def test_temporary_usage_receipts_do_not_reappear_after_restart(settings, tmp_path):
+    root = tmp_path / "agentSessionData"
+    path = database(root)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    initial = VSCodeUsageCollector(store, [root])
+    initial.scan()
+    assert Monitoring(store).report(MonitoringQuery())["turn_usage"]["credit_reports"] == 1
+    initial.close()
+    restarted_store = Store(settings.home)
+    restarted = VSCodeUsageCollector(restarted_store, [root])
+    restarted.scan()
+    assert restarted_store.trails()["total"] == 0
+    with sqlite3.connect(path) as db:
+        value = json.loads(db.execute("SELECT usage FROM turn_usage").fetchone()[0])
+        value["_meta"]["turnTokenTotals"][0]["inputTokens"] = 2000
+        db.execute("UPDATE turn_usage SET usage=?", (json.dumps(value),))
+    restarted.scan()
+    report = Monitoring(restarted_store).report(MonitoringQuery())["turn_usage"]
+    assert report["models"][0]["input_tokens"] == 2000
+    assert report["credit_reports"] == 0
+    assert all(SECRET.encode() not in file.read_bytes() for file in settings.home.rglob("*")
+               if file.is_file())
+    restarted.close()
 
 
 def test_sqlite_data_version_detects_changes_with_identical_file_signature(

@@ -226,7 +226,7 @@ class VSCodeUsageCollector:
                 if isinstance(row["event_id"], str)
             }
         )
-        with self.store.connection() as recorder:
+        with self.store.review_connection() as recorder:
             existing = recorder.execute(
                 "SELECT envelope FROM events WHERE seq IN ("
                 "SELECT max(seq) FROM events WHERE trail_id=? "
@@ -401,7 +401,7 @@ class VSCodeUsageCollector:
 
     def scan(self) -> None:
         if self.store.capture_after is not None:
-            with self.store.connection() as db:
+            with self.store.review_connection() as db:
                 self._link_marker = db.execute(
                     "SELECT coalesce(max(seq),0) FROM events WHERE kind='user.message' "
                     "AND json_extract(envelope,'$.source.type')='copilot_session'"

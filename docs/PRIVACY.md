@@ -67,26 +67,37 @@ redaction or the separate outbound S3 sanitization. Detection is local and
 heuristic, not credential validation or complete coverage.
 
 **Settings > Recording > Retain audit trails** controls routine event retention.
-When off, selected capture sources continue inspecting available activity for
-built-in and enabled custom threat rules. Benign events and their payload objects
-are not written to the event log. Findings keep minimal linked event/Trail evidence:
-supported tool arguments, or secret-redaction counts and masked identifiers rather
-than full conversation context. Existing historical evidence is not purged, and
-configured S3 forwarding can still send previously retained history and new findings.
+When off, new Trails, payloads, relationships, alerts, and alert review decisions
+are held in an in-memory SQLite database and object cache. They are reviewable
+with saved history, contribute to Monitoring, and disappear when the recorder
+stops. New temporary evidence is not forwarded to S3; a configured forwarder can
+still send previously saved history. Existing saved evidence and review decisions
+are unchanged. Explicit local exports can write temporary evidence to disk.
 
-Source cursor/correlation metadata may remain for ingestion. Native Copilot working
-requests and resume state use bounded memory-only storage in this mode (64 MiB per
-native tailer); oversized or unsupported sources can still leave coverage gaps.
-SDK Agent Glass previews also use sanitized, bounded memory-only recent events.
-Their suppressed history is not reconstructed after a recorder restart. The live
-Agent Glass view can continue displaying sanitized activity in memory.
-An "Audit trails off" banner appears in Trails and Monitoring while routine retention is disabled;
-Monitoring cannot accumulate routine usage in this mode.
-Re-enabling audit retention starts a new retention boundary instead of backfilling
-benign source history suppressed during the off period. Payload-capture and source
-privacy restrictions are unchanged; metadata-only capture does not recover or
-inspect omitted content. Detection is best-effort, not proof that all threats were
-observed. This setting applies immediately after saving and requires idle proxy calls.
+The **Temporary Trail budget** defaults to 256 MiB and accepts 1–4096 MiB. It
+accounts for SQLite pages, retained payload bytes, and cached reveal values.
+When over budget, oldest completed Trails and their temporary alerts are evicted
+first, followed by oldest active Trails if needed; status reports the eviction
+count. It is not a process-wide RAM limit: Python/SQLite overhead, source working
+state, live Agent Glass buffers, and transient parsing or request allocations use
+additional memory and may cause short-lived peaks. Native Copilot working state
+has a separate 64 MiB per-tailer bound. Eviction removes items from Trail review,
+but independent source working state and live previews can outlive an eviction.
+
+The in-memory backend creates no named temporary evidence files, but the OS may
+swap memory or write crash dumps; stopping the recorder is not secure erasure.
+When local redaction is off, temporary memory and exports can contain plaintext
+credentials. Source cursor metadata, bounded sanitized revision fingerprints,
+and native file signatures remain on disk to avoid replaying expired temporary
+history. Source formats that exceed revision bounds report degraded capture.
+
+Saved evidence whose alert scan was pending is paused while durable retention is
+off and resumes when it is re-enabled. Temporary activity continues to be scanned.
+Existing rules and ignores remain saved; edits to them are persistent. Re-enabling
+durable retention does not promote temporary history to disk. Temporary and mixed
+Trails remain labeled until eviction or recorder shutdown. Payload-capture and
+source restrictions still apply; metadata-only capture limits detection coverage.
+This setting applies immediately after saving and requires idle proxy calls.
 
 **Settings > Recording > Log retention** defaults to **Unlimited**. Select 1, 3,
 7, 14, 30, or 90 days to automatically delete whole inactive Trails whose last

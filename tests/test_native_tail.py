@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from test_copilot import CANARY, native_document, native_request, write_log
@@ -113,7 +113,9 @@ def test_native_threat_only_keeps_routine_working_state_off_disk(settings, nativ
     capture = CopilotCollector(native, store, True, settings.max_body_bytes)
     drain(capture)
     assert not capture.state.errors
-    assert store.trails()["total"] == 0
+    assert store.trails()["total"] == 1
+    with sqlite3.connect(store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
     assert not list(store.objects.path.iterdir())
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
@@ -129,6 +131,156 @@ def test_native_threat_only_keeps_routine_working_state_off_disk(settings, nativ
         assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
     for entry in store.objects.path.iterdir():
         assert "Routine native context" not in entry.read_text()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_temporary_native_history_does_not_reappear_after_restart(settings, native, suffix):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    path = native / f"{uuid4()}{suffix}"
+    document = native_document()
+    if suffix == ".jsonl":
+        write_log(path, [{"kind": 0, "v": document}])
+    else:
+        path.write_text(json.dumps(document))
+    first = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(first)
+    assert store.trails()["total"] == 1
+    restarted_store = Store(settings.home)
+    restarted = CopilotCollector(native, restarted_store, True, settings.max_body_bytes)
+    drain(restarted)
+    assert restarted_store.trails()["total"] == 0
+
+
+def test_temporary_native_restart_detects_same_size_rewrite(settings, native):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    path = native / f"{uuid4()}.json"
+    request = native_request()
+    request["message"]["text"] = "Synthetic old input"
+    path.write_text(json.dumps(native_document([request])))
+    first = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(first)
+    original = path.read_bytes()
+    stamp = path.stat()
+    rewritten = original.replace(b"Synthetic old input", b"Synthetic new input")
+    assert len(rewritten) == len(original) and rewritten != original
+    path.write_bytes(rewritten)
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    restarted_store = Store(settings.home)
+    restarted = CopilotCollector(native, restarted_store, True, settings.max_body_bytes)
+    drain(restarted)
+    assert restarted_store.trails()["total"] == 1
+    trail = restarted_store.trails()["items"][0]
+    assert "Synthetic new input" in json.dumps(restarted_store.export(UUID(trail["trail_id"])))
+
+
+def test_temporary_native_changed_source_does_not_restore_old_requests(settings, native):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    path = native / f"{uuid4()}.json"
+    first = native_request(0)
+    first["message"]["text"] = "Synthetic old temporary input"
+    first["response"] = []
+    path.write_text(json.dumps(native_document([first])))
+    initial = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(initial)
+    assert store.trails()["total"] == 1
+    restarted_store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    updates = []
+
+    def update(batch):
+        updates.append(batch)
+        glass.sync_copilot(batch)
+
+    restarted = CopilotCollector(
+        native, restarted_store, True, settings.max_body_bytes, on_session_update=update,
+    )
+    drain(restarted)
+    assert restarted_store.trails()["total"] == 0
+    second = native_request(0)
+    second["requestId"] = "request-2"
+    second["timestamp"] += 5000
+    second["message"]["text"] = "Synthetic new temporary input"
+    second["response"] = []
+    path.write_text(json.dumps(native_document([first, second])))
+    drain(restarted)
+    trail = restarted_store.trails()["items"][0]
+    exported = json.dumps(restarted_store.export(UUID(trail["trail_id"])))
+    assert "Synthetic new temporary input" in exported
+    assert "Synthetic old temporary input" not in exported
+    assert trail["request_count"] == 1
+    assert updates, restarted.state.errors
+    preview = json.dumps(glass.snapshot())
+    assert "Synthetic new temporary input" in preview
+    assert "Synthetic old temporary input" not in preview
+    for file in settings.home.rglob("*"):
+        if file.is_file():
+            assert b"Synthetic old temporary input" not in file.read_bytes()
+            assert b"Synthetic new temporary input" not in file.read_bytes()
+
+
+def test_temporary_native_updates_do_not_double_count_saved_requests(settings, native):
+    store = Store(settings.home)
+    path = native / f"{uuid4()}.json"
+    first = native_request()
+    first["message"]["text"] = "Saved synthetic request"
+    path.write_text(json.dumps(native_document([first])))
+    initial = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(initial)
+    saved = store.trails()["items"][0]
+    assert saved["request_count"] == 1
+    store.save_preferences({"audit_trails_enabled": False})
+    second = native_request()
+    second["requestId"] = "request-2"
+    second["timestamp"] += 5000
+    second["message"]["text"] = "Temporary synthetic request"
+    path.write_text(json.dumps(native_document([first, second])))
+    updated = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(updated)
+    trail = store.trails()["items"][0]
+    assert trail["request_count"] == 2
+    assert trail["tokens"] == 2 * saved["tokens"]
+    assert trail["event_count"] == 2 * saved["event_count"]
+    assert "Temporary synthetic request" in json.dumps(store.export(UUID(trail["trail_id"])))
+
+
+def test_temporary_native_new_request_after_restart_counts_saved_history(settings, native):
+    store = Store(settings.home)
+    path = native / f"{uuid4()}.json"
+    first = native_request()
+    first["message"]["text"] = "Saved synthetic request"
+    path.write_text(json.dumps(native_document([first])))
+    drain(CopilotCollector(native, store, True, settings.max_body_bytes))
+    store.save_preferences({"audit_trails_enabled": False})
+    drain(CopilotCollector(native, store, True, settings.max_body_bytes))
+    restarted_store = Store(settings.home)
+    restarted = CopilotCollector(native, restarted_store, True, settings.max_body_bytes)
+    drain(restarted)
+    second = native_request()
+    second["requestId"] = "request-2"
+    second["timestamp"] += 5000
+    second["message"]["text"] = "New temporary synthetic request"
+    path.write_text(json.dumps(native_document([first, second])))
+    drain(restarted)
+    trail = restarted_store.trails()["items"][0]
+    assert trail["request_count"] == 2
+    assert trail["tokens"] == 24
+    assert trail["retention"] == "mixed"
+
+
+def test_temporary_native_revision_limit_reports_coverage_gap(settings, native, monkeypatch):
+    monkeypatch.setattr("sitrails.storage.MAX_TEMP_SOURCE_REVISIONS", 1)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    path = native / f"{uuid4()}.json"
+    path.write_text(json.dumps(native_document()))
+    capture = CopilotCollector(native, store, True, settings.max_body_bytes)
+    capture.scan()
+    assert capture.state.status == "degraded"
+    assert "Temporary source revision checkpoint exceeds its limit" in capture.state.errors[0]
+    assert store.trails()["total"] == 0
 
 
 async def test_settings_switch_routes_new_native_collector_state_to_memory(settings, native):
@@ -151,7 +303,11 @@ async def test_settings_switch_routes_new_native_collector_state_to_memory(setti
             (native / f"{uuid4()}.json").write_text(json.dumps(native_document([request])))
             drain(app.state.collector)
             assert not app.state.collector.state.errors
-            assert app.state.store.trails()["total"] == 0
+            trails = app.state.store.trails()
+            assert trails["total"] == 1
+            assert "Routine context after disabling audit trails" in json.dumps(
+                app.state.store.export(UUID(trails["items"][0]["trail_id"]))
+            )
             assert not list(app.state.store.objects.path.iterdir())
             with app.state.store.connection() as db:
                 assert db.execute("SELECT count(*) FROM native_requests").fetchone()[0] == 0
