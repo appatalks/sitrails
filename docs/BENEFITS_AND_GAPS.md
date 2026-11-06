@@ -71,8 +71,8 @@ untouched older archives are not automatically imported. See the
   sequences can evade them. See [alert-rule limits](ALERT_RULES.md).
 - **Delivery and retention:** source write delays, exporter flushes, rejected
   batches, unsupported records, and capture caps can leave gaps. Metadata-only
-  capture omits content inspection; disabling audit retention prevents routine
-  usage history from accumulating. Retention expiry removes historical evidence.
+  capture omits content inspection; disabling audit retention makes new usage and
+  Trails temporary. Eviction, restart, and retention expiry remove evidence.
 
 System interception is [investigated, not implemented](SYSTEM_CAPTURE.md).
 Sitrails does not automatically change trust stores, attach to processes, or

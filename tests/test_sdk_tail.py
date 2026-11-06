@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from sitrails.agent_glass import AgentGlass
 from sitrails.collector import CopilotCollector
 from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
 from sitrails.sdk_tail import MAX_BATCH_BYTES, checkpoint_key
-from sitrails.storage import Store
+from sitrails.storage import Store, canonical
 
 
 @pytest.fixture
@@ -237,7 +238,9 @@ def test_malformed_complete_record_does_not_advance_cursor_and_can_recover(setti
 
 
 @pytest.mark.parametrize("content", [True, False])
-def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, content):
+@pytest.mark.parametrize("retain", [True, False])
+def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, content, retain):
+    Store(settings.home).save_preferences({"audit_trails_enabled": retain})
     glass = AgentGlass(content, settings.max_body_bytes)
     recorder = collector(settings, sdk, content=content, glass=glass)
     recorder.scan()
@@ -281,6 +284,65 @@ def test_completed_sdk_turn_reaches_agent_glass_in_one_poll(settings, sdk, conte
     if content:
         assert updated["items"][-1]["payload"]["input"] == "Fast follow-up"
         assert updated["items"][-1]["payload"]["response"] == "Finished quickly"
+
+
+def test_sdk_collector_supports_temporary_store(settings, sdk):
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore()
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = CopilotCollector(
+        sdk, store, True, settings.max_body_bytes, on_session_update=glass.sync_copilot,
+    )
+    try:
+        drain(recorder)
+        assert not recorder.state.errors
+        assert store.trails()["total"] == 1
+        assert glass.snapshot()["sessions"][0]["title"] == "Hello [REDACTED]"
+    finally:
+        store.close()
+
+
+def test_retention_off_sdk_trails_are_temporary_and_not_reimported(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    assert recorder.store.trails()["total"] == 1
+    assert glass.snapshot()["sessions"][0]["title"] == "Hello [REDACTED]"
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert not list(recorder.store.objects.path.iterdir())
+
+    restarted = collector(settings, sdk, glass=AgentGlass(True, settings.max_body_bytes))
+    restarted.scan()
+    assert restarted.store.trails()["total"] == 0
+
+
+def test_temporary_sdk_checkpoint_failure_rolls_back_evidence(settings, sdk, monkeypatch):
+    from sitrails.storage import TemporaryStore
+
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    recorder = collector(settings, sdk)
+
+    def fail(db, checkpoint):
+        raise sqlite3.OperationalError("synthetic checkpoint failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            TemporaryStore, "_write_durable_checkpoint", staticmethod(fail), raising=False,
+        )
+        recorder.scan()
+    assert recorder.state.status == "degraded"
+    assert recorder.store.source_checkpoint(checkpoint_key(sdk / "events.jsonl")) is None
+    assert recorder.store.trails()["total"] == 0
+    assert recorder.store._temporary.objects.usage_bytes == 0
+    assert not recorder.store._temporary._session_secrets
+    recorder.scan()
+    assert recorder.state.status == "watching"
+    assert recorder.store.trails()["total"] == 1
 
 
 def test_sdk_tool_context_survives_separate_start_and_completion_batches(settings, sdk):
@@ -329,6 +391,345 @@ def test_live_sdk_preview_survives_bounded_batches_and_restart(settings, sdk, mo
         handle.write(json.dumps(record("assistant.turn_end", {"turnId": "turn-1"}, 9)) + "\n")
     resumed.scan()
     assert new_glass.snapshot()["sessions"][0]["status"] == "ok"
+
+
+def test_sdk_live_preview_without_retention_stays_in_memory(settings, sdk, monkeypatch):
+    monkeypatch.setattr("sitrails.sdk_tail.MAX_BATCH_RECORDS", 2)
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    records = sdk_records()
+    records[1]["data"]["content"] = "Synthetic private input"
+    write_log(sdk / "events.jsonl", records)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+
+    session = glass.snapshot()["sessions"][0]
+    payload = session["items"][-1]["payload"]
+    assert payload["input"] == "Synthetic private input"
+    assert "I will call a tool" in payload["response"]
+    assert payload["tools"][0]["status"] == "ok"
+    assert recorder.store.trails()["total"] == 1
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
+    assert all(
+        b"Synthetic private input" not in file.read_bytes()
+        for file in settings.home.rglob("*") if file.is_file()
+    )
+    assert recorder._tailer._live_bytes <= settings.max_body_bytes
+    assert len(recorder._tailer._live_events) <= 256
+
+    new_glass = AgentGlass(True, settings.max_body_bytes)
+    resumed = collector(settings, sdk, glass=new_glass)
+    resumed.scan()
+    assert new_glass.snapshot()["sessions"] == []
+
+
+@pytest.mark.parametrize("content", [True, False])
+@pytest.mark.parametrize("redaction", [True, False])
+def test_sdk_live_preview_keeps_temporary_context_after_retention_resumes(
+    settings, sdk, content, redaction
+):
+    preferences = {"audit_trails_enabled": False, "redaction_enabled": redaction}
+    Store(settings.home).save_preferences(preferences)
+    path = sdk / "events.jsonl"
+    records = sdk_records()
+    records[1]["data"]["content"] = f"Synthetic temporary request {CANARY}"
+    write_log(path, records[:5])
+    glass = AgentGlass(content, settings.max_body_bytes)
+    recorder = collector(settings, sdk, content=content, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    assert glass.snapshot()["sessions"][0]["status"] == "active"
+
+    resumed = CopilotCollector(
+        sdk, recorder.store, content, settings.max_body_bytes,
+        on_session_update=glass.sync_copilot,
+    )
+    recorder.store.save_preferences({**preferences, "audit_trails_enabled": True})
+    resumed_records = records[5:]
+    for index, item in enumerate(resumed_records):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=index + 1)).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in resumed_records))
+    drain(resumed)
+    assert not resumed.state.errors
+
+    session = glass.snapshot()["sessions"][0]
+    assert session["status"] == "ok"
+    assert session["active_requests"] == 0
+    payload = session["items"][-1]["payload"]
+    if content:
+        assert payload["input"] == "Synthetic temporary request [REDACTED]"
+        assert "I will call a tool" in payload["response"]
+        assert payload["tools"][0]["arguments"] == {"path": "auth.py"}
+        assert payload["tools"][0]["result"] == {"content": "reported tool output"}
+    else:
+        assert "input" not in payload and "response" not in payload and "tools" not in payload
+
+    with sqlite3.connect(recorder.store.db) as db:
+        saved = db.execute("SELECT envelope FROM events").fetchall()
+    assert saved
+    assert "Synthetic temporary request" not in json.dumps(saved)
+    assert all(
+        b"Synthetic temporary request" not in file.read_bytes()
+        for file in settings.home.rglob("*") if file.is_file()
+    )
+
+    fresh_glass = AgentGlass(content, settings.max_body_bytes)
+    fresh = CopilotCollector(
+        sdk, recorder.store, content, settings.max_body_bytes,
+        on_session_update=fresh_glass.sync_copilot,
+    )
+    fresh.scan()
+    assert not fresh.state.errors
+    assert fresh_glass.snapshot()["sessions"][0]["items"][-1]["payload"] == payload
+
+    restarted_glass = AgentGlass(content, settings.max_body_bytes)
+    restarted = collector(settings, sdk, content=content, glass=restarted_glass)
+    restarted.scan()
+    assert not restarted.state.errors
+    assert "Synthetic temporary request" not in json.dumps(restarted_glass.snapshot())
+
+
+def test_sdk_resumed_preview_prefers_saved_payload_over_temporary_metadata(settings, sdk):
+    path = sdk / "events.jsonl"
+    records = sdk_records()[:3]
+    write_log(path, records)
+    store = Store(settings.home)
+    first = CopilotCollector(sdk, store, True, settings.max_body_bytes)
+    drain(first)
+    assert not first.state.errors
+    store.save_preferences({"audit_trails_enabled": False})
+    temporary = CopilotCollector(sdk, store, False, settings.max_body_bytes)
+    drain(temporary)
+    assert not temporary.state.errors
+    assert store._temporary is not None
+    with store._temporary.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE kind='user.message'"
+        ).fetchone()[0] == 1
+    glass = AgentGlass(True, settings.max_body_bytes)
+    resumed = CopilotCollector(
+        sdk, store, True, settings.max_body_bytes, on_session_update=glass.sync_copilot,
+    )
+    store.save_preferences({"audit_trails_enabled": True})
+    drain(resumed)
+    assert not resumed.state.errors
+    assert glass.snapshot()["sessions"][0]["items"][-1]["payload"]["input"] == "Hello [REDACTED]"
+
+
+def test_sdk_resumed_preview_uses_temporary_payload_for_saved_metadata(settings, sdk):
+    path = sdk / "events.jsonl"
+    write_log(path, sdk_records()[:3])
+    store = Store(settings.home)
+    first = CopilotCollector(sdk, store, False, settings.max_body_bytes)
+    drain(first)
+    assert not first.state.errors
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT envelope FROM events WHERE kind='user.message'"
+        ).fetchone()
+    assert json.loads(row["envelope"])["payload_ref"] is None
+    store.save_preferences({"audit_trails_enabled": False})
+    temporary = CopilotCollector(sdk, store, True, settings.max_body_bytes)
+    drain(temporary)
+    assert not temporary.state.errors
+    glass = AgentGlass(True, settings.max_body_bytes)
+    resumed = CopilotCollector(
+        sdk, store, True, settings.max_body_bytes, on_session_update=glass.sync_copilot,
+    )
+    store.save_preferences({"audit_trails_enabled": True})
+    drain(resumed)
+    assert not resumed.state.errors
+    assert glass.snapshot()["sessions"][0]["items"][-1]["payload"]["input"] == "Hello [REDACTED]"
+    with store.connection() as db:
+        row = db.execute("SELECT envelope FROM events WHERE kind='user.message'").fetchone()
+    assert json.loads(row["envelope"])["payload_ref"] is None
+
+
+def test_sdk_resumed_mixed_preview_keeps_bounded_active_context(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    records = sdk_records()[:3]
+    for index in range(300):
+        item = record("assistant.message", {"content": "Synthetic response"}, 3, "event-2")
+        item["id"] = f"synthetic-response-{index}"
+        records.append(item)
+    path = sdk / "events.jsonl"
+    write_log(path, records)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    recorder.store.save_preferences({"audit_trails_enabled": True})
+    extra = record("assistant.message", {"content": "Saved continuation"}, 4, "event-2")
+    extra["timestamp"] = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+    with path.open("a") as handle:
+        handle.write(json.dumps(extra) + "\n")
+    drain(recorder)
+    assert not recorder.state.errors
+    session = glass.snapshot()["sessions"][0]
+    assert session["truncated"]
+    assert session["status"] == "active"
+    assert session["items"][-1]["payload"]["input"] == "Hello [REDACTED]"
+    assert "Saved continuation" in session["items"][-1]["payload"]["response"]
+
+
+def test_sdk_live_preview_with_out_of_order_timestamps(settings, sdk):
+    path = sdk / "events.jsonl"
+    records = sdk_records()
+    write_log(path, records[:2])
+    glass = AgentGlass(True, settings.max_body_bytes)
+    batches = []
+
+    def update(batch):
+        batches.append(batch)
+        glass.sync_copilot(batch)
+
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    recorder = CopilotCollector(
+        sdk, Store(settings.home), True, settings.max_body_bytes, on_session_update=update,
+    )
+    drain(recorder)
+    assert not recorder.state.errors
+    for index, item in enumerate(records[2:5]):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=[2, 4, 3][index])).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[2:5]))
+    drain(recorder)
+    assert not recorder.state.errors
+    recorder.store.save_preferences({"audit_trails_enabled": True})
+    for index, item in enumerate(records[5:]):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=index + 5)).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[5:]))
+    drain(recorder)
+    assert not recorder.state.errors
+    original_ids = [
+        event.attributes.get("original_event_id") for event, _ in batches[-1].events
+        if event.attributes.get("original_event_id")
+    ]
+    assert original_ids == [item["id"] for item in records[:7]]
+    session = glass.snapshot()["sessions"][0]
+    assert session["status"] == "ok"
+    payload = session["items"][-1]["payload"]
+    assert payload["input"] == "Hello [REDACTED]"
+    assert payload["response"] == "I will call a tool"
+    assert len(payload["tools"]) == 1
+    assert payload["tools"][0]["arguments"] == {"path": "auth.py"}
+    assert payload["tools"][0]["result"] == {"content": "reported tool output"}
+
+
+def test_sdk_continues_saved_turn_while_retention_is_disabled(settings, sdk):
+    path = sdk / "events.jsonl"
+    records = sdk_records()
+    write_log(path, records[:2])
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    recorder.store.save_preferences({"audit_trails_enabled": False})
+    for index, item in enumerate(records[2:5]):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=index + 1)).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[2:5]))
+    drain(recorder)
+    assert not recorder.state.errors
+    with recorder.store.review_connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM relationships r JOIN events a "
+            "ON a.event_id=r.source_event_id JOIN events b ON b.event_id=r.target_event_id "
+            "WHERE json_extract(a.envelope,'$.attributes.original_event_id')='event-2' "
+            "AND json_extract(b.envelope,'$.attributes.original_event_id')='event-1'"
+        ).fetchone()[0] == 1
+    recorder.store.save_preferences({"audit_trails_enabled": True})
+    for index, item in enumerate(records[5:]):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=index + 5)).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[5:]))
+    drain(recorder)
+    assert not recorder.state.errors
+    payload = glass.snapshot()["sessions"][0]["items"][-1]["payload"]
+    assert payload["input"] == "Hello [REDACTED]"
+    assert payload["response"] == "I will call a tool"
+    assert payload["tools"][0]["result"] == {"content": "reported tool output"}
+    with recorder.store.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE "
+            "json_extract(envelope,'$.attributes.original_event_id') IN "
+            "('event-2','event-3','event-4')"
+        ).fetchone()[0] == 0
+
+
+def test_sdk_resumed_mixed_preview_obeys_combined_payload_budget(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    path = sdk / "events.jsonl"
+    records = sdk_records()[:3]
+    records[1]["data"]["content"] = "a" * 700
+    write_log(path, records)
+    batches = []
+    recorder = CopilotCollector(
+        sdk, Store(settings.home), True, 1024, on_session_update=batches.append,
+    )
+    drain(recorder)
+    assert not recorder.state.errors
+    recorder.store.save_preferences({"audit_trails_enabled": True})
+    extra = record("assistant.message", {"content": "b" * 700}, 3, "event-2")
+    extra["timestamp"] = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+    with path.open("a") as handle:
+        handle.write(json.dumps(extra) + "\n")
+    drain(recorder)
+    assert not recorder.state.errors
+    live = batches[-1]
+    assert live.truncated
+    assert sum(len(canonical(payload)) for _, payload in live.events) <= 1024
+    assert any(event.kind == "user.message" and payload for event, payload in live.events)
+    assert any(event.kind == "assistant.message" and payload is None
+               for event, payload in live.events)
+
+
+def test_sdk_resumed_preview_does_not_restore_discarded_temporary_evidence(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    path = sdk / "events.jsonl"
+    records = sdk_records()
+    records[1]["data"]["content"] = "Discarded synthetic input"
+    write_log(path, records[:5])
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+    assert not recorder.state.errors
+    recorder.store.save_preferences({"audit_trails_enabled": True})
+    recorder.store.close_temporary()
+    fresh_glass = AgentGlass(True, settings.max_body_bytes)
+    recorder.on_session_update = fresh_glass.sync_copilot
+    for index, item in enumerate(records[5:]):
+        item["timestamp"] = (datetime.now(UTC) + timedelta(seconds=index + 1)).isoformat()
+    with path.open("a") as handle:
+        handle.write("".join(json.dumps(item) + "\n" for item in records[5:]))
+    drain(recorder)
+    assert not recorder.state.errors
+    assert "Discarded synthetic input" not in json.dumps(fresh_glass.snapshot())
+
+
+def test_sdk_live_preview_without_retention_is_bounded(settings, sdk):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    records = [sdk_records()[0]]
+    for index in range(300):
+        item = record("user.message", {"content": f"Synthetic request {index}"}, 1)
+        item["id"] = f"bounded-{index}"
+        records.append(item)
+    write_log(sdk / "events.jsonl", records)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    recorder = collector(settings, sdk, glass=glass)
+    drain(recorder)
+
+    assert len(recorder._tailer._live_events) <= 256
+    assert recorder._tailer._live_bytes <= settings.max_body_bytes
+    session = glass.snapshot()["sessions"][0]
+    assert session["truncated"] is True
+    assert session["items"][-1]["payload"]["input"] == "Synthetic request 299"
+    assert recorder.store.trails()["total"] == 1
+    with sqlite3.connect(recorder.store.db) as db:
+        assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
 
 
 def test_capture_policy_change_replays_bounded_history_for_payload_recovery(settings, sdk):

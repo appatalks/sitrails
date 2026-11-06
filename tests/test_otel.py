@@ -419,33 +419,48 @@ async def test_otlp_receiver_is_available_with_default_settings(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_otlp_json_capture_redaction_dedup_and_parent_links(settings):
+@pytest.mark.parametrize("retain", [True, False])
+async def test_otlp_json_capture_redaction_dedup_and_parent_links(settings, retain):
+    Store(settings.home).save_preferences({"audit_trails_enabled": retain})
     configured = replace(settings, otel_enabled=True)
     app = create_app(configured)
     content = json.dumps(trace_request()).encode()
-    response = await post_traces(app, content)
-    assert response.status_code == 200
-    assert response.json() == {}
-    trail_id = UUID(TRACE_ID)
-    exported = app.state.store.export(trail_id)
-    encoded = json.dumps(exported)
-    assert "Visible answer" in encoded
-    assert "synthetic-tool-result" in encoded
-    assert "auth.py" in encoded
-    for secret in (CANARY, "synthetic-tool-secret", REASONING):
-        assert secret not in encoded
-    assert len(exported["events"]) == 4
-    assert len(exported["relationships"]) == 2
-    assert exported["trail"]["source_types"] == "copilot_otel"
-    assert exported["trail"]["request_count"] == 1
-    assert exported["trail"]["tokens"] == 12
-    glass = app.state.agent_glass.snapshot()
-    assert "Visible answer" in json.dumps(glass)
-    assert CANARY not in json.dumps(glass)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            response = await client.post("/v1/traces", content=content, headers={
+                "content-type": "application/json",
+            })
+            assert response.status_code == 200
+            assert response.json() == {}
+            trail_id = UUID(TRACE_ID)
+            exported = app.state.store.export(trail_id)
+            encoded = json.dumps(exported)
+            assert "Visible answer" in encoded
+            assert "synthetic-tool-result" in encoded
+            assert "auth.py" in encoded
+            for secret in (CANARY, "synthetic-tool-secret", REASONING):
+                assert secret not in encoded
+            assert len(exported["events"]) == 4
+            assert len(exported["relationships"]) == 2
+            assert exported["trail"]["source_types"] == "copilot_otel"
+            assert exported["trail"]["request_count"] == 1
+            assert exported["trail"]["tokens"] == 12
+            glass = app.state.agent_glass.snapshot()
+            assert "Visible answer" in json.dumps(glass)
+            assert CANARY not in json.dumps(glass)
 
-    duplicate = await post_traces(app, content)
-    assert duplicate.status_code == 200
-    assert app.state.store.trail(trail_id)["event_count"] == 4
+            duplicate = await client.post("/v1/traces", content=content, headers={
+                "content-type": "application/json",
+            })
+            assert duplicate.status_code == 200
+            assert app.state.store.trail(trail_id)["event_count"] == 4
+            if not retain:
+                with app.state.store.connection() as db:
+                    assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    if not retain:
+        assert app.state.store.trail(trail_id) is None
 
 
 @pytest.mark.parametrize("definition_shape", ["string", "object"])
@@ -556,6 +571,64 @@ async def test_otlp_links_spans_across_export_batches(settings):
     assert len(exported["relationships"]) == 1
     assert app.state.store.trail(trail_id)["request_count"] == 1
     assert app.state.store.trail(trail_id)["tokens"] == 12
+
+
+async def test_temporary_otlp_links_spans_across_export_batches(settings):
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    app = create_app(replace(settings, otel_enabled=True))
+    spans = trace_request()["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            for item in (spans[1], spans[0]):
+                body = {"resourceSpans": [
+                    {"resource": {"attributes": []}, "scopeSpans": [{"spans": [item]}]},
+                ]}
+                response = await client.post("/v1/traces", json=body)
+                assert response.status_code == 200
+            trail_id = UUID(TRACE_ID)
+            exported = app.state.store.export(trail_id)
+            assert len(exported["relationships"]) == 1
+            assert exported["trail"]["request_count"] == 1
+            assert exported["trail"]["tokens"] == 12
+            with app.state.store.connection() as db:
+                assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+
+
+async def test_temporary_otlp_revision_limit_is_reported(settings, monkeypatch):
+    monkeypatch.setattr("sitrails.storage.MAX_TEMP_SOURCE_REVISIONS", 1)
+    Store(settings.home).save_preferences({"audit_trails_enabled": False})
+    app = create_app(replace(settings, otel_enabled=True))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            response = await client.post("/v1/traces", json=trace_request())
+            assert response.status_code == 503
+            assert "Temporary source revision checkpoint exceeds its limit" in response.text
+            status = (await client.get("/api/status")).json()
+            assert status["otel"]["traces"]["rejected_batches"] == 1
+            assert app.state.store.trails()["total"] == 0
+
+
+async def test_otlp_duplicate_across_retention_modes_is_not_double_counted(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            assert (await client.post("/v1/traces", json=trace_request())).status_code == 200
+            preferences = (await client.get("/api/settings")).json()["preferences"]
+            preferences["audit_trails_enabled"] = False
+            assert (await client.put("/api/settings", json=preferences)).status_code == 200
+            assert (await client.post("/v1/traces", json=trace_request())).status_code == 200
+            trail = app.state.store.trail(UUID(TRACE_ID))
+            assert trail["event_count"] == 4
+            assert trail["request_count"] == 1
+            assert trail["tokens"] == 12
+            with app.state.store.connection() as db:
+                assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 4
 
 
 @pytest.mark.asyncio

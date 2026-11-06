@@ -224,7 +224,7 @@ See [adapters](ADAPTERS.md), [event model](EVENT_MODEL.md),
 | EVA capture | Ordinary conversation/memory snapshots with explicit origin information | Memory write/read pattern classifiers | No complete retrieval-use proof; protected vault and all remote work not captured |
 | LM Studio diagnostics / numeric VS Code usage | Diagnostic model data and opt-in numeric usage | Little actionable tool-behavior evidence in these streams | LM Studio prediction identity unavailable; usage numbers cannot supply action lineage |
 | Store and relationships | Immutable envelopes, content-addressed payloads, explicit typed relationships and derived alerts | More bounded correlation, eligibility/reason reporting and provenance checks | Shared Trail and timestamps are not causality; supplied IDs/relationships are not independently authenticated |
-| Review and recording policy | Owner-configured rules/ignores, separate review/suppression, optional threat-only retention | Tests for each new detector's interaction with these controls | Review is not action approval; discarded benign history cannot be reconstructed |
+| Review and recording policy | Owner-configured rules/ignores, separate review/suppression, bounded temporary retention | Tests for each new detector's interaction with these controls | Review is not action approval; evicted or previously discarded history cannot be reconstructed |
 
 Seven built-ins now cover context/output credential patterns, sensitive-file
 access, direct potential uploads, download-to-shell patterns, staged uploads and
@@ -296,9 +296,9 @@ review decisions are preserved; replay does not rewrite history. Owner-configure
 rule conditions, ignores and disabling remain separate from historical review.
 This addition has no automatic ignore generation or grouping that loses counts.
 
-Threat-only mode can discard an ordinary-looking upload or another prerequisite.
-It does not secretly retain benign payload history to make sequence detection
-work. A new rule cannot rescan discarded evidence. Default local redaction is
+Historical threat-only mode could discard an ordinary-looking upload or another
+prerequisite. Temporary retention keeps available context only until eviction or
+shutdown. A new rule cannot rescan discarded evidence. Default local redaction is
 unchanged; explicit raw local retention still inspects a sanitized view. S3
 sanitizes a separate outbound copy, including historical raw records. No external
 model is called, and raw local retention is not consent for model analysis.
@@ -335,8 +335,8 @@ owner rule/ignore controls, review state and deterministic occurrence identities
 Behavior scan revision 2 queues bounded replay from the preceding revision,
 preserving existing alerts and review decisions. Supported late download or copy
 payload recovery is handled; ordinary out-of-order arrival remains incomplete.
-Threat-only mode can discard these ordinary-looking prerequisites and does not
-keep hidden benign history for this rule.
+Historical threat-only mode could discard these ordinary-looking prerequisites;
+temporary retention can lose them through eviction or shutdown.
 
 ### What This Does Not Establish
 

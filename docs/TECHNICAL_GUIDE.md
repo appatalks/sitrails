@@ -577,22 +577,21 @@ can also be enabled/disabled. Existing evidence is never deleted by these switch
 Capture-policy changes wait for idle proxy activity and close/drain subscriptions
 before replacing collectors. Existing evidence is retained.
 
-Turn off **Recording > Retain audit trails** to retain threat findings without
-routine audit history. Selected sources continue to be inspected using the existing
-capture permissions. Benign events/payloads are discarded before storage; findings
-retain a linked evidence event and a small supporting Trail. Secret-context findings
-keep redaction counts and masked identifiers rather than the full prompt. Supported
-tool arguments remain available for tool-related findings. The top bar shows
-**THREATS ONLY** while this mode is active.
+Turn off **Recording > Retain audit trails** to keep new Trails, payloads, alerts,
+and review state in memory until recorder shutdown. Trails and Monitoring combine
+saved and temporary evidence; labels distinguish saved, temporary, and mixed Trails.
+The top bar shows **TEMPORARY TRAILS** and the budget banner reports usage and
+evictions. The configurable **Temporary Trail budget** defaults to 256 MiB. The
+oldest completed Trails are evicted first, followed by active Trails if necessary.
+The budget covers retained storage, not total process memory or transient buffers.
 
 Existing history is not removed; use the separate confirmed local purge when needed.
-Forwarding still includes any existing retained backlog and new finding evidence.
-Usage, Trail counts, and scan counts describe retained evidence, not all inspected
-activity. Re-enabling retention does not backfill suppressed benign source history.
-New custom rules cannot rescan benign events that were discarded. Source/cursor
-metadata and the in-memory live view can remain available; native request working
-state is memory-only and bounded. Turning off payload capture separately reduces
-threat-detection coverage rather than bypassing privacy restrictions.
+S3 forwarding can send previously saved backlog, but never new temporary evidence.
+Saved alert backlog is paused while retention is off; new temporary activity remains
+inspected. Temporary history is not promoted when retention is re-enabled and may
+be exported explicitly. Source checkpoints can remain on disk. OS swap and crash
+dumps can contain memory, and source working state and Agent Glass buffers have
+separate bounds. See [privacy](PRIVACY.md) for the full storage disclosure.
 
 **Service configuration** edits the upstream URL, recorder and LM Studio ports,
 data/session/EVA paths, payload size limit, proxy timeout/concurrency, and capture

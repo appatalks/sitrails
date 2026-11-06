@@ -76,6 +76,42 @@ def test_retention_unlimited_and_exact_cutoff(settings):
     assert store.trails()["total"] == 1
 
 
+def test_time_retention_also_expires_temporary_trails(settings):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False, "retention_days": 7})
+    anchor = now()
+    old = evidence().model_copy(update={"timestamp": anchor - timedelta(days=8)})
+    recent = evidence().model_copy(update={"timestamp": anchor - timedelta(days=2)})
+    store.append(old, {"content": "old temporary payload"})
+    store.append(recent, {"content": "recent temporary payload"})
+    assert store.expire_evidence(anchor)["trails"] == 1
+    assert store.trail(old.trail_id) is None
+    assert store.trail(recent.trail_id) is not None
+    assert not list(store.objects.path.iterdir())
+
+
+def test_time_retention_removes_temporary_external_relationships():
+    from sitrails.capture import relation
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore()
+    anchor = now()
+    source = evidence().model_copy(update={"timestamp": anchor - timedelta(days=8)})
+    target = evidence()
+    batch = TrailImport(source.trail_id, [(source, None)], [], "ok", 0, "fixture",
+                        source.timestamp, source.timestamp)
+    try:
+        store.import_external_relationships(
+            batch, [relation(source, target, "derived_from")], ("fixture", {}),
+        )
+        store.save_preferences({"retention_days": 7})
+        assert store.expire_evidence(anchor)["trails"] == 1
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM external_relationships").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
 async def test_retention_settings_apply_immediately_and_survive_restart(client):
     http, app = client
     store = app.state.store

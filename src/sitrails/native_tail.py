@@ -359,7 +359,9 @@ class _EphemeralNativeState:
     def import_session(
         self, batch: TrailImport, *, session_counts: tuple[int, int] | None = None,
     ) -> int:
-        return self.evidence.import_session(batch, session_counts=session_counts)
+        return self.evidence.import_session(
+            batch, session_counts=session_counts, capture_time_retention=True,
+        )
 
 
 class NativeTailer:

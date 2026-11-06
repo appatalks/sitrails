@@ -226,7 +226,7 @@ class LMStudioCollector:
             self.capture_content,
             self.max_body_bytes,
         )
-        existing = self.store.trail(event.trail_id)
+        existing = self.store.recording_trail(event.trail_id)
         count = int(str(existing["request_count"])) if existing else 0
         start = timestamp(str(existing["started_at"])) if existing else event.timestamp
         end = (

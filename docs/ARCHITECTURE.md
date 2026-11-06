@@ -54,6 +54,19 @@ redaction opt-out retains original content subject to the recording policy;
 threat inspection still uses a sanitized view. Objects may become orphaned if a
 transaction fails after object creation and can contain sensitive content,
 especially with local redaction off. Automatic orphan object GC is deferred.
+With durable audit retention off, a bounded in-memory SQLite store and object
+cache hold new Trails and alerts. Read-only combined views expose saved and
+temporary history; forwarding reads only the durable store. Temporary alerts,
+review state and relationships are discarded on shutdown or Trail eviction.
+Source cursors and bounded sanitized revision fingerprints remain durable to
+limit temporary replay. Resuming retention does not directly persist the temporary
+store, but subsequent source reads can create durable evidence from content
+previously observed while retention was off. Native Copilot sources can replay
+eligible history; other adapters follow their own checkpoints and do not
+necessarily backfill. After retention resumes, native parser state is ephemeral
+and may be rebuilt from the source on restart. The budget counts retained SQLite
+pages, payloads and reveal values, not all process memory or source working state;
+OS swap remains possible.
 Payloads are enabled by default. SDK metadata records remain immutable; recovered
 bodies are separate `capture.payload` events with correlated `derived_from` links.
 The inspector resolves richer evidence through the payload descriptor API.
@@ -249,8 +262,8 @@ copy and conflicting-snapshot checks keep this an inferred argument association,
 not verified file lineage or execution. Supported payload enrichment can recheck
 bounded future candidates; arbitrary out-of-order arrival is not guaranteed to
 recheck an already-scanned target. A behavior scan revision atomically queues a
-bounded upgrade replay while preserving findings and review state. Threat-only
-retention can discard prerequisites; no hidden benign history is added.
+bounded upgrade replay while preserving findings and review state. Historical
+threat-only recordings and temporary Trail eviction can discard prerequisites.
 
 The foothold-oriented `downloaded-persistence-placement` rule correlates explicit
 HTTP download arguments with a copy of the same artifact into recognized Linux

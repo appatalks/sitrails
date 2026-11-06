@@ -162,6 +162,22 @@ def captured(store, source="fixture", payload=None):
     return event
 
 
+def test_temporary_evidence_is_never_forwarded_but_saved_history_is_sanitized(settings):
+    store = Store(settings.home)
+    store.save_preferences({"redaction_enabled": False})
+    captured(store, payload={"password": "synthetic-saved-secret"})
+    store.save_preferences({"redaction_enabled": False, "audit_trails_enabled": False})
+    captured(store, payload={"content": "synthetic-temporary-only"})
+    store.scan_threats()
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() == 1
+    body = client.uploads[0]["Body"].decode()
+    assert "synthetic-saved-secret" not in body
+    assert "synthetic-temporary-only" not in body
+    assert forwarder.forward_once() == 0
+
+
 def test_forwarding_redaction_and_restart(settings):
     store = Store(settings.home)
     client = FakeS3()

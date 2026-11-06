@@ -41,6 +41,36 @@ def test_lmstudio_diagnostic_model_io_and_grouping():
     assert body is None and metadata.attributes["capture"] == "metadata_only"
 
 
+async def test_temporary_lmstudio_events_extend_saved_group_without_double_counting(settings):
+    from sitrails.models import now
+
+    store = Store(settings.home)
+    timestamp = int((now().timestamp() + 5) * 1000)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    async with httpx.AsyncClient(transport=transport) as client:
+        collector = LMStudioCollector(store, client, 1234, True, settings.max_body_bytes)
+        first = diagnostic("input", "Saved synthetic input")
+        first["timestamp"] = timestamp
+        collector.record(json.dumps(first).encode())
+        store.save_preferences({"audit_trails_enabled": False})
+        second = diagnostic("input", "Temporary synthetic input")
+        second["timestamp"] = timestamp
+        collector.record(json.dumps(second).encode())
+        trail = store.trails()["items"][0]
+        assert trail["request_count"] == 2
+        assert trail["event_count"] == 2
+        assert trail["retention"] == "mixed"
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+        store.save_preferences({"audit_trails_enabled": True})
+        third = diagnostic("input", "New saved synthetic input")
+        third["timestamp"] = timestamp
+        collector.record(json.dumps(third).encode())
+        assert store.trails()["items"][0]["request_count"] == 3
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+
+
 async def test_lmstudio_not_running_detects_uncaptured_server(settings):
     def upstream(request):
         if request.url.port == 8080 and request.url.path == "/v1/models":

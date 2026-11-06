@@ -39,6 +39,17 @@ def response(
     return event
 
 
+def test_monitoring_includes_temporary_usage_until_restart(settings):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    response(store, usage={"prompt_tokens": 100, "completion_tokens": 20})
+    report = Monitoring(store).report(MonitoringQuery())
+    assert report["summary"]["responses"] == 1
+    assert report["summary"]["reported_total_tokens"] == 120
+    reopened = Monitoring(Store(settings.home)).report(MonitoringQuery())
+    assert reopened["summary"]["responses"] == 0
+
+
 def test_verified_provider_costs_cached_input_and_missing_data(settings):
     store = Store(settings.home)
     response(

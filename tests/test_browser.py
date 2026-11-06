@@ -12,6 +12,33 @@ from sitrails.app import create_app
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_temporary_retention_settings_and_status(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                page.locator("#setting-audit-trails").uncheck()
+                page.locator("#setting-temporary-retention").fill("4")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                page.reload()
+                expect(page.locator("#content-mode")).to_have_text("TEMPORARY TRAILS")
+                expect(page.locator("#audit-retention-banner")).to_contain_text("4 MiB")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-temporary-retention")).to_have_value("4")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_browser_brand_icon(settings, request, tmp_path, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import stat
 import sys
 import time
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from sitrails.copilot import MAX_FILES, CollectorState, CopilotAdapter
 from sitrails.models import TrailImport, now
 from sitrails.native_tail import NativeTailer
 from sitrails.redaction import sanitize
-from sitrails.sdk_tail import SDKJSONLTailer, checkpoint_key
+from sitrails.sdk_tail import ANCHOR_BYTES, SDKJSONLTailer, checkpoint_key, fingerprint
 from sitrails.storage import Store
 
 logger = logging.getLogger("sitrails")
@@ -103,6 +104,8 @@ class CopilotCollector:
         self.state = CollectorState()
         self.last_scan: str | None = None
         self._signatures: dict[Path, tuple[int, int]] = {}
+        self._temporary_native_markers: dict[Path, dict[str, JsonValue] | None] = {}
+        self._temporary_native_suppressed: set[Path] = set()
         self._partials: set[Path] = set()
         self._failures: dict[Path, str] = {}
         self._coverage_gaps: dict[Path, int] = {}
@@ -111,6 +114,10 @@ class CopilotCollector:
         self._native_tailer = NativeTailer(store, self.adapter) if not self.sdk_mode else None
 
     def scan(self, *, checkpoint_db: sqlite3.Connection | None = None) -> None:
+        with self.store._temporary_policy_lock:
+            self._scan(checkpoint_db=checkpoint_db)
+
+    def _scan(self, *, checkpoint_db: sqlite3.Connection | None = None) -> None:
         try:
             if self.directory.is_symlink() or not self.directory.is_dir():
                 raise CaptureFormatError("Selected source directory is missing or symlinked")
@@ -154,12 +161,49 @@ class CopilotCollector:
                 self._coverage_gaps.pop(vanished, None)
                 self._partials.discard(vanished)
                 self._backlogs.discard(vanished)
+                self._temporary_native_markers.pop(vanished, None)
+                self._temporary_native_suppressed.discard(vanished)
                 if self._native_tailer is not None:
                     self._native_tailer.forget(vanished)
             for path in sorted(paths):
                 try:
                     info = path.stat()
                     signature = (info.st_mtime_ns, info.st_size)
+                    marker_key = "temporary-native:" + checkpoint_key(path)
+                    marker: dict[str, JsonValue] = {
+                        "device": info.st_dev, "inode": info.st_ino,
+                        "modified": info.st_mtime_ns, "size": info.st_size,
+                        "policy": [self.adapter.capture_content, self.adapter.capture_reasoning,
+                                   self.adapter.max_body_bytes],
+                    }
+                    if self._native_tailer is not None and not self.store.audit_trails_enabled:
+                        descriptor = os.open(
+                            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_NONBLOCK", 0),
+                        )
+                        with os.fdopen(descriptor, "rb") as handle:
+                            current_info = os.fstat(handle.fileno())
+                            if not stat.S_ISREG(current_info.st_mode) or (
+                                current_info.st_dev, current_info.st_ino,
+                                current_info.st_mtime_ns, current_info.st_size,
+                            ) != (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size):
+                                raise CaptureFormatError("Native source changed before scanning")
+                            anchor_size = min(ANCHOR_BYTES, info.st_size)
+                            marker["prefix_hash"] = fingerprint(handle, 0, anchor_size)
+                            marker["tail_hash"] = fingerprint(
+                                handle, info.st_size - anchor_size, anchor_size,
+                            )
+                        if path not in self._temporary_native_markers:
+                            self._temporary_native_markers[path] = self.store.source_checkpoint(
+                                marker_key, db=checkpoint_db,
+                            )
+                            if self._temporary_native_markers[path] == marker:
+                                self._temporary_native_suppressed.add(path)
+                        if path in self._temporary_native_suppressed:
+                            if self._temporary_native_markers[path] == marker:
+                                self._signatures[path] = signature
+                                continue
+                            self._temporary_native_suppressed.discard(path)
                     if (
                         self._signatures.get(path) == signature
                         and path not in self._backlogs and self._tailer is None
@@ -183,6 +227,8 @@ class CopilotCollector:
                             self._backlogs.add(path)
                         else:
                             self._backlogs.discard(path)
+                    if self._native_tailer is not None and batch is not None:
+                        batch = self.store.filter_temporary_native_preview(batch)
                     if self.on_session_update is not None and batch is not None:
                         self.on_session_update(batch)
                     if self._tailer is not None and batch is not None:
@@ -192,6 +238,14 @@ class CopilotCollector:
                     after = path.stat()
                     if (after.st_mtime_ns, after.st_size) == signature:
                         self._signatures[path] = signature
+                        if (
+                            self._native_tailer is not None and not self.store.audit_trails_enabled
+                            and not partial and path not in self._backlogs
+                            and not self._native_tailer.gaps
+                        ):
+                            with self.store.connection() as db:
+                                self.store._checkpoint(db, (marker_key, marker))
+                            self._temporary_native_markers[path] = marker
                     self._failures.pop(path, None)
                     if self._tailer is not None and self._tailer.gaps:
                         message = (
