@@ -114,6 +114,10 @@ class CopilotCollector:
         self._native_tailer = NativeTailer(store, self.adapter) if not self.sdk_mode else None
 
     def scan(self, *, checkpoint_db: sqlite3.Connection | None = None) -> None:
+        with self.store._temporary_policy_lock:
+            self._scan(checkpoint_db=checkpoint_db)
+
+    def _scan(self, *, checkpoint_db: sqlite3.Connection | None = None) -> None:
         try:
             if self.directory.is_symlink() or not self.directory.is_dir():
                 raise CaptureFormatError("Selected source directory is missing or symlinked")

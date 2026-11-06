@@ -6,7 +6,9 @@ import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event as ThreadEvent
 from uuid import UUID, uuid4
 
 import pytest
@@ -43,6 +45,36 @@ def test_temporary_store_supports_trail_review_without_disk_evidence():
         assert "synthetic temporary evidence" in json.dumps(exported["payloads"])
     finally:
         store.close()
+
+
+def test_invalid_retention_preferences_do_not_change_policy(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    before = store.preferences()
+    with pytest.raises(ValidationError):
+        store.save_preferences({"audit_trails_enabled": True, "temporary_retention_mib": 0})
+    assert store.preferences() == before
+    assert not store.audit_trails_enabled
+    assert store.audit_resume_after is None
+    assert store.preferences("audit-resume-after") is None
+
+
+def test_failed_retention_commit_does_not_publish_resume_epoch(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    before = store.preferences()
+    with store.connection() as db:
+        db.execute(
+            "CREATE TRIGGER reject_resume BEFORE INSERT ON preferences "
+            "WHEN NEW.key='audit-resume-after' BEGIN "
+            "SELECT RAISE(ABORT, 'synthetic resume failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic resume failure"):
+        store.save_preferences({"audit_trails_enabled": True})
+    assert store.preferences() == before
+    assert not store.audit_trails_enabled
+    assert store.audit_resume_after is None
+    assert store.preferences("audit-resume-after") is None
 
 
 def test_temporary_store_evicts_oldest_completed_trails_at_limit():
@@ -94,6 +126,66 @@ def test_temporary_store_limits_active_requests_and_accepts_evicted_completion()
         assert store.trail(first.trail_id) is None
         response = event(first.trail_id).model_copy(update={"kind": "model.response"})
         store.finish([(response, {"content": "done"})], [], "ok")
+    finally:
+        store.close()
+
+
+def test_evicted_request_completion_does_not_finish_recreated_trail():
+    from sitrails.capture import relation
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    old = event().model_copy(update={"kind": "model.request"})
+    other = event().model_copy(update={"kind": "model.request"})
+    current = event(old.trail_id).model_copy(update={"kind": "model.request"})
+    try:
+        store.begin(old, {"content": "a" * 500_000})
+        store.begin(other, {"content": "b" * 500_000})
+        assert store.trail(old.trail_id) is None
+        store.begin(current, {"content": "current"})
+        response = event(old.trail_id).model_copy(update={"kind": "model.response"})
+        store.finish([(response, None)], [relation(response, old, "caused_by")], "ok")
+        assert store.trail(old.trail_id)["status"] == "active"
+        assert store.events(old.trail_id)["total"] == 1
+        response = event(old.trail_id).model_copy(update={"kind": "model.response"})
+        store.finish([(response, None)], [relation(response, current, "caused_by")], "ok")
+        assert store.trail(old.trail_id)["status"] == "ok"
+        assert store.events(old.trail_id)["total"] == 2
+    finally:
+        store.close()
+
+
+def test_concurrent_eviction_and_completion_preserves_new_active_request():
+    from sitrails.capture import relation
+    from sitrails.storage import TemporaryStore
+
+    store = TemporaryStore(max_bytes=1024 * 1024)
+    old = event().model_copy(update={"kind": "model.request"})
+    current = event(old.trail_id).model_copy(update={"kind": "model.request"})
+    ready = ThreadEvent()
+    resume = ThreadEvent()
+
+    def finish_old():
+        store.begin(old, {"content": "a" * 500_000})
+        ready.set()
+        assert resume.wait(10)
+        response = event(old.trail_id).model_copy(update={"kind": "model.response"})
+        store.finish([(response, None)], [relation(response, old, "caused_by")], "ok")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(finish_old)
+            try:
+                assert ready.wait(10)
+                store.begin(event().model_copy(update={"kind": "model.request"}),
+                            {"content": "b" * 500_000})
+                assert store.trail(old.trail_id) is None
+                store.begin(current, {"content": "current"})
+            finally:
+                resume.set()
+            future.result()
+        assert store.trail(old.trail_id)["status"] == "active"
+        assert store.events(old.trail_id)["total"] == 1
     finally:
         store.close()
 
@@ -227,6 +319,185 @@ async def test_retention_off_exposes_temporary_proxy_trail_without_disk_evidence
         assert db.execute("SELECT count(*) FROM trails").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
     assert not list(app.state.store.objects.path.iterdir())
+
+
+async def test_saved_duplicate_event_is_visible_via_review_api(client):
+    from sitrails.models import TrailImport, now
+
+    http, app = client
+    store = app.state.store
+    item = event()
+    store.save_preferences({"audit_trails_enabled": False})
+    batch = TrailImport(item.trail_id, [(item, {"content": "temporary copy"})], [], "ok",
+                        0, "fixture", now(), now())
+    store.import_session(batch)
+    store.save_preferences({"audit_trails_enabled": True})
+    saved_item = item.model_copy(update={"timestamp": now()})
+    store.import_session(replace(batch, events=[(saved_item, {"content": "saved copy"})]))
+    response = await http.get(f"/api/events/{item.event_id}/payload")
+    assert response.status_code == 200
+    payload = await http.get(f"/api/objects/{response.json()['payload_ref']}")
+    assert payload.json() == {"content": "saved copy"}
+    exported = (await http.get(f"/api/trails/{item.trail_id}/export")).json()
+    assert {"content": "saved copy"} in exported["payloads"].values()
+    assert {"content": "temporary copy"} not in exported["payloads"].values()
+
+
+async def test_proxy_remains_healthy_when_evicted_request_finishes(settings):
+    import asyncio
+
+    import httpx
+
+    from sitrails.app import create_app
+
+    entered = {name: asyncio.Event() for name in ("old", "current")}
+    release = {name: asyncio.Event() for name in entered}
+
+    async def upstream(request):
+        body = json.loads(request.content)
+        name = body["model"]
+        if name in entered:
+            entered[name].set()
+            await release[name].wait()
+        return httpx.Response(200, json={"model": name, "choices": []})
+
+    Store(settings.home).save_preferences({
+        "audit_trails_enabled": False, "temporary_retention_mib": 1,
+    })
+    app = create_app(settings, httpx.MockTransport(upstream))
+    trail = str(uuid4())
+
+    def body(name, content):
+        return {"model": name, "messages": [{"role": "user", "content": content}]}
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as http:
+            old = asyncio.create_task(http.post(
+                "/v1/chat/completions", headers={"x-sitrails-trail-id": trail},
+                json=body("old", "a" * 500_000),
+            ))
+            current = None
+            try:
+                await asyncio.wait_for(entered["old"].wait(), 10)
+                pressure = await http.post(
+                    "/v1/chat/completions", json=body("pressure", "b" * 500_000),
+                )
+                assert pressure.status_code == 200
+                assert app.state.store.trail(UUID(trail)) is None
+                current = asyncio.create_task(http.post(
+                    "/v1/chat/completions", headers={"x-sitrails-trail-id": trail},
+                    json=body("current", "current"),
+                ))
+                await asyncio.wait_for(entered["current"].wait(), 10)
+                release["old"].set()
+                assert (await asyncio.wait_for(old, 10)).status_code == 200
+                assert app.state.store.trail(UUID(trail))["status"] == "active"
+                assert not app.state.recorder.degraded
+                release["current"].set()
+                assert (await asyncio.wait_for(current, 10)).status_code == 200
+                assert app.state.store.trail(UUID(trail))["status"] == "ok"
+                assert not app.state.recorder.degraded
+            finally:
+                for gate in release.values():
+                    gate.set()
+                await asyncio.gather(old, *([current] if current else []), return_exceptions=True)
+
+
+def test_saved_event_can_recover_temporary_duplicate_payload(tmp_path):
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    item = event().model_copy(update={"kind": "model.request"})
+    batch = TrailImport(item.trail_id, [(item, None)], [], "ok", 0, "fixture", now(), now())
+    store.import_session(batch)
+    store.save_preferences({"audit_trails_enabled": False})
+    secret = "ghp_syntheticTemporarySecret123456789"
+    store.import_session(replace(batch, events=[(item, {"content": secret})]))
+    descriptor = store.event_payload(item.event_id)
+    assert descriptor["recovered"] is True
+    assert secret not in json.dumps(store.object_get(descriptor["payload_ref"]))
+    identity = UUID(descriptor["context_identifiers"][0]["reveal_id"])
+    assert store.reveal_secret(item.event_id, identity) == secret
+    assert store.event(item.event_id)["payload_ref"] is None
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+        assert secret not in "\n".join(row[0] for row in db.execute("SELECT envelope FROM events"))
+    store.close_temporary()
+    assert store.event_payload(item.event_id)["payload_ref"] is None
+
+
+def test_combined_event_order_tracks_capture_not_source_timestamps(tmp_path):
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    first = event()
+
+    def record(item):
+        batch = TrailImport(item.trail_id, [(item, None)], [], "ok", 0, "fixture",
+                            item.timestamp, item.timestamp)
+        store.import_session(batch)
+
+    record(first)
+    store.save_preferences({"audit_trails_enabled": False})
+    temporary = event(first.trail_id, timestamp=now() + timedelta(days=1))
+    record(temporary)
+    store.save_preferences({"audit_trails_enabled": True})
+    saved = event(first.trail_id)
+    record(saved)
+    store.save_preferences({"audit_trails_enabled": False})
+    last = event(first.trail_id, timestamp=now() - timedelta(days=1))
+    record(last)
+    with store.review_connection() as db:
+        rows = db.execute(
+            "SELECT event_id FROM events WHERE trail_id=? ORDER BY seq", (str(first.trail_id),)
+        ).fetchall()
+    assert [row[0] for row in rows] == [
+        str(first.event_id), str(temporary.event_id), str(saved.event_id), str(last.event_id),
+    ]
+    store.close_temporary()
+
+
+def test_combined_sequence_detects_new_event_after_temporary_eviction(tmp_path):
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False, "temporary_retention_mib": 1})
+    first = event().model_copy(update={"kind": "user.message"})
+    store.append(first, {"content": "a" * 500_000})
+    with store.review_connection() as db:
+        before = db.execute("SELECT max(seq) FROM events").fetchone()[0]
+    second = event().model_copy(update={"kind": "user.message"})
+    store.append(second, {"content": "b" * 500_000})
+    assert store.trail(first.trail_id) is None
+    with store.review_connection() as db:
+        after = db.execute("SELECT max(seq) FROM events").fetchone()[0]
+    assert after > before
+    store.close_temporary()
+
+
+def test_saving_old_temporary_duplicate_does_not_make_it_latest(tmp_path):
+    from sitrails.models import TrailImport, now
+
+    store = Store(tmp_path / "data")
+    store.save_preferences({"audit_trails_enabled": False})
+    first = event()
+    later = event(first.trail_id)
+    batch = TrailImport(first.trail_id, [(first, {"content": "temporary"})], [], "ok",
+                        0, "fixture", now(), now())
+    store.import_session(batch)
+    store.import_session(replace(batch, events=[(later, None)]))
+    store.save_preferences({"audit_trails_enabled": True})
+    saved = first.model_copy(update={"timestamp": now()})
+    store.import_session(replace(batch, events=[(saved, {"content": "saved"})]))
+    with store.review_connection() as db:
+        rows = db.execute(
+            "SELECT event_id FROM events WHERE trail_id=? ORDER BY seq", (str(first.trail_id),)
+        ).fetchall()
+    assert [row[0] for row in rows] == [str(first.event_id), str(later.event_id)]
+    assert store.object_get(store.event_payload(first.event_id)["payload_ref"]) == {
+        "content": "saved"
+    }
+    store.close_temporary()
 
 
 async def test_temporary_retention_limit_is_configurable(client):

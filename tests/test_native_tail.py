@@ -3,16 +3,22 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from threading import Event as ThreadEvent
 from uuid import UUID, uuid4
 
 import pytest
 from test_copilot import CANARY, native_document, native_request, write_log
+from test_s3_forwarding import FakeS3
 
 from sitrails.agent_glass import AgentGlass
 from sitrails.collector import CopilotCollector
 from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
 from sitrails.models import AlertQuery
 from sitrails.native_tail import MAX_BATCH_BYTES
+from sitrails.s3_forwarding import S3Forwarder
 from sitrails.sdk_tail import checkpoint_key
 from sitrails.storage import Store
 
@@ -150,6 +156,161 @@ def test_temporary_native_history_does_not_reappear_after_restart(settings, nati
     restarted = CopilotCollector(native, restarted_store, True, settings.max_body_bytes)
     drain(restarted)
     assert restarted_store.trails()["total"] == 0
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+@pytest.mark.parametrize("change", [False, True])
+def test_native_resumes_with_capture_time_retention(
+    settings, native, suffix, restart, redaction, change
+):
+    preferences = {"audit_trails_enabled": False, "redaction_enabled": redaction}
+    store = Store(settings.home)
+    store.save_preferences(preferences)
+    path = native / f"{uuid4()}{suffix}"
+    secret = "ghp_syntheticNativeResumeCredential123456789"
+    old = native_request()
+    old["message"]["text"] = f"Synthetic temporary native input {secret}"
+    routine = native_request()
+    routine["requestId"] = "routine-temporary"
+    routine["message"]["text"] = "Synthetic routine temporary input"
+    document = native_document([old, routine])
+    if suffix == ".jsonl":
+        write_log(path, [{"kind": 0, "v": document}])
+    else:
+        path.write_text(json.dumps(document))
+    temporary = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(temporary)
+    assert not temporary.state.errors
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert not list(store.objects.path.iterdir())
+    assert all(
+        b"Synthetic temporary native input" not in file.read_bytes()
+        for file in settings.home.rglob("*") if file.is_file()
+    )
+    client = FakeS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() == 0
+
+    if change:
+        old["message"]["text"] = f"Synthetic revised temporary input {secret}"
+        if suffix == ".jsonl":
+            with path.open("a") as handle:
+                handle.write(json.dumps({
+                    "kind": 1, "k": ["requests", 0, "message", "text"],
+                    "v": old["message"]["text"],
+                }) + "\n")
+        else:
+            path.write_text(json.dumps(document))
+    resumed = CopilotCollector(native, store, True, settings.max_body_bytes)
+    store.save_preferences({**preferences, "audit_trails_enabled": True})
+    if restart:
+        store = Store(settings.home)
+        resumed = CopilotCollector(native, store, True, settings.max_body_bytes)
+    drain(resumed)
+    assert not resumed.state.errors
+    with store.connection() as db:
+        row = db.execute(
+            "SELECT envelope FROM events WHERE kind='user.message' "
+            "AND json_extract(envelope,'$.attributes.request_id')='request-1'"
+        ).fetchone()
+        routine_row = db.execute(
+            "SELECT envelope FROM events WHERE kind='user.message' "
+            "AND json_extract(envelope,'$.attributes.request_id')='routine-temporary'"
+        ).fetchone()
+    assert row is not None
+    assert routine_row is not None
+    event = json.loads(row["envelope"])
+    payload = json.dumps(store.objects.get(event["payload_ref"]))
+    expected = (
+        "Synthetic revised temporary input" if change and suffix == ".json"
+        else "Synthetic temporary native input"
+    )
+    assert expected in payload
+    assert (secret in payload) is (not redaction)
+    if redaction:
+        assert "[REDACTED]" in payload
+    routine_event = json.loads(routine_row["envelope"])
+    assert "Synthetic routine temporary input" in json.dumps(
+        store.objects.get(routine_event["payload_ref"])
+    )
+
+    new = native_request()
+    new["requestId"] = "post-resume-request"
+    new["message"]["text"] = "Synthetic continuing native input"
+    new["timestamp"] = int((datetime.now(UTC) + timedelta(seconds=10)).timestamp() * 1000)
+    new["responseTimestamp"] = new["timestamp"]
+    new["modelState"]["completedAt"] = new["timestamp"]
+    if suffix == ".jsonl":
+        with path.open("a") as handle:
+            handle.write(json.dumps({"kind": 2, "k": ["requests"], "v": [new]}) + "\n")
+    else:
+        document["requests"].append(new)
+        path.write_text(json.dumps(document))
+    drain(resumed)
+    assert not resumed.state.errors
+    with store.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE kind='user.message' "
+            "AND json_extract(envelope,'$.attributes.request_id')='post-resume-request'"
+        ).fetchone()[0] == 1
+        count = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    drain(resumed)
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == count
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    assert forwarder.forward_once() > 0
+    outbound = b"\n".join(upload["Body"] for upload in client.uploads)
+    assert expected.encode() in outbound
+    assert secret.encode() not in outbound
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_native_policy_transition_waits_for_inflight_capture(
+    settings, native, monkeypatch, retained
+):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retained})
+    path = native / f"{uuid4()}.json"
+    request = native_request()
+    request["message"]["text"] = "Synthetic concurrent native request"
+    path.write_text(json.dumps(native_document([request])))
+    capture = CopilotCollector(native, store, True, settings.max_body_bytes)
+    assert capture._native_tailer is not None
+    original = capture._native_tailer._normalize
+    entered, release, attempted, switched = (
+        ThreadEvent(), ThreadEvent(), ThreadEvent(), ThreadEvent()
+    )
+
+    def paused(source, checkpoint):
+        entered.set()
+        assert release.wait(5)
+        return original(source, checkpoint)
+
+    def toggle():
+        attempted.set()
+        store.save_preferences({"audit_trails_enabled": not retained})
+        switched.set()
+
+    monkeypatch.setattr(capture._native_tailer, "_normalize", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scanning = pool.submit(capture.scan)
+        assert entered.wait(5)
+        toggling = pool.submit(toggle)
+        assert attempted.wait(5)
+        try:
+            assert not switched.wait(0.1)
+        finally:
+            release.set()
+        scanning.result(timeout=5)
+        toggling.result(timeout=5)
+    assert switched.is_set()
+    assert store.audit_trails_enabled is not retained
+    with store.connection() as db:
+        saved = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    assert (saved > 0) is retained
 
 
 def test_temporary_native_restart_detects_same_size_rewrite(settings, native):

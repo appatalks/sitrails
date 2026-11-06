@@ -59,8 +59,14 @@ cache hold new Trails and alerts. Read-only combined views expose saved and
 temporary history; forwarding reads only the durable store. Temporary alerts,
 review state and relationships are discarded on shutdown or Trail eviction.
 Source cursors and bounded sanitized revision fingerprints remain durable to
-avoid replay. The budget counts retained SQLite pages, payloads and reveal values,
-not all process memory or source working state; OS swap remains possible.
+limit temporary replay. Resuming retention does not directly persist the temporary
+store, but subsequent source reads can create durable evidence from content
+previously observed while retention was off. Native Copilot sources can replay
+eligible history; other adapters follow their own checkpoints and do not
+necessarily backfill. After retention resumes, native parser state is ephemeral
+and may be rebuilt from the source on restart. The budget counts retained SQLite
+pages, payloads and reveal values, not all process memory or source working state;
+OS swap remains possible.
 Payloads are enabled by default. SDK metadata records remain immutable; recovered
 bodies are separate `capture.payload` events with correlated `derived_from` links.
 The inspector resolves richer evidence through the payload descriptor API.

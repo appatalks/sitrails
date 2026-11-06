@@ -12,7 +12,7 @@ import stat
 import tempfile
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -484,7 +484,11 @@ class Store:
                     temporary = db.execute(
                         "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
                     ).fetchone()
-                if temporary is not None:
+                with self.connection() as db:
+                    saved = db.execute(
+                        "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
+                    ).fetchone()
+                if temporary is not None and saved is None:
                     return self._temporary.reveal_secret(event_id, identity)
         identifiers = self.event_payload(event_id)["context_identifiers"]
         if not isinstance(identifiers, list) or not any(
@@ -494,6 +498,9 @@ class Store:
             raise LookupError("Secret is not available for this event")
         with self._session_secrets_lock:
             value = self._session_secrets.get(str(identity))
+        if value is None and self._temporary is not None:
+            with self._temporary._session_secrets_lock:
+                value = self._temporary._session_secrets.get(str(identity))
         if value is None:
             raise LookupError("Original value is no longer available in this recorder session")
         return value
@@ -607,12 +614,27 @@ class Store:
                     "ON p.trail_id=t.trail_id UNION ALL "
                     "SELECT * FROM main.trails WHERE trail_id NOT IN "
                     "(SELECT trail_id FROM temporary_evidence.trails);"
+                    # Interleave by the saved high-water mark observed at capture.
+                    # Account for deleted/hidden rows so change markers advance on eviction.
                     "CREATE TEMP VIEW events AS "
-                    "SELECT seq+(SELECT coalesce(max(seq),0) FROM main.events) AS seq,"
-                    "event_id,trail_id,timestamp,kind,status,envelope,search_text "
-                    "FROM temporary_evidence.events UNION ALL "
-                    "SELECT * FROM main.events WHERE event_id NOT IN "
-                    "(SELECT event_id FROM temporary_evidence.events);"
+                    "SELECT row_number() OVER (ORDER BY saved_seq,origin,original_seq)"
+                    "+coalesce((SELECT seq FROM main.sqlite_sequence WHERE name='events'),0)"
+                    "+coalesce((SELECT seq FROM temporary_evidence.sqlite_sequence "
+                    "WHERE name='events'),0)-(SELECT count(*) FROM main.events)"
+                    "-(SELECT count(*) FROM temporary_evidence.events e WHERE NOT EXISTS "
+                    "(SELECT 1 FROM main.events p WHERE p.event_id=e.event_id)) AS seq,"
+                    "event_id,trail_id,timestamp,kind,status,envelope,search_text FROM ("
+                    "SELECT CASE WHEN o.saved_seq<e.seq THEN o.saved_seq ELSE e.seq END "
+                    "AS saved_seq,CASE WHEN o.saved_seq<e.seq THEN 1 ELSE 0 END AS origin,"
+                    "CASE WHEN o.saved_seq<e.seq THEN q.seq ELSE e.seq END AS original_seq,"
+                    "e.event_id,e.trail_id,e.timestamp,e.kind,e.status,e.envelope,e.search_text "
+                    "FROM main.events e LEFT JOIN temporary_evidence.event_order o "
+                    "ON o.event_id=e.event_id LEFT JOIN temporary_evidence.events q "
+                    "ON q.event_id=e.event_id UNION ALL "
+                    "SELECT o.saved_seq,1,e.seq,e.event_id,e.trail_id,e.timestamp,e.kind,"
+                    "e.status,e.envelope,e.search_text FROM temporary_evidence.events e "
+                    "JOIN temporary_evidence.event_order o ON o.event_id=e.event_id "
+                    "WHERE NOT EXISTS (SELECT 1 FROM main.events p WHERE p.event_id=e.event_id));"
                     "CREATE TEMP VIEW relationships AS "
                     "SELECT * FROM temporary_evidence.relationships UNION ALL "
                     "SELECT relationship_id,source_event_id,target_event_id,envelope "
@@ -1718,7 +1740,9 @@ class Store:
         clean = clean.model_copy(update={"payload_ref": None, "redactions": dict(counts)})
         return clean, body_value
 
-    def _prepare(self, event: Event, payload: JsonValue) -> Event:
+    def _prepare(
+        self, event: Event, payload: JsonValue, *, capture_time_retention: bool = False,
+    ) -> Event:
         clean, body = self._sanitize_event(event, payload, retain_secrets=True, local=True)
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "capture.payload",
@@ -1731,7 +1755,8 @@ class Store:
             }})
         if payload is not None and (
             not self.audit_trails_enabled
-            or self.audit_resume_after is not None and event.timestamp < self.audit_resume_after
+            or not capture_time_retention and self.audit_resume_after is not None
+            and event.timestamp < self.audit_resume_after
         ):
             target = self._evidence_target(clean)
             arguments = tool_arguments(target, body)
@@ -2053,6 +2078,7 @@ class Store:
         sdk_links: dict[str, UUID | None] | None = None,
         incremental: bool = False,
         session_counts: tuple[int, int] | None = None,
+        capture_time_retention: bool = False,
     ) -> int:
         if not self.audit_trails_enabled:
             with self._temporary_policy_lock:
@@ -2082,7 +2108,9 @@ class Store:
                     if checkpoint is not None:
                         self._checkpoint(db, checkpoint)
                     return 0
-        if not self.audit_trails_enabled or self.audit_resume_after is not None:
+        if not self.audit_trails_enabled or (
+            self.audit_resume_after is not None and not capture_time_retention
+        ):
             retained = [
                 (event, payload) for event, payload in batch.events
                 if self._should_record(event, payload)
@@ -2166,7 +2194,7 @@ class Store:
             known = {row[0] for row in existing}
             envelopes = {row[0]: Event.model_validate_json(row[1]) for row in existing}
             clean = [
-                self._prepare(event, payload)
+                self._prepare(event, payload, capture_time_retention=capture_time_retention)
                 for event, payload in batch.events
                 if str(event.event_id) not in known
             ]
@@ -2175,7 +2203,9 @@ class Store:
                 original = envelopes.get(str(event.event_id))
                 if original is None or original.payload_ref is not None or payload is None:
                     continue
-                prepared = self._prepare(event, payload)
+                prepared = self._prepare(
+                    event, payload, capture_time_retention=capture_time_retention,
+                )
                 enrichment_id = uuid5(event.event_id, f"payload:{prepared.payload_ref}")
                 if str(enrichment_id) in known or db.execute(
                     "SELECT 1 FROM events WHERE event_id=?", (str(enrichment_id),),
@@ -2557,7 +2587,11 @@ class Store:
                     temporary = db.execute(
                         "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
                     ).fetchone()
-                if temporary is not None:
+                with self.connection() as db:
+                    saved = db.execute(
+                        "SELECT 1 FROM events WHERE event_id=?", (str(event_id),)
+                    ).fetchone()
+                if temporary is not None and saved is None:
                     self._sync_temporary_policy()
                     return self._temporary.event_payload(event_id)
         with self.review_connection() as db:
@@ -2568,6 +2602,7 @@ class Store:
                 raise LookupError("Event not found")
             original = Event.model_validate_json(row[0])
             selected = original
+            selected_temporary_copy = False
             if original.payload_ref is None:
                 richer = db.execute(
                     "SELECT envelope FROM events WHERE kind='capture.payload' "
@@ -2595,7 +2630,21 @@ class Store:
                     ).fetchone()
                 if richer:
                     selected = Event.model_validate_json(richer[0])
+                elif self._temporary is not None:
+                    copy = db.execute(
+                        "SELECT envelope FROM temporary_evidence.events WHERE event_id=? "
+                        "AND json_extract(envelope,'$.payload_ref') IS NOT NULL",
+                        (str(event_id),),
+                    ).fetchone()
+                    if copy:
+                        selected = Event.model_validate_json(copy[0])
+                        selected_temporary_copy = True
             target = self._evidence_target(original)
+            owner = self
+            if self._temporary is not None and (selected_temporary_copy or not db.execute(
+                "SELECT 1 FROM main.events WHERE event_id=?", (str(selected.event_id),)
+            ).fetchone()):
+                owner = self._temporary
             rule_id = "secret-in-output" if target.kind in {
                 "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
             } else "secret-in-context"
@@ -2603,9 +2652,9 @@ class Store:
                       if entry.enabled and entry.applies_to(rule_id) and entry.pattern is not None}
         identifiers = selected.attributes.get("context_identifiers", [])
         if isinstance(identifiers, list):
-            with self._session_secrets_lock:
+            with owner._session_secrets_lock:
                 identifiers = [
-                    {**item, "reveal_available": item.get("reveal_id") in self._session_secrets}
+                    {**item, "reveal_available": item.get("reveal_id") in owner._session_secrets}
                     if isinstance(item, dict) and isinstance(item.get("reveal_id"), str)
                     else item
                     for item in identifiers
@@ -2641,8 +2690,8 @@ class Store:
                 for item in identifiers:
                     if not isinstance(item, dict):
                         continue
-                    with self._session_secrets_lock:
-                        cached = self._session_secrets.get(str(item.get("reveal_id", "")))
+                    with owner._session_secrets_lock:
+                        cached = owner._session_secrets.get(str(item.get("reveal_id", "")))
                     if "secret_value" not in item and cached is not None:
                         item["secret_value"] = cached
                     identity = ("provider", "location", "fingerprint") if item.get(
@@ -2663,7 +2712,7 @@ class Store:
             "local_redaction_enabled": self.redaction_enabled,
             "redactions": {key: count for key, count in selected.redactions.items()},
             "context_identifiers": identifiers,
-            "recovered": selected.event_id != original.event_id,
+            "recovered": selected.event_id != original.event_id or selected_temporary_copy,
         }
 
     def event(self, event_id: UUID) -> JsonValue:
@@ -2914,25 +2963,34 @@ class Store:
         return parse_json(row[0]) if row else None
 
     def save_preferences(self, value: JsonValue, key: str = "user-settings") -> None:
+        with self._temporary_policy_lock:
+            self._save_preferences(value, key)
+
+    def _save_preferences(self, value: JsonValue, key: str) -> None:
+        configured = (
+            UserPreferences.model_validate(value)
+            if key == "user-settings" and isinstance(value, dict) else None
+        )
         resume = (
             key == "user-settings" and isinstance(value, dict)
             and value.get("audit_trails_enabled") is not False and not self.audit_trails_enabled
         )
+        resume_after = now() if resume else None
         with self.connection() as db:
             db.execute(
                 "INSERT INTO preferences(key,value) VALUES (?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, canonical(value).decode()),
             )
-            if resume:
-                self.audit_resume_after = now()
+            if resume_after is not None:
                 db.execute(
                     "INSERT INTO preferences VALUES ('audit-resume-after',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (canonical(self.audit_resume_after.isoformat()).decode(),),
+                    (canonical(resume_after.isoformat()).decode(),),
                 )
-        if key == "user-settings" and isinstance(value, dict):
-            configured = UserPreferences.model_validate(value)
+        if resume_after is not None:
+            self.audit_resume_after = resume_after
+        if configured is not None and isinstance(value, dict):
             self.temporary_limit_bytes = configured.temporary_retention_mib * 1024 * 1024
             self.audit_trails_enabled = value.get("audit_trails_enabled") is not False
             self.redaction_enabled = value.get("redaction_enabled") is not False
@@ -3255,6 +3313,10 @@ class TemporaryStore(Store):
                 "owner_trail_id TEXT NOT NULL,"
                 "envelope TEXT NOT NULL CHECK(json_valid(envelope)))"
             )
+            db.execute(
+                "CREATE TABLE event_order(event_id TEXT PRIMARY KEY REFERENCES events(event_id) "
+                "ON DELETE CASCADE,saved_seq INTEGER NOT NULL)"
+            )
         self._seed_alert_ignores()
         self._upgrade_alert_patterns()
         self._merge_default_alert_patterns()
@@ -3411,6 +3473,24 @@ class TemporaryStore(Store):
         else:
             Store._checkpoint(db, checkpoint)
 
+    def _insert(self, db: sqlite3.Connection, event: Event) -> None:
+        saved_seq = 0
+        if self._checkpoint_db is not None:
+            if getattr(self._checkpoint_context, "attached", False):
+                row = db.execute(
+                    "SELECT seq FROM durable_checkpoint.sqlite_sequence WHERE name='events'"
+                ).fetchone()
+            else:
+                with closing(sqlite3.connect(self._checkpoint_db, timeout=5)) as saved:
+                    row = saved.execute(
+                        "SELECT seq FROM sqlite_sequence WHERE name='events'"
+                    ).fetchone()
+            saved_seq = row[0] if row is not None else 0
+        super()._insert(db, event)
+        db.execute(
+            "INSERT INTO event_order VALUES (?,?)", (str(event.event_id), saved_seq),
+        )
+
     def append(
         self,
         event: Event,
@@ -3441,7 +3521,22 @@ class TemporaryStore(Store):
                         "SELECT active_count FROM trails WHERE trail_id=?",
                         (str(events[0][0].trail_id),),
                     ).fetchone()
+                    terminal_ids = {event.event_id for event, _ in events}
+                    requests = [
+                        edge.target_event_id for edge in relations
+                        if edge.kind == "caused_by" and edge.source_event_id in terminal_ids
+                    ]
+                    missing_request = any(
+                        db.execute(
+                            "SELECT 1 FROM events WHERE event_id=? AND trail_id=? "
+                            "AND kind='model.request'",
+                            (str(request), str(events[0][0].trail_id)),
+                        ).fetchone() is None for request in requests
+                    )
                 if active is None:
+                    return
+                if missing_request:
+                    logger.info("Temporary request no longer available; terminal capture omitted")
                     return
             super().finish(events, relations, status, tokens)
             self._enforce_limit()
@@ -3454,6 +3549,7 @@ class TemporaryStore(Store):
         sdk_links: dict[str, UUID | None] | None = None,
         incremental: bool = False,
         session_counts: tuple[int, int] | None = None,
+        capture_time_retention: bool = False,
         external_relationships: list[Relationship] | None = None,
     ) -> int:
         with self._budget_lock:
@@ -3473,6 +3569,7 @@ class TemporaryStore(Store):
                 result = super().import_session(
                     batch, checkpoint=checkpoint, sdk_links=sdk_links,
                     incremental=incremental, session_counts=session_counts,
+                    capture_time_retention=capture_time_retention,
                 )
             except BaseException:
                 with self.connection() as db:

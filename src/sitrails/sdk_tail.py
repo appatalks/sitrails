@@ -171,8 +171,8 @@ class SDKJSONLTailer:
                 metadata = sanitize(cursor.model_dump(mode="json")).value
                 assert isinstance(metadata, dict)
                 if batch.events or links or metadata != saved:
-                    self.imported_events += self.store.import_session(
-                        batch, checkpoint=(source, metadata), sdk_links=links, incremental=True
+                    self.imported_events += self._import_batch(
+                        batch, source, metadata, links,
                     )
                 progress = cursor.progress
                 assert progress is not None
@@ -206,12 +206,139 @@ class SDKJSONLTailer:
                             truncated=batch.truncated or self._live_truncated,
                         )
                     else:
-                        live = self.store.sdk_live_batch(
-                            batch, progress.turns, progress.current_request,
-                            self.adapter.max_body_bytes,
-                        )
+                        live = self._saved_live_batch(batch, progress)
                     return live, partial
             return None, partial
+
+    def _import_batch(
+        self, batch: TrailImport, source: str, metadata: dict[str, JsonValue],
+        links: dict[str, UUID | None],
+    ) -> int:
+        with self.store._temporary_policy_lock:
+            if self.store.audit_trails_enabled or not batch.relationships:
+                return self.store.import_session(
+                    batch, checkpoint=(source, metadata), sdk_links=links, incremental=True,
+                )
+            temporary = self.store._temporary_for_capture()
+            self.store._sync_temporary_policy()
+            with temporary._budget_lock:
+                local = {str(event.event_id) for event, _ in batch.events}
+                endpoints = {
+                    str(identity) for edge in batch.relationships
+                    for identity in (edge.source_event_id, edge.target_event_id)
+                }
+                missing = sorted(endpoints - local)
+                saved: set[str] = set()
+                with temporary.connection() as db:
+                    for offset in range(0, len(missing), 500):
+                        part = missing[offset:offset + 500]
+                        local.update(row[0] for row in db.execute(
+                            "SELECT event_id FROM events WHERE event_id IN ("
+                            + ",".join("?" for _ in part) + ")", part,
+                        ))
+                missing = sorted(endpoints - local)
+                with self.store.connection() as db:
+                    for offset in range(0, len(missing), 500):
+                        part = missing[offset:offset + 500]
+                        saved.update(row[0] for row in db.execute(
+                            "SELECT event_id FROM events WHERE event_id IN ("
+                            + ",".join("?" for _ in part) + ")", part,
+                        ))
+                if endpoints - local - saved:
+                    raise CaptureFormatError("SDK relationship references unavailable evidence")
+                internal = []
+                external = []
+                for edge in batch.relationships:
+                    if {str(edge.source_event_id), str(edge.target_event_id)} <= local:
+                        internal.append(edge)
+                    else:
+                        external.append(edge)
+                return temporary.import_session(
+                    replace(batch, relationships=internal), checkpoint=(source, metadata),
+                    sdk_links=links, incremental=True, external_relationships=external,
+                )
+
+    def _saved_live_batch(self, batch: TrailImport, progress: SDKProgress) -> TrailImport:
+        limit = self.adapter.max_body_bytes
+        with self.store._temporary_policy_lock:
+            saved = self.store.sdk_live_batch(
+                batch, progress.turns, progress.current_request, limit,
+            )
+            temporary = self.store._temporary
+            if temporary is None:
+                return saved
+            with temporary._budget_lock:
+                transient = temporary.sdk_live_batch(
+                    batch, progress.turns, progress.current_request, limit,
+                )
+                if not transient.events:
+                    return saved
+
+                # Temporary evidence stays in memory; do not promote it to the saved store.
+                combined = {event.event_id: (event, payload) for event, payload in saved.events}
+                for event, payload in transient.events:
+                    saved_copy = combined.get(event.event_id)
+                    if saved_copy is not None and saved_copy[1] is not None:
+                        continue
+                    clean = sanitize(event.model_dump(mode="json"), omit_reasoning=False).value
+                    assert isinstance(clean, dict)
+                    clean["redactions"] = dict(event.redactions)
+                    clean_event = Event.model_validate(clean)
+                    combined[event.event_id] = (
+                        clean_event, sanitize(payload, omit_reasoning=False).value,
+                    )
+                identities = [str(identity) for identity in combined]
+                order: dict[str, int] = {}
+                with self.store.review_connection() as db:
+                    for offset in range(0, len(identities), 500):
+                        part = identities[offset:offset + 500]
+                        order.update({
+                            row["event_id"]: row["seq"] for row in db.execute(
+                                "SELECT event_id,seq FROM events WHERE trail_id=? AND event_id IN ("
+                                + ",".join("?" for _ in part) + ")",
+                                (str(batch.trail_id), *part),
+                            )
+                        })
+                if len(order) != len(combined):
+                    raise CaptureFormatError("SDK live evidence changed during hydration")
+                ordered = sorted(combined.values(), key=lambda item: order[str(item[0].event_id)])
+        recent = ordered[-256:]
+        request_ids = {progress.current_request} if progress.current_request else set()
+        context = []
+        for event, payload in ordered[:-256]:
+            if (
+                event.kind == "assistant.turn_start"
+                and event.attributes.get("turn_id") in progress.turns
+            ):
+                context.append((event, payload))
+                request_id = event.attributes.get("sdk_request_id")
+                if isinstance(request_id, str):
+                    request_ids.add(request_id)
+        for event, _ in recent:
+            if event.kind == "assistant.turn_start":
+                request_id = event.attributes.get("sdk_request_id")
+                if isinstance(request_id, str):
+                    request_ids.add(request_id)
+        context.extend(
+            (event, payload) for event, payload in ordered[:-256]
+            if event.kind == "user.message"
+            and event.attributes.get("original_event_id") in request_ids
+        )
+        selected_ids = {event.event_id for event, _ in [*context, *recent]}
+        size = 0
+        truncated = saved.truncated or transient.truncated or len(selected_ids) < len(ordered)
+        events = []
+        for event, payload in ordered:
+            if event.event_id not in selected_ids:
+                continue
+            count = len(canonical(payload))
+            if size + count > limit:
+                payload = None
+                truncated = True
+            else:
+                size += count
+            events.append((event, payload))
+        return replace(batch, events=events, relationships=[], truncated=truncated)
 
     def _read(
         self, handle: BinaryIO, cursor: Checkpoint

@@ -88,16 +88,22 @@ The in-memory backend creates no named temporary evidence files, but the OS may
 swap memory or write crash dumps; stopping the recorder is not secure erasure.
 When local redaction is off, temporary memory and exports can contain plaintext
 credentials. Source cursor metadata, bounded sanitized revision fingerprints,
-and native file signatures remain on disk to avoid replaying expired temporary
-history. Source formats that exceed revision bounds report degraded capture.
+and native file signatures remain on disk to limit replay of expired temporary
+history while retention is off. Source formats that exceed revision bounds report
+degraded capture.
 
 Saved evidence whose alert scan was pending is paused while durable retention is
 off and resumes when it is re-enabled. Temporary activity continues to be scanned.
 Existing rules and ignores remain saved; edits to them are persistent. Re-enabling
-durable retention does not promote temporary history to disk. Temporary and mixed
-Trails remain labeled until eviction or recorder shutdown. Payload-capture and
-source restrictions still apply; metadata-only capture limits detection coverage.
-This setting applies immediately after saving and requires idle proxy calls.
+durable retention does not directly copy the temporary store to disk. However,
+content subsequently read from a source may be saved, even if it originated or was
+previously observed while retention was off. In particular, eligible native
+Copilot sessions may be reread and saved after retention resumes. Other adapters
+use their own checkpoints and do not necessarily backfill. Saved events can be
+forwarded to S3 using the separate outbound sanitization policy. Temporary and
+mixed Trails remain labeled until eviction or recorder shutdown. Payload-capture,
+retention-window and source restrictions still apply; metadata-only capture limits
+detection coverage. This setting applies after saving and requires idle proxy calls.
 
 **Settings > Recording > Log retention** defaults to **Unlimited**. Select 1, 3,
 7, 14, 30, or 90 days to automatically delete whole inactive Trails whose last
@@ -255,9 +261,12 @@ only sibling file metadata to locate the exact previously observed inode.
 Oversized records retain a payload-free gap notice rather than raw content.
 Capture-policy changes replay eligible SDK history in bounded batches, never
 rewrite original evidence, and do not remove previously captured bodies.
-Native snapshots/mutations are also streamed read-only. Their resume rows
-contain only redacted supported request projections and bounded structural
-metadata, not raw drafts, queued input, unsupported bodies, or hidden reasoning.
+Native snapshots/mutations are also streamed read-only. Their durable resume rows
+contain supported request projections (redacted unless local redaction is
+explicitly disabled) and bounded structural metadata, not raw drafts, queued
+input, unsupported bodies, or hidden reasoning. After retention has resumed,
+native parser state is held in memory and eligible source history may be reread
+after a collector restart; already saved events are not rewritten.
 Metadata-only native projections omit message/tool bodies entirely. Incomplete
 raw fragments are never persisted; oversized values produce capture gaps.
 Source system/hook events, reasoning parts, unsent drafts, and queued requests

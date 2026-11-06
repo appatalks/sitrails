@@ -166,6 +166,42 @@ def test_temporary_usage_receipts_do_not_reappear_after_restart(settings, tmp_pa
     restarted.close()
 
 
+def test_usage_revisions_follow_capture_order_across_retention_changes(settings, tmp_path):
+    root = tmp_path / "agentSessionData"
+    path = database(root)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    collector = VSCodeUsageCollector(store, [root])
+
+    def scan_with_tokens(value):
+        with sqlite3.connect(path) as db:
+            data = json.loads(db.execute("SELECT usage FROM turn_usage").fetchone()[0])
+            data["_meta"]["turnTokenTotals"][0]["inputTokens"] = value
+            db.execute("UPDATE turn_usage SET usage=?", (json.dumps(data),))
+        collector.scan()
+        report = Monitoring(store).report(MonitoringQuery())
+        return report["turn_usage"]["models"][0]["input_tokens"]
+
+    try:
+        collector.scan()
+        assert scan_with_tokens(2000) == 2000
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+        store.save_preferences({"audit_trails_enabled": True})
+        assert scan_with_tokens(3000) == 3000
+        collector.scan()
+        assert Monitoring(store).report(MonitoringQuery())["turn_usage"]["models"][0][
+            "input_tokens"
+        ] == 3000
+        store.save_preferences({"audit_trails_enabled": False})
+        assert scan_with_tokens(1000) == 1000
+        store.save_preferences({"audit_trails_enabled": True})
+        assert scan_with_tokens(4000) == 4000
+    finally:
+        collector.close()
+        store.close_temporary()
+
+
 def test_sqlite_data_version_detects_changes_with_identical_file_signature(
     settings, tmp_path, monkeypatch
 ):
