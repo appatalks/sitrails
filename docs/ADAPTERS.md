@@ -150,8 +150,10 @@ receipt per turn/model and a separate latest credit receipt per turn. These
 ledgers do not inflate per-call or cumulative-session totals.
 SQLite `data_version` is checked on persistent read-only connections in addition
 to file identity/WAL metadata, so rapid changes with identical file signatures
-are not missed. Connections close when capture is disabled, sources disappear,
-or the recorder stops.
+are not missed. At most 16 connections are kept open; evicted sources are
+reloaded when next scanned because SQLite change counters are connection-specific.
+When more sources are active, this can increase scan work. Connections also close
+when capture is disabled, sources disappear, or the recorder stops.
 
 Primary references: [session database contract](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/common/sessionDataService.ts),
 [usage handling](https://github.com/microsoft/vscode/blob/2a59476c9bfcb90b3ddc372c36762471b7dfad1c/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts),

@@ -18,6 +18,7 @@ from sitrails.storage import Store, canonical
 logger = logging.getLogger("sitrails")
 MAX_ROWS = 10000
 MAX_DATABASES = 1000
+MAX_OPEN_DATABASES = 16
 MAX_USAGE_BYTES = 2 * 1024 * 1024
 
 BASE = """
@@ -116,16 +117,29 @@ class VSCodeUsageCollector:
             self._signatures.pop(path, None)
             existing = None
         if existing is None:
+            if len(self._databases) >= MAX_OPEN_DATABASES:
+                oldest = next(iter(self._databases))
+                self._databases.pop(oldest)[1].close()
+                if oldest in self._signatures:
+                    # Preserve recency eligibility but force a reload on a new connection.
+                    self._signatures[oldest] = ()
             database = sqlite3.connect(
                 path.resolve().as_uri() + "?mode=ro",
                 uri=True,
                 timeout=2,
                 check_same_thread=False,
             )
-            database.row_factory = sqlite3.Row
-            database.execute("PRAGMA query_only=ON")
-            database.set_authorizer(self._authorize)
-            self._databases[path] = (identity, database)
+            try:
+                database.row_factory = sqlite3.Row
+                database.execute("PRAGMA query_only=ON")
+                database.set_authorizer(self._authorize)
+                self._databases[path] = (identity, database)
+            finally:
+                if path not in self._databases:
+                    database.close()
+        else:
+            self._databases.pop(path)
+            self._databases[path] = existing
         database = self._databases[path][1]
         database.set_progress_handler(None, 0)
         return database
