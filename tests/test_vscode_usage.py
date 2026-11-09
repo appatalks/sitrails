@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -219,6 +222,184 @@ def test_sqlite_data_version_detects_changes_with_identical_file_signature(
     row = Monitoring(collector.store).report(MonitoringQuery())["turn_usage"]["models"][0]
     assert row["input_tokens"] == 2000
     collector.close()
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_usage_connections_remain_bounded_across_many_sources(settings, tmp_path, retain):
+    root = tmp_path / "agentSessionData"
+    for _ in range(24):
+        database(root)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    collector = VSCodeUsageCollector(store, [root])
+    try:
+        initial_events = None
+        first_connections = {}
+        for _ in range(2):
+            collector.scan()
+            assert collector.status == "watching"
+            assert collector.databases == 24
+            assert len(collector._databases) <= 16
+            if initial_events is None:
+                initial_events = collector.imported_events
+                first_connections = {
+                    path: connection for path, (_, connection) in collector._databases.items()
+                }
+            else:
+                assert collector.imported_events == initial_events
+                evicted = [
+                    connection for path, connection in first_connections.items()
+                    if path not in collector._databases
+                    or collector._databases[path][1] is not connection
+                ]
+                assert evicted
+                for connection in evicted:
+                    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                        connection.execute("SELECT 1")
+    finally:
+        collector.close()
+        store.close_temporary()
+    assert not collector._databases
+
+
+def test_evicted_usage_source_is_reloaded_even_when_old_and_signature_is_unchanged(
+    settings, tmp_path, monkeypatch
+):
+    root = tmp_path / "agentSessionData"
+    paths = [database(root) for _ in range(3)]
+    monkeypatch.setattr("sitrails.vscode_usage.MAX_OPEN_DATABASES", 2)
+    collector = VSCodeUsageCollector(Store(settings.home), [root])
+    try:
+        collector.scan()
+        path = next(path for path in paths if path not in collector._databases)
+        signature = collector._signature(path)
+        real_signature = collector._signature
+        monkeypatch.setattr(
+            collector, "_signature", lambda candidate: (
+                signature if candidate == path else real_signature(candidate)
+            )
+        )
+        with sqlite3.connect(path) as db:
+            data = json.loads(db.execute("SELECT usage FROM turn_usage").fetchone()[0])
+            data["_meta"]["turnTokenTotals"][0]["inputTokens"] = 2000
+            db.execute("UPDATE turn_usage SET usage=?", (json.dumps(data),))
+        before = collector.imported_events
+        collector.since += 365 * 24 * 60 * 60
+        collector.scan()
+        assert collector.status == "watching"
+        assert collector.databases == 3
+        assert collector.imported_events > before
+        after = collector.imported_events
+        collector.scan()
+        assert collector.imported_events == after
+    finally:
+        collector.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="cannot replace an open SQLite file on Windows")
+def test_usage_database_replacement_and_removal_close_connections(settings, tmp_path):
+    root = tmp_path / "agentSessionData"
+    path = database(root)
+    collector = VSCodeUsageCollector(Store(settings.home), [root])
+    try:
+        collector.scan()
+        old_connection = collector._databases[path][1]
+        replacement = database(tmp_path / "replacement")
+        replacement.replace(path)
+        collector.scan()
+        assert collector.status == "watching"
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            old_connection.execute("SELECT 1")
+        current_connection = collector._databases[path][1]
+        path.unlink()
+        collector.scan()
+        assert collector.databases == 0
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            current_connection.execute("SELECT 1")
+    finally:
+        collector.close()
+
+
+def test_failed_usage_connection_setup_closes_handle(settings, tmp_path, monkeypatch):
+    path = database(tmp_path / "agentSessionData")
+    collector = VSCodeUsageCollector(Store(settings.home), [path.parent.parent])
+
+    class FailedConnection:
+        row_factory = None
+        closed = False
+
+        def execute(self, _statement):
+            raise sqlite3.OperationalError("synthetic setup error")
+
+        def close(self):
+            self.closed = True
+
+    connection = FailedConnection()
+    monkeypatch.setattr("sitrails.vscode_usage.sqlite3.connect", lambda *args, **kwargs: connection)
+    with pytest.raises(sqlite3.OperationalError, match="synthetic setup error"):
+        collector._database(path)
+    assert connection.closed
+    assert not collector._databases
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX descriptor limits")
+def test_usage_collection_survives_low_descriptor_limit_with_wal(tmp_path):
+    script = textwrap.dedent(
+        """
+        import resource
+        import sqlite3
+        import sys
+        from pathlib import Path
+        from uuid import uuid4
+
+        from sitrails.storage import Store
+        from sitrails.vscode_usage import VSCodeUsageCollector
+
+        base = Path(sys.argv[1])
+        root = base / "sources"
+        writers = []
+        for index in range(50):
+            path = root / str(uuid4()) / "session.db"
+            path.parent.mkdir(parents=True)
+            db = sqlite3.connect(path)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(
+                "CREATE TABLE turns(id TEXT PRIMARY KEY, event_id TEXT);"
+                "CREATE TABLE turn_usage(turn_id TEXT PRIMARY KEY, usage TEXT);"
+            )
+            db.commit()
+            if index < 2:
+                writers.append(db)
+            else:
+                db.close()
+        store = Store(base / "recorder")
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 64:
+            raise RuntimeError("hard file descriptor limit is below test requirement")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+        collector = VSCodeUsageCollector(store, [root])
+        try:
+            for _ in range(2):
+                collector.scan()
+                assert collector.status == "watching", collector.errors
+                assert collector.databases == 50
+                assert len(collector._databases) <= 16
+        finally:
+            collector.close()
+            store.close_temporary()
+            for writer in writers:
+                writer.close()
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_child_scope_credit_without_whole_turn_totals_is_not_double_counted(settings, tmp_path):
