@@ -540,6 +540,9 @@ async function showSettings() {
   }
   $("setting-experimental-secret-detection").checked = preferences.experimental_secret_detection_enabled === true;
   $("setting-experimental-secret-detection").disabled = state.settings.capabilities?.experimental_secret_detection_enabled !== true;
+  $("setting-outbound-policy").checked = preferences.outbound_policy_enabled === true;
+  $("setting-approved-origins").value = (preferences.approved_request_origins || []).join("\n");
+  $("setting-http-tools").value = JSON.stringify(preferences.http_tool_mappings || [], null, 2);
   $("setting-refresh").value = preferences.refresh_seconds; $("setting-page-size").value = preferences.event_page_size;
   $("setting-retention").value = preferences.retention_days ?? 0;
   $("setting-temporary-retention").value = preferences.temporary_retention_mib ?? 256;
@@ -662,6 +665,9 @@ $("settings-form").addEventListener("submit", async (event) => {
     preferences.experimental_secret_detection_enabled = $("setting-experimental-secret-detection").checked;
   }
   try {
+    preferences.outbound_policy_enabled = $("setting-outbound-policy").checked;
+    preferences.approved_request_origins = $("setting-approved-origins").value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+    preferences.http_tool_mappings = JSON.parse($("setting-http-tools").value || "[]");
     const previousWindow = prefs().default_window;
     const previousZone = prefs().timezone;
     const preservedTimes = ["window-start", "window-end", "event-time"].map((id) => [id, inputTime($(id).value)]);

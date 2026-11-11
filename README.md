@@ -83,4 +83,7 @@ sanitizes its own copy. See the [privacy disclosure](docs/PRIVACY.md).
 
 [Setup](docs/SETUP.md) · [Benefits and gaps](docs/BENEFITS_AND_GAPS.md) · [VS Code setup](docs/VSCODE_SETUP.md) · [Technical reference](docs/TECHNICAL_GUIDE.md) · [Whitepaper](docs/Sitrails-Whitepaper.pdf) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)
 
+For agent integrations, use the [local alert-review API](docs/ALERT_REVIEW_API.md)
+to inspect findings and mark individual alerts reviewed.
+
 [Report an issue](https://github.com/appatalks/sitrails/issues) · [Contribute](docs/DEVELOPMENT.md) · [MIT license](LICENSE)

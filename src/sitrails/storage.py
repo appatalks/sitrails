@@ -90,7 +90,7 @@ TRAIL_TYPE = """CASE
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
 SECRET_CONTEXT_SCAN_VERSION = "7"
-BEHAVIOR_SEQUENCE_SCAN_VERSION = "2"
+BEHAVIOR_SEQUENCE_SCAN_VERSION = "4"
 ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
 KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
 EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
@@ -103,9 +103,13 @@ _temporary_import_context = local()
 
 
 def _experimental_secret_detection_enabled(db: sqlite3.Connection) -> bool:
+    return _detection_preferences(db).experimental_secret_detection_enabled
+
+
+def _detection_preferences(db: sqlite3.Connection) -> UserPreferences:
     row = db.execute("SELECT value FROM preferences WHERE key='user-settings'").fetchone()
     value = parse_json(row["value"]) if row else {}
-    return UserPreferences.model_validate(value).experimental_secret_detection_enabled
+    return UserPreferences.model_validate(value)
 
 
 def _alert_reset_boundary(db: sqlite3.Connection) -> tuple[int, int] | None:
@@ -1143,7 +1147,9 @@ class Store:
                     )
                 entry["pattern"] = {"text": "", "mode": "literal", "case_sensitive": True}
                 return {"entry": entry, "candidates": usable_candidates}
-            fields = condition_fields(event, self._threat_payload(db, event))
+            fields = condition_fields(
+                event, self._threat_payload(db, event), _detection_preferences(db),
+            )
             if fields is None:
                 raise ValueError("Recorded tool arguments are unavailable for this alert")
             selected = list(dict.fromkeys(condition.field for condition in rule.conditions)) \
@@ -1215,6 +1221,7 @@ class Store:
             custom_rules = self._alert_rules(db)
             ignores = self._alert_ignores(db)
             experimental_enabled = _experimental_secret_detection_enabled(db)
+            detection_preferences = _detection_preferences(db)
             reset_boundary = _alert_reset_boundary(db)
             cursor = db.execute("SELECT * FROM threat_scan WHERE id=1").fetchone()
             rows = db.execute(
@@ -1265,13 +1272,14 @@ class Store:
                     except (OSError, ValueError):
                         unavailable += 1
                     else:
-                        arguments = tool_arguments(target, payload)
+                        arguments = tool_arguments(target, payload, detection_preferences)
                         if arguments is None:
                             unavailable += 1
                         else:
                             evaluated += 1
-                            findings += detect(target, payload) + detect_custom(
-                                target, payload, custom_rules,
+                            findings += detect(target, payload, detection_preferences)
+                            findings += detect_custom(
+                                target, payload, custom_rules, detection_preferences,
                             )
                             matches = self._sequence_findings(
                                 db, target, payload, recovered=event.kind == "capture.payload",
@@ -1286,11 +1294,14 @@ class Store:
                     )
                     configured = configured_finding(
                         finding, matched_target, matched_payload, custom_rules,
+                        detection_preferences,
                     )
                     if configured is None:
                         continue
                     finding = configured
-                    if finding.rule_id in ignored_rules(matched_target, matched_payload, ignores):
+                    if finding.rule_id in ignored_rules(
+                        matched_target, matched_payload, ignores, detection_preferences,
+                    ):
                         continue
                     version = finding.rule_version
                     alert_id = str(uuid5(matched_target.event_id, f"{finding.rule_id}:{version}"))
@@ -1759,10 +1770,14 @@ class Store:
             and event.timestamp < self.audit_resume_after
         ):
             target = self._evidence_target(clean)
-            arguments = tool_arguments(target, body)
+            with self.connection() as db:
+                detection_preferences = _detection_preferences(db)
+            arguments = tool_arguments(target, body, detection_preferences)
             body = {"arguments": {
                 key: value for key, value in arguments.items()
-                if key in {"command", "cmd", "filePath", "file_path", "path"}
+                if key in {
+                    "command", "cmd", "filePath", "file_path", "path", "url", "method", "body",
+                }
             }} if arguments is not None else {
                 "capture": "threat_only", "redactions": dict(clean.redactions),
                 "notice": "Routine context is not retained; see the masked secret identifiers.",
@@ -1794,17 +1809,20 @@ class Store:
             ignores = self._alert_ignores(db)
             rules = self._alert_rules(db)
             experimental_enabled = _experimental_secret_detection_enabled(db)
-            excluded = ignored_rules(target, body, ignores)
+            detection_preferences = _detection_preferences(db)
+            excluded = ignored_rules(target, body, ignores, detection_preferences)
             findings = (
                 detect_context_secrets(
                     target, clean.redactions, ignores, body,
                     experimental_enabled=experimental_enabled,
                 )
-                + detect(target, body)
-                + detect_custom(target, body, rules)
+                + detect(target, body, detection_preferences)
+                + detect_custom(target, body, rules, detection_preferences)
             )
         if any(finding.rule_id not in excluded
-               and configured_finding(finding, target, body, rules) is not None
+               and configured_finding(
+                   finding, target, body, rules, detection_preferences,
+               ) is not None
                for finding in findings):
             return True
         if clean.kind in {
@@ -2977,6 +2995,15 @@ class Store:
         )
         resume_after = now() if resume else None
         with self.connection() as db:
+            if configured is not None:
+                previous = _detection_preferences(db)
+                if any(getattr(previous, field) != getattr(configured, field) for field in (
+                    "outbound_policy_enabled", "approved_request_origins", "http_tool_mappings",
+                )):
+                    db.execute(
+                        "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                        "evaluated=0,unavailable=0"
+                    )
             db.execute(
                 "INSERT INTO preferences(key,value) VALUES (?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
