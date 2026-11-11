@@ -12,6 +12,7 @@
 | Configure the tray or start at login | [Desktop tray and login startup](TECHNICAL_GUIDE.md#desktop-tray-and-login-startup) |
 | Set up Copilot manually or with my VS Code assistant | [VS Code setup and verification](VSCODE_SETUP.md) |
 | Review threats or create alert rules | [Alert rules](ALERT_RULES.md) |
+| Let a local agent inspect alerts and mark them reviewed | [Local alert-review API](ALERT_REVIEW_API.md) |
 | Understand agent threats, the detector prototype and its roadmap | [Agent threat research and engineering](AGENT_THREAT_RESEARCH.md) |
 | Inspect recorded AI activity | [Trails and inspection](TECHNICAL_GUIDE.md#trails-and-inspection) |
 | Monitor models, tokens, and estimated costs | [Monitoring](TECHNICAL_GUIDE.md#monitoring) |
@@ -32,6 +33,7 @@
 - [Technical whitepaper (PDF)](Sitrails-Whitepaper.pdf) and [print source](assets/sitrails-whitepaper.html)
 - [Complete setup and usage guide](TECHNICAL_GUIDE.md)
 - [CLI and API reference](TECHNICAL_GUIDE.md#command-line-and-api-reference)
+- [Local alert-review API and agent instructions](ALERT_REVIEW_API.md)
 - [Configuration](TECHNICAL_GUIDE.md#configuration-and-privacy)
 - [Supported adapters](ADAPTERS.md)
 - [Architecture](ARCHITECTURE.md) and [event model](EVENT_MODEL.md)

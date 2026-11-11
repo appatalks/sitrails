@@ -757,6 +757,12 @@ model names.
 
 ## Command-line and API reference
 
+For a trusted local agent to list findings, inspect linked evidence and mark
+individual alerts reviewed, see the [local alert-review API](ALERT_REVIEW_API.md).
+The UI's **Mark reviewed** action is `PUT /api/alerts/{alert_id}` with
+`{"action":"acknowledged"}`. This uses the existing loopback API, not a hosted
+service or a new remotely accessible listener.
+
 ```sh
 sitrails status
 sitrails trails --query 'model:my-model status:ok'

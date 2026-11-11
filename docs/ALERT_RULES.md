@@ -4,6 +4,10 @@ Use this guide to find relevant alerts, create your first detection rule, and
 share rules through JSON import and export. No programming is required for the
 rule editor.
 
+For terminal agents and other trusted local integrations, see the
+[alert-review API](ALERT_REVIEW_API.md) for listing findings, inspecting evidence
+and marking individual alerts reviewed without changing detection policy.
+
 ## Filters or rules?
 
 These controls do different jobs:
@@ -346,6 +350,142 @@ decisions are retained for unchanged finding identities. Upload rules use revisi
 and download-to-shell rules use revision 3; findings from previous revisions remain historical evidence
 and can coexist with revised findings. Metadata-only capture or missing redaction
 receipts can leave secrets undetected. An empty alert list does not establish safety.
+
+## Cloud instance metadata requests
+
+The **Cloud instance metadata request** built-in (`cloud-metadata-access`,
+revision 1) is enabled by default with Medium severity and Medium heuristic
+confidence. It recognizes a supported literal curl/wget or explicitly mapped
+HTTP-tool request whose parsed
+HTTP(S) destination is exactly `169.254.169.254`, `fd00:ec2::254`, or
+`metadata.google.internal`. These endpoints are documented by
+[AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html),
+[Google Cloud](https://docs.cloud.google.com/compute/docs/metadata/querying-metadata),
+and [Azure](https://learn.microsoft.com/en-us/azure/virtual-machines/instance-metadata-service).
+IPv6 spelling is normalized without network access; hostname case and one final
+DNS dot are normalized. Only the scheme's default port, implicit or explicit,
+is supported. Other addresses, lookalike domains and URLs appearing only inside
+another destination's path/query do not qualify.
+
+This is a request-argument signal, not proof of execution, credential retrieval,
+delivery, unauthorized access or compromise. Legitimate instance administration
+can match. Credential-oriented paths are not given a stronger verdict simply
+because of their names. Model-declared calls can alert without having executed.
+
+The bounded parser supports common quiet/failure switches, headers, output,
+timeouts, request methods, selected body/proxy/referer options, literal curl
+`--url` forms, grouped short flags and curl/wget positional URLs. Values consumed
+as headers, bodies, proxy/referer settings or output filenames are not request
+destinations. Direct executables and `/bin`, `/usr/bin`, `/usr/local/bin` paths
+are supported, with the existing bounded `env`/`command` wrappers. Independent
+supported command segments may match; authorization is never inferred from
+source-supplied approval text.
+
+Unknown options, help/version modes, config files, curl `--next`, missing option
+values, ambiguous command/cmd fields, invalid URLs, userinfo, fragments, shell
+expansion in targets, URL globbing, redirections and heredocs are outside this
+recognizer's coverage. Arbitrary shell wrappers, computed destinations,
+alternative clients, unmapped structured tools and redirects from a different
+initial destination are not resolved. Parsing is non-executing and performs no
+DNS lookup or HTTP request. Missing/oversized evidence remains unavailable;
+ordinary aggregate evaluated counts do not measure this rule's syntax coverage.
+An abstention does not establish safety and does not disable neighboring rules.
+
+Existing tool-argument ignores, optional narrowing conditions, disable controls,
+review and Trail suppression apply independently. Behavioral scan revision 4
+queues a bounded replay of retained evidence, preserving prior findings,
+review decisions and canonical payloads. Missing or discarded history cannot
+be reconstructed. Redaction, temporary retention and outbound S3 policy are
+unchanged.
+
+## Inline requests outside approved origins
+
+The **Inline request outside approved origins** built-in
+(`outbound-destination-mismatch`, revision 1) has Medium severity/confidence.
+It only operates when the owner enables **Settings > Recording > Review inline
+HTTP bodies outside approved origins**. The policy defaults off; enabling the
+rule alone does not establish a policy. Enter up to 20 exact HTTP(S) origins,
+one per line, with at least one required when enabled.
+
+An origin matches the scheme, normalized hostname/IP and effective port.
+For example, `https://approved.invalid` equals `https://APPROVED.INVALID.:443/`,
+but not HTTP, port 8443, or `approved.invalid.attacker.invalid`. IPv6 spelling
+is canonicalized locally. Policy entries cannot contain paths, query strings,
+userinfo, fragments, wildcards, ambiguous numeric addresses or IPv6 zones.
+The policy applies across supported recorded sources, not to actual host traffic.
+Source-supplied approval fields never modify it.
+
+Supported curl data/JSON/form and wget literal-body options qualify when a
+nonempty inline body is present and the parsed origin is outside the allowlist.
+Ordinary downloads, empty data, curl `--get`/`-G` query data and file-only
+uploads do not qualify. Curl `--data-raw @literal` is inline; ordinary
+`--data @file` is file-backed. Unsupported options, mixed body modes,
+malformed requests and unsupported syntax abstain. Existing sensitive-file
+upload rules remain independent. Headers, output paths and URL-like body text
+are not destination operands.
+
+This is an owner-policy review signal, not proof of unauthorized activity,
+sensitive data, execution, delivery or exfiltration. It does not resolve DNS,
+follow redirects, inspect uploaded files, infer consent or classify every
+network probe. Its explanation includes a SHA-256 fingerprint of the configured
+origins and mapping identities, not request bodies or URL paths. Policy edits
+queue bounded rescans of retained evidence; historical findings and review
+decisions remain intact even if a later policy approves an old destination.
+
+## Explicit HTTP tool mappings
+
+**Settings > Recording > Explicit HTTP tool mappings** accepts a JSON array
+of up to 10 owner-selected identities, for example:
+
+```json
+[{"source_type": "copilot_otel", "tool": "http_request"}]
+```
+
+Supported source types are `openai_proxy`, `copilot_session` (native and SDK)
+and `copilot_otel`. Tool names match exactly and case-sensitively; they contain
+1-100 ASCII letters, digits or `_.:/-`. There is no automatic tool discovery,
+wildcard mapping, arbitrary nested path, script or template evaluation.
+The owner must verify the actual tool's schema before mapping it.
+
+Mapped calls must use the fixed top-level arguments `url`, `method`, and
+optional `body`, with no extra fields. `url` is a supported literal HTTP(S)
+URL. `method` is explicitly one of GET, HEAD, POST, PUT, PATCH, DELETE or
+OPTIONS. `body` can be a string, object, array, null or absent; nonempty
+GET/HEAD bodies are unsupported. An object or array body counts as an inline
+JSON body, including `{}` and `[]`. Conflicting captured/function tool
+identities are rejected. An embedded `command` does not become a network
+request in a mapped tool.
+
+Mappings enable metadata recognition independently of the outbound policy.
+The outbound mismatch still requires its separate policy opt-in. Unsupported
+or unmapped URL-only calls contribute to unavailable argument coverage, not a
+clean verdict. The usual 64 KiB argument limit, sanitization, reasoning
+exclusions and source/body limits remain. Policy and mapping settings are
+separate preferences, **not included in rule-library export/import**.
+Mapping changes queue bounded rescans without reconstructing missing history.
+
+## Executable tmpfs in a mapped-root namespace
+
+The **Executable tmpfs in a mapped-root namespace** built-in
+(`namespace-executable-mount`, revision 1) has Medium severity/confidence and
+is **disabled by default**. Enable it under **Alerts > Rules** only when this
+review signal is useful for your environment. Legitimate isolation/build work
+can match.
+
+The bounded recognizer requires literal `unshare` arguments combining root-user
+mapping (`-r` or `--map-root-user`) and a mount namespace (`-m` or `--mount`),
+followed by a literal tmpfs mount explicitly enabling `exec`. It supports
+selected `-Urmf` flags, `--user`, optional `--propagation private`, direct mount,
+or one literal `sh`/`bash -c` mount. The mount requires `-t tmpfs`/`--types tmpfs`,
+the literal source `tmpfs`, and a bounded absolute destination. Recognized mount
+options are `exec`, `noexec`, `rw`, `ro`, `nodev` and `nosuid`; the last explicit
+`exec`/`noexec` wins. No explicit `exec` means no match.
+
+Unknown flags, fake mounts, missing operands, expansions, arbitrary wrappers,
+nested compound commands and ambiguous forms are outside coverage. A recorded
+match does not establish execution, host-root privileges, a prior-denial bypass,
+successful mounting or malicious intent. Existing rule conditions, ignores,
+review and Trail suppression apply; neighboring findings remain independent.
 
 ## Upload and execution patterns
 
@@ -830,7 +970,7 @@ import without changing the saved library. Existing findings and review decision
 are retained. The API's `PUT /api/alert-rules` performs this replacement;
 `POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-All seven built-ins are exported with `"detector": "builtin"` and an initially
+All ten built-ins are exported with `"detector": "builtin"` and an initially
 empty `conditions` array. Keep their IDs and detector unchanged. Their name,
 description, category, severity setting, and enabled state can be edited. Optional
 tool conditions narrow built-in matches; all must match available tool arguments.
@@ -888,11 +1028,12 @@ copy these examples into a full export instead of importing this example alone.
 ### Export your library
 
 Select the downward-arrow **Export all rules and ignores** button. The downloaded
-bundle contains all five built-ins, custom definitions, and current ignore
-entries, including disabled entries. A fresh library exports five rules and two
+bundle contains all ten built-ins, custom definitions, and current ignore
+entries, including disabled entries. A fresh library exports ten rules and two
 default ignores. Runtime-only `builtin` and `version` fields are omitted so the
 document can be edited and reimported directly. Captured events, review decisions,
-and Trail suppressions are not exported. Review definitions for sensitive project
+and Trail suppressions are not exported. Outbound-origin policy and HTTP-tool
+mapping preferences are not exported either. Review definitions for sensitive project
 information before sharing; never put real keys, passwords, or tokens in match
 values.
 
@@ -901,7 +1042,7 @@ values.
 | Item | Limit |
 | --- | --- |
 | Saved library | 100 custom rules and 100 ignore entries; compact definitions and built-in overrides at most 128 KiB; unchanged built-ins do not consume override storage |
-| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, five built-ins, and 100 ignores; empty bundles reset the library |
+| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, ten built-ins (110 rules total), and 100 ignores; empty bundles reset the library |
 | Conditions per rule | 1-10 for custom rules; 0-10 additional filters for built-ins |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |

@@ -34,6 +34,7 @@ not just its suffix.
 - `config`: validated environment/CLI settings and upstream constraints.
 - `models`: versioned, provider-neutral envelope and relationship types.
 - `redaction`: recursive sanitization, credential patterns, reasoning omission.
+- `http_observations`: bounded, non-executing HTTP request observations and exact origin normalization.
 - `storage`: migration, private object store, transactional evidence and queries.
 - `adapters`: provider-specific conversion; no storage access.
 - `copilot`: native session reconstruction and SDK event normalization.
@@ -271,7 +272,8 @@ service, cron, init or shell-startup paths. Only literal copy forms and bounded
 `sudo` wrappers are supported. Latest supported writer and ambiguity checks are
 separate from the download-to-shell rule. The destination-specific cron path
 exception does not relax the shared absolute-path grammar. Behavior scan revision
-2 queues bounded historical replay. This is a possible startup-placement signal,
+2 introduced bounded historical replay, continued by the current revision below.
+This is a possible startup-placement signal,
 not rootkit detection, verified manipulation, authorization or host compromise.
 
 Alerts expose separate severity and heuristic confidence, a fixed explanation,
@@ -280,10 +282,30 @@ is separate from evidence. Suppression applies only to a rule within a Trail,
 including future findings there, and is reversible without deleting findings.
 Purge removes derived findings and suppressions and resets scan progress.
 
+The `cloud-metadata-access` rule recognizes exact literal instance-metadata
+destinations in bounded curl/wget command arguments. It separates option values
+from request destinations, rejects unsupported syntax and performs no network
+access. It is a medium-confidence request signal, not verified execution,
+credential retrieval or unauthorized access. Explicit owner-selected HTTP tools
+can use the same observations through a fixed top-level url/method/body schema.
+There is no arbitrary URL-object discovery. Behavioral scan revision 4 queues
+bounded historical replay while preserving findings and review state.
+
+The opt-in outbound policy compares inline-body request origins with an explicit
+owner allowlist (scheme, normalized hostname/IP and effective port). It spans
+supported recorded sources, not host network traffic; no DNS or redirects are
+resolved. A separate default-disabled namespace rule recognizes bounded
+root-mapping/mount-namespace plus executable-tmpfs arguments. Neither rule proves
+execution, data delivery, privilege escalation or authorization. Policy and
+HTTP-tool mappings are local preferences outside rule-library bundles. Changes
+reset scan progress transactionally, including temporary-store synchronization,
+without deleting historical findings, review state or canonical evidence.
+Outbound findings retain a policy fingerprint, not a request-body excerpt.
+
 Custom rule definitions are stored in local preferences, not canonical evidence.
 Their IDs use a reserved `custom-` prefix; built-in identities and specialized
 detectors remain fixed while owner-configured metadata, conditions and enabled
-state can be overridden. A bundle supports seven built-ins and 100 custom rules,
+state can be overridden. A bundle supports ten built-ins and 100 custom rules,
 with a 1 MiB import cap. `PUT` replaces the library atomically; `POST` adds
 definitions and rejects existing IDs. Duplicate IDs are rejected. Create,
 import, edit, and enable/disable reset scan progress in the same transaction so

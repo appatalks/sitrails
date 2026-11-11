@@ -68,7 +68,11 @@ untouched older archives are not automatically imported. See the
   Retaining a reference or encoded object is not image, audio, or video analysis.
 - **Detection:** rules recognize bounded patterns, not arbitrary intent or
   data flow. Alternate transfer clients, encoded commands, and indirect
-  sequences can evade them. See [alert-rule limits](ALERT_RULES.md).
+  sequences can evade them. Exact metadata requests, opt-in inline-body
+  origin-policy mismatches, explicitly mapped HTTP tools and an opt-in
+  namespace/tmpfs signal do not establish execution or actual authorization.
+  File-only uploads, redirects and unsupported request syntax are outside the
+  inline-body policy rule. See [alert-rule limits](ALERT_RULES.md).
 - **Delivery and retention:** source write delays, exporter flushes, rejected
   batches, unsupported records, and capture caps can leave gaps. Metadata-only
   capture omits content inspection; disabling audit retention makes new usage and

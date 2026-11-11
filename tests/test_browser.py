@@ -39,6 +39,79 @@ def test_temporary_retention_settings_and_status(settings, request, width):
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_http_policy_settings_and_namespace_opt_in(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from uuid import uuid4
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.models import Actor, Event, Source
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                failures = []
+                page.on("pageerror", lambda failure: failures.append(str(failure)))
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-outbound-policy")).not_to_be_checked()
+                expect(page.locator("#setting-http-tools")).to_have_value("[]")
+                page.locator("#setting-outbound-policy").check()
+                page.locator("#setting-approved-origins").fill("https://*.invalid")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-error")).to_be_visible()
+                assert app.state.store.preferences() is None
+                page.locator("#setting-approved-origins").fill("https://APPROVED.INVALID")
+                page.locator("#setting-http-tools").fill("not json")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-error")).to_be_visible()
+                expect(page.locator("#settings-save")).to_be_enabled()
+                page.locator("#setting-http-tools").fill(
+                    '[{"source_type":"copilot_otel","tool":"http_request"}]'
+                )
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                page.reload()
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-outbound-policy")).to_be_checked()
+                expect(page.locator("#setting-approved-origins")).to_have_value(
+                    "https://approved.invalid:443"
+                )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                for tool, arguments in (
+                    ("http_request", {"url": "https://sink.invalid", "method": "POST",
+                                      "body": "synthetic-probe"}),
+                    ("terminal", {"command":
+                        "unshare -Urm mount -t tmpfs -o exec tmpfs /mnt/review"}),
+                ):
+                    app.state.store.append(Event(
+                        trail_id=uuid4(), source=Source(
+                            type="copilot_otel", name="Synthetic review", instance="local",
+                        ), actor=Actor(type="tool", name=tool), kind="tool.started",
+                        subject="Synthetic request", attributes={"tool": tool},
+                    ), {"arguments": arguments})
+                page.goto(base + "/#alerts")
+                expect(page.locator(".alert-item")).to_have_count(1)
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                namespace = page.locator('[data-rule-id="namespace-executable-mount"]')
+                expect(namespace.get_by_role("checkbox")).not_to_be_checked()
+                namespace.get_by_role("checkbox").check()
+                expect(page.locator(".alert-item")).to_have_count(2)
+                page.reload()
+                if width < 760:
+                    page.locator("#alerts-view-rules").click()
+                expect(namespace.get_by_role("checkbox")).to_be_checked()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert not failures
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_browser_brand_icon(settings, request, tmp_path, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

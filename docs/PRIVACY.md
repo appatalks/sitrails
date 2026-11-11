@@ -66,6 +66,18 @@ missing history cannot be reconstructed. The setting does not change local
 redaction or the separate outbound S3 sanitization. Detection is local and
 heuristic, not credential validation or complete coverage.
 
+**Outbound-origin policy and explicit HTTP-tool mappings** are optional local
+detection preferences. They do not send probes, resolve DNS, fetch URLs, execute
+commands, change forwarding destinations or authorize tool activity. Approved
+origins and source/tool identities are stored with settings and may reveal
+internal service names; review them before sharing settings. They are not part
+of rule-library exports. Outbound-policy finding explanations contain a SHA-256
+policy fingerprint rather than request bodies or URL paths. Recorded request
+content remains subject to ordinary capture/retention/redaction limits.
+Policy/mapping edits queue bounded rescans without rewriting evidence or review
+decisions. Local redaction opt-out never disables threat inspection, and S3
+still sanitizes a separate outbound copy independently.
+
 **Settings > Recording > Retain audit trails** controls routine event retention.
 When off, new Trails, payloads, relationships, alerts, and alert review decisions
 are held in an in-memory SQLite database and object cache. They are reviewable

@@ -226,9 +226,14 @@ See [adapters](ADAPTERS.md), [event model](EVENT_MODEL.md),
 | Store and relationships | Immutable envelopes, content-addressed payloads, explicit typed relationships and derived alerts | More bounded correlation, eligibility/reason reporting and provenance checks | Shared Trail and timestamps are not causality; supplied IDs/relationships are not independently authenticated |
 | Review and recording policy | Owner-configured rules/ignores, separate review/suppression, bounded temporary retention | Tests for each new detector's interaction with these controls | Review is not action approval; evicted or previously discarded history cannot be reconstructed |
 
-Seven built-ins now cover context/output credential patterns, sensitive-file
+Ten built-ins now cover context/output credential patterns, sensitive-file
 access, direct potential uploads, download-to-shell patterns, staged uploads and
-downloaded artifacts copied into recognized startup locations.
+downloaded artifacts copied into recognized startup locations, exact metadata
+requests, opt-in inline-body origin-policy mismatches and a default-disabled
+namespace/executable-tmpfs signal. Explicit owner-selected HTTP tools can use a
+fixed schema; this is not general MCP discovery or trusted authorization.
+See the [Cohere-informed development and evaluation report](COHERE_DETECTION_PLAN.md)
+and [current syntax and policy limits](ALERT_RULES.md#cloud-instance-metadata-requests).
 Custom tool-argument conditions are bounded literal matches, not programs.
 There is no semantic prompt-injection detector, verified general provenance graph,
 anomaly model, trusted authorization engine, MCP drift detector or cross-agent

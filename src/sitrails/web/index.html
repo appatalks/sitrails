@@ -320,6 +320,11 @@
         <p>Captures only supported, persisted Copilot thinking parts from native session files or SDK events. It is sensitive and stored in Trails when payload capture is enabled; hidden internal reasoning is never inferred.</p>
         <label><input id="setting-eva" type="checkbox"> Observe ordinary EVA memory/history</label>
         <label><input id="setting-lmstudio" type="checkbox"> Observe LM Studio diagnostics / endpoint availability</label>
+        <label><input id="setting-outbound-policy" type="checkbox"> Review inline HTTP bodies outside approved origins (opt-in)</label>
+        <label class="settings-policy-field">Approved HTTP origins, one per line (up to 20)<textarea id="setting-approved-origins" rows="3" placeholder="https://approved.example:443" spellcheck="false"></textarea></label>
+        <p>Exact scheme, hostname/IP and port only; no paths, credentials or wildcards. Requires at least one approved origin when enabled. Applies across supported recorded sources, not actual network traffic. File-only uploads, redirects and unsupported syntax remain outside this policy rule.</p>
+        <label class="settings-policy-field">Explicit HTTP tool mappings (JSON array, up to 10)<textarea id="setting-http-tools" rows="3" spellcheck="false" aria-describedby="setting-http-tools-help"></textarea></label>
+        <p id="setting-http-tools-help">Optional exact source/tool identities using the fixed top-level url/method/body schema, for example [{"source_type":"copilot_otel","tool":"http_request"}]. Supported sources: openai_proxy, copilot_session, copilot_otel. No arbitrary object paths or automatic tool discovery. The namespace/mount review rule is separately opt-in under Alerts &gt; Rules.</p>
         <p>Disabling recording does not delete existing evidence. Recording preferences apply immediately; service configuration applies after restart.</p>
         <p id="settings-fixed"></p>
       </fieldset>

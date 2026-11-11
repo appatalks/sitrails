@@ -137,11 +137,19 @@ class EventQuery(StrictModel):
     locate: UUID | None = None
 
 
+class HttpToolMapping(StrictModel):
+    source_type: Literal["openai_proxy", "copilot_session", "copilot_otel"]
+    tool: str = Field(pattern=r"^[A-Za-z0-9_.:/-]{1,100}$")
+
+
 class UserPreferences(StrictModel):
     audit_trails_enabled: bool = Field(default=True, strict=True)
     temporary_retention_mib: int = Field(default=256, ge=1, le=4096, strict=True)
     redaction_enabled: bool = Field(default=True, strict=True)
     experimental_secret_detection_enabled: bool = Field(default=False, strict=True)
+    outbound_policy_enabled: bool = Field(default=False, strict=True)
+    approved_request_origins: list[str] = Field(default_factory=list, max_length=20)
+    http_tool_mappings: list[HttpToolMapping] = Field(default_factory=list, max_length=10)
     retention_days: Literal[0, 1, 3, 7, 14, 30, 90] = 0
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
@@ -161,7 +169,29 @@ class UserPreferences(StrictModel):
     def reasoning_requires_content(self) -> UserPreferences:
         if self.capture_copilot_reasoning and not self.capture_content:
             raise ValueError("Visible Copilot reasoning capture requires payload capture")
+        if self.outbound_policy_enabled and not self.approved_request_origins:
+            raise ValueError("Outbound policy requires at least one approved HTTP origin")
+        mappings = [(item.source_type, item.tool) for item in self.http_tool_mappings]
+        if len(set(mappings)) != len(mappings):
+            raise ValueError("HTTP tool mappings must have unique source/tool identities")
         return self
+
+    @field_validator("approved_request_origins")
+    @classmethod
+    def valid_origins(cls, values: list[str]) -> list[str]:
+        from sitrails.http_observations import http_origin
+
+        origins = []
+        for value in values:
+            origin = http_origin(value, origin_only=True)
+            if len(value) > 255 or origin is None or len(origin) > 255:
+                raise ValueError(
+                    "Use exact HTTP(S) origins without credentials, paths or wildcards"
+                )
+            origins.append(origin)
+        if len(set(origins)) != len(origins):
+            raise ValueError("Approved HTTP origins must be unique")
+        return origins
 
     @field_validator("default_window")
     @classmethod
@@ -220,7 +250,8 @@ class AlertRule(StrictModel):
     id: str = Field(pattern=(
         r"^(?:custom-[a-z0-9][a-z0-9-]{0,63}|secret-in-context|secret-in-output|"
         r"sensitive-file-access|potential-exfiltration|download-and-execute|"
-        r"staged-sensitive-upload|downloaded-persistence-placement)$"
+        r"staged-sensitive-upload|downloaded-persistence-placement|cloud-metadata-access|"
+        r"outbound-destination-mismatch|namespace-executable-mount)$"
     ))
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=1000)
@@ -326,7 +357,7 @@ class AlertPatternPreview(StrictModel):
 
 class AlertRuleBundle(StrictModel):
     schema_version: Literal[1] = 1
-    rules: list[AlertRule] = Field(max_length=107)
+    rules: list[AlertRule] = Field(max_length=110)
     ignores: list[AlertIgnore] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")

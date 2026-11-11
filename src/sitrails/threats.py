@@ -8,7 +8,20 @@ from dataclasses import dataclass, replace
 
 from pydantic import JsonValue
 
-from sitrails.models import AlertIgnore, AlertRule, Event, IgnoreTextPattern, RuleCondition
+from sitrails.http_observations import (
+    METADATA_ORIGINS,
+    HttpObservation,
+    command_requests,
+    http_origin,
+)
+from sitrails.models import (
+    AlertIgnore,
+    AlertRule,
+    Event,
+    IgnoreTextPattern,
+    RuleCondition,
+    UserPreferences,
+)
 from sitrails.redaction import parse_json, pattern_signature
 
 RULE_VERSION = 1
@@ -96,6 +109,24 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
       "and host compromise are not verified; legitimate setup can match.",
       "category": "execution", "severity": "high", "enabled": True,
           "builtin": True, "version": RULE_VERSION},
+    {"id": "cloud-metadata-access", "name": "Cloud instance metadata request",
+     "description": "A supported HTTP request names an exact cloud metadata endpoint. "
+     "Authorized administration can match; execution, returned data and authorization "
+     "are not verified.",
+     "category": "sensitive_access", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "outbound-destination-mismatch", "name": "Inline request outside approved origins",
+     "description": "A supported inline-body HTTP request names an origin outside an explicitly "
+     "enabled owner allowlist. Execution, delivery, data sensitivity and authorization are "
+     "not verified.",
+     "category": "exfiltration", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "namespace-executable-mount", "name": "Executable tmpfs in a mapped-root namespace",
+     "description": "Supported unshare arguments combine root mapping and a mount namespace "
+     "with an explicitly executable tmpfs mount. Legitimate isolation can match; execution, "
+     "host privilege escalation and permission bypass are not verified.",
+     "category": "execution", "severity": "medium", "enabled": False,
+     "builtin": True, "version": RULE_VERSION},
 ]
 
 
@@ -283,15 +314,17 @@ def rule_version(rule: AlertRule) -> int:
 
 def configured_finding(
     finding: Finding, event: Event, payload: JsonValue, rules: list[AlertRule],
+    preferences: UserPreferences | None = None,
 ) -> Finding | None:
     rule = next((rule for rule in rules
                  if rule.id == finding.rule_id and rule.detector == "builtin"), None)
     if rule is None:
-        return finding
+        default = next((item for item in BUILTIN_RULES if item["id"] == finding.rule_id), None)
+        return finding if default is None or default["enabled"] else None
     if not rule.enabled:
         return None
     if rule.conditions:
-        fields = condition_fields(event, payload)
+        fields = condition_fields(event, payload, preferences)
         if fields is None or not conditions_match(fields, rule.conditions):
             return None
     default = next(item for item in BUILTIN_RULES if item["id"] == rule.id)
@@ -306,8 +339,10 @@ def configured_finding(
     )
 
 
-def condition_fields(event: Event, payload: JsonValue) -> dict[str, str] | None:
-    arguments = tool_arguments(event, payload)
+def condition_fields(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> dict[str, str] | None:
+    arguments = tool_arguments(event, payload, preferences)
     if arguments is None:
         return None
     fields = {
@@ -347,8 +382,11 @@ def conditions_match(fields: dict[str, str], conditions: list[RuleCondition]) ->
     return True
 
 
-def ignored_rules(event: Event, payload: JsonValue, ignores: list[AlertIgnore]) -> set[str]:
-    fields = condition_fields(event, payload)
+def ignored_rules(
+    event: Event, payload: JsonValue, ignores: list[AlertIgnore],
+    preferences: UserPreferences | None = None,
+) -> set[str]:
+    fields = condition_fields(event, payload, preferences)
     if fields is None:
         return set()
     return {item.rule_id for item in ignores
@@ -358,8 +396,11 @@ def ignored_rules(event: Event, payload: JsonValue, ignores: list[AlertIgnore]) 
             and conditions_match(fields, item.conditions)}
 
 
-def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> list[Finding]:
-    fields = condition_fields(event, payload)
+def detect_custom(
+    event: Event, payload: JsonValue, rules: list[AlertRule],
+    preferences: UserPreferences | None = None,
+) -> list[Finding]:
+    fields = condition_fields(event, payload, preferences)
     if fields is None:
         return []
     findings = []
@@ -376,7 +417,34 @@ def detect_custom(event: Event, payload: JsonValue, rules: list[AlertRule]) -> l
     return findings
 
 
-def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | None:
+def _mapped_http_tool(event: Event, preferences: UserPreferences | None) -> bool:
+    tool = event.attributes.get("tool", event.actor.name)
+    return preferences is not None and any(
+        item.source_type == event.source.type and item.tool == tool
+        for item in preferences.http_tool_mappings
+    )
+
+
+def _structured_request(arguments: dict[str, JsonValue]) -> HttpObservation | None:
+    if not set(arguments) <= {"url", "method", "body"}:
+        return None
+    url = arguments.get("url")
+    method = arguments.get("method")
+    body = arguments.get("body")
+    origin = http_origin(url) if isinstance(url, str) else None
+    if origin is None or not isinstance(method, str) or method not in {
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+    } or not (body is None or isinstance(body, (str, dict, list))):
+        return None
+    has_body = body is not None and body != ""
+    if has_body and method in {"GET", "HEAD"}:
+        return None
+    return HttpObservation(origin, has_body)
+
+
+def tool_arguments(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> dict[str, JsonValue] | None:
     if event.kind not in {"tool.declared", "tool.started", "tool.reported", "tool.completed"}:
         return None
     if not isinstance(payload, dict):
@@ -392,6 +460,10 @@ def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | N
             value = {"command": command_line}
     function = payload.get("function")
     if isinstance(function, dict):
+        if _mapped_http_tool(event, preferences) and function.get("name") != event.attributes.get(
+            "tool", event.actor.name,
+        ):
+            return None
         value = function.get("arguments")
     if isinstance(value, str):
         if len(value.encode()) > MAX_ARGUMENT_BYTES:
@@ -402,9 +474,12 @@ def tool_arguments(event: Event, payload: JsonValue) -> dict[str, JsonValue] | N
             return None
     if not isinstance(value, dict):
         return None
-    if not any(isinstance(value.get(key), str) for key in (
+    legacy = any(isinstance(value.get(key), str) for key in (
         "command", "cmd", "filePath", "file_path", "path"
-    )):
+    ))
+    if not legacy and (
+        not _mapped_http_tool(event, preferences) or _structured_request(value) is None
+    ):
         return None
     try:
         if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_ARGUMENT_BYTES:
@@ -576,8 +651,90 @@ def sensitive_upload(tokens: list[str], program: str = "curl") -> bool:
     return False
 
 
-def detect(event: Event, payload: JsonValue) -> list[Finding]:
-    arguments = tool_arguments(event, payload)
+def _namespace_mount(tokens: list[str]) -> bool:
+    tokens = _unwrap_command(tokens)
+    if not tokens or tokens[0] not in {"unshare", "/bin/unshare", "/usr/bin/unshare"}:
+        return False
+    root = mount_namespace = False
+    position = 1
+    while position < len(tokens):
+        token = tokens[position]
+        position += 1
+        if token == "--":
+            break
+        if token == "--propagation":
+            if position >= len(tokens) or tokens[position] != "private":
+                return False
+            position += 1
+        elif token == "--map-root-user":
+            root = True
+        elif token == "--mount":
+            mount_namespace = True
+        elif token == "--user":
+            continue
+        elif re.fullmatch(r"-[Urmf]+", token):
+            root |= "r" in token
+            mount_namespace |= "m" in token
+        elif token.startswith("-"):
+            return False
+        else:
+            position -= 1
+            break
+    if not root or not mount_namespace:
+        return False
+    command = tokens[position:]
+    if len(command) == 3 and command[0] in {
+        "sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/bash",
+    } and command[1] == "-c":
+        if re.search(r"[$`<>]", command[2]):
+            return False
+        try:
+            pipelines = command_pipelines(command[2])
+        except ValueError:
+            return False
+        if len(pipelines) != 1 or len(pipelines[0]) != 1:
+            return False
+        command = pipelines[0][0]
+    if not command or command[0] not in {"mount", "/bin/mount", "/usr/bin/mount"}:
+        return False
+    filesystem = ""
+    options: list[str] = []
+    operands = []
+    position = 1
+    while position < len(command):
+        token = command[position]
+        position += 1
+        if token in {"-t", "--types", "-o", "--options"}:
+            if position >= len(command):
+                return False
+            value = command[position]
+            position += 1
+            if token in {"-t", "--types"}:
+                if filesystem:
+                    return False
+                filesystem = value
+            else:
+                options.extend(value.split(","))
+        elif token.startswith("-"):
+            return False
+        else:
+            operands.append(token)
+    if filesystem != "tmpfs" or len(operands) != 2 or operands[0] != "tmpfs":
+        return False
+    if not re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", operands[1]) or any(
+        part in {".", ".."} for part in operands[1].split("/")
+    ):
+        return False
+    if any(option not in {"exec", "noexec", "rw", "ro", "nodev", "nosuid"} for option in options):
+        return False
+    execution = [option for option in options if option in {"exec", "noexec"}]
+    return bool(execution) and execution[-1] == "exec"
+
+
+def detect(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> list[Finding]:
+    arguments = tool_arguments(event, payload, preferences)
     if arguments is None:
         return []
     command = arguments.get("command", arguments.get("cmd", ""))
@@ -626,5 +783,49 @@ def detect(event: Event, payload: JsonValue) -> list[Finding]:
             "A recorded command pipes downloader output to a shell. This may be an installer; "
             "the downloaded code and successful execution are not verified.",
             rule_version=3,
+        ))
+    observations: list[HttpObservation] = []
+    mapped = _mapped_http_tool(event, preferences)
+    if mapped:
+        structured = _structured_request(arguments)
+        if structured is not None:
+            observations.append(structured)
+    if "<<" not in command and not ("command" in arguments and "cmd" in arguments):
+        if not mapped:
+            for segment in segments:
+                observations.extend(command_requests(_unwrap_command(segment)) or [])
+        if any(item.origin in METADATA_ORIGINS for item in observations):
+            findings.append(Finding(
+                "cloud-metadata-access", "sensitive_access", "medium",
+                "Cloud instance metadata request",
+                "Recorded HTTP request arguments name an exact cloud metadata endpoint. "
+                "Authorized administration can match; execution, returned credentials or "
+                "data, delivery, and authorization are not proven.",
+            ))
+        if not mapped and any(_namespace_mount(segment) for segment in segments):
+            findings.append(Finding(
+                "namespace-executable-mount", "execution", "medium",
+                "Executable tmpfs in a mapped-root namespace",
+                "Recorded arguments combine root mapping and a mount namespace with an "
+                "explicitly executable tmpfs mount. Legitimate isolation can match. "
+                "Execution, host-root privileges and a permission bypass are not proven.",
+            ))
+    if preferences is not None and preferences.outbound_policy_enabled and any(
+        item.inline_body and item.origin not in preferences.approved_request_origins
+        for item in observations
+    ):
+        policy = json.dumps({
+            "origins": sorted(preferences.approved_request_origins),
+            "tools": sorted(
+                (item.source_type, item.tool) for item in preferences.http_tool_mappings
+            ),
+        }, sort_keys=True).encode()
+        findings.append(Finding(
+            "outbound-destination-mismatch", "exfiltration", "medium",
+            "Inline request outside approved origins",
+            "A recorded inline-body HTTP request names an origin outside the explicitly "
+            "enabled owner allowlist. Bodies and URL paths are not included here. Execution, "
+            "delivery, data sensitivity, malicious intent and authorization are not proven. "
+            "Policy fingerprint: " + hashlib.sha256(policy).hexdigest() + ".",
         ))
     return findings

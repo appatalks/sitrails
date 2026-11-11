@@ -746,7 +746,15 @@ def create_app(
             if len(body) > 8192:
                 raise HTTPException(413, "Settings request exceeds 8 KiB")
         try:
-            desired = UserPreferences.model_validate(parse_json(bytes(body)))
+            submitted = parse_json(bytes(body))
+            if isinstance(submitted, dict):
+                submitted = {
+                    **{field: getattr(preferences, field) for field in (
+                        "outbound_policy_enabled", "approved_request_origins", "http_tool_mappings",
+                    )},
+                    **submitted,
+                }
+            desired = UserPreferences.model_validate(submitted)
             if "audit_trails_enabled" not in desired.model_fields_set:
                 desired = desired.model_copy(update={
                     "audit_trails_enabled": preferences.audit_trails_enabled,
