@@ -48,7 +48,7 @@ from sitrails.redaction import parse_json, pattern_signature, sanitize, validate
 from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
 from sitrails.s3_forwarding import S3DependencyUnavailable, S3Forwarder
 from sitrails.startup import StartupManager, StartupSettings
-from sitrails.storage import Store
+from sitrails.storage import MAX_EXPIRED_METRICS_PER_PASS, Store
 from sitrails.threats import (
     candidate_ignore_status,
     effective_redactions,
@@ -56,6 +56,9 @@ from sitrails.threats import (
 )
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
+
+HOUSEKEEPING_INTERVAL_SECONDS = 2.0
+RETENTION_INTERVAL_SECONDS = 60.0
 
 
 class LocalBoundary:
@@ -220,15 +223,24 @@ def create_app(
         else None
     )
     vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
-    retention_checked = 0.0
+    retention_checked = -RETENTION_INTERVAL_SECONDS
+    retention_catchup = False
+
+    async def expire_retention() -> None:
+        nonlocal retention_checked, retention_catchup
+        counts = await anyio.to_thread.run_sync(store.expire_evidence)
+        retention_checked = asyncio.get_running_loop().time()
+        # Whole-Trail and temporary deletions can also cause one harmless extra pass.
+        retention_catchup = counts["events"] >= MAX_EXPIRED_METRICS_PER_PASS
 
     async def scan() -> None:
-        nonlocal retention_checked
         async with collector_lock:
             current = asyncio.get_running_loop().time()
-            if current - retention_checked >= 60:
-                await anyio.to_thread.run_sync(store.expire_evidence)
-                retention_checked = current
+            interval = (
+                HOUSEKEEPING_INTERVAL_SECONDS if retention_catchup else RETENTION_INTERVAL_SECONDS
+            )
+            if current - retention_checked >= interval:
+                await expire_retention()
             if collector is not None:
                 await anyio.to_thread.run_sync(collector.scan)
             if vscode_usage is not None:
@@ -242,7 +254,7 @@ def create_app(
     async def watch(stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
-                await asyncio.wait_for(stop.wait(), timeout=2)
+                await asyncio.wait_for(stop.wait(), timeout=HOUSEKEEPING_INTERVAL_SECONDS)
             except TimeoutError:
                 await scan()
 
@@ -375,7 +387,12 @@ def create_app(
             "otel": {
                 "enabled": True,
                 "traces": otel.disclosure(),
-                "metrics": otel_metrics.disclosure() if otel_metrics else {},
+                "metrics": {
+                    **otel_metrics.disclosure(),
+                    "temporary_checkpoints": await anyio.to_thread.run_sync(
+                        store.metric_checkpoint_status,
+                    ),
+                } if otel_metrics else {},
             }
             if otel
             else {"enabled": False},
@@ -872,7 +889,7 @@ def create_app(
                     app.state.lmstudio = lmstudio
                     app.state.vscode_usage = vscode_usage
                 preferences = desired
-                await anyio.to_thread.run_sync(store.expire_evidence)
+                await expire_retention()
             finally:
                 recorder.configuration_transition = False
         return settings_response()

@@ -335,6 +335,41 @@ def test_default_otel_receiver_has_visible_listening_status(settings, request):
                 browser.close()
 
 
+@pytest.mark.parametrize("viewport", [
+    {"width": 1440, "height": 900}, {"width": 390, "height": 844},
+])
+def test_temporary_metric_checkpoint_overflow_is_visible(settings, request, monkeypatch, viewport):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    monkeypatch.setattr("sitrails.storage.MAX_TEMP_GLOBAL_METRIC_REVISIONS", 1, raising=False)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    with store.connection() as db:
+        db.executemany(
+            "INSERT INTO metric_checkpoint_revisions(source,revision,timestamp) VALUES (?,?,NULL)",
+            (("synthetic", f"{value:064x}") for value in range(2)),
+        )
+    with serve(lambda port: create_app(replace(settings, port=port, otel_enabled=True))) as (
+        _, base,
+    ):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=viewport)
+                page.goto(base)
+                expect(page.locator("#temporary-retention-status")).to_contain_text(
+                    "Metric checkpoint budget exceeded by 1"
+                )
+                page.locator(".recording-panel > summary").click()
+                expect(page.locator("#transparency")).to_contain_text(
+                    "Protected fingerprints are retained; this budget does not block fresh metrics."
+                )
+            finally:
+                browser.close()
+
+
 def test_monitoring_distinguishes_partial_reports_unknown_rates_and_absent_usage(
     settings, request
 ):
