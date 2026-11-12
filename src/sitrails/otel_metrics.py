@@ -396,7 +396,7 @@ def _import_batch(store: Store, points: list[MetricPoint]) -> int:
             last_activity=max(point.timestamp for point in resource_points),
             tokens=None,
         )
-        inserted += store.import_session(batch)
+        inserted += store.import_session(batch, temporary_metric_stream=True)
     return inserted
 
 

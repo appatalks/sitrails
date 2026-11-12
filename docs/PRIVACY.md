@@ -102,7 +102,11 @@ When local redaction is off, temporary memory and exports can contain plaintext
 credentials. Source cursor metadata, bounded sanitized revision fingerprints,
 and native file signatures remain on disk to limit replay of expired temporary
 history while retention is off. Source formats that exceed revision bounds report
-degraded capture.
+degraded capture. OTLP metrics retain a bounded rolling set of fingerprints and a
+timestamp cutoff; unknown points at or before that cutoff are rejected rather than
+restoring expired temporary history. Points more than five minutes ahead of the
+recorder clock are also rejected to protect the cutoff. Legacy metric fingerprints
+remain on disk.
 
 Saved evidence whose alert scan was pending is paused while durable retention is
 off and resumes when it is re-enabled. Temporary activity continues to be scanned.

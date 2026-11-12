@@ -2,6 +2,15 @@ CREATE TABLE IF NOT EXISTS source_cursors (
     source TEXT PRIMARY KEY,
     checkpoint TEXT NOT NULL CHECK(json_valid(checkpoint))
 );
+CREATE TABLE IF NOT EXISTS metric_checkpoint_revisions (
+    source TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    timestamp TEXT,
+    PRIMARY KEY(source, revision)
+);
+CREATE INDEX IF NOT EXISTS metric_checkpoint_age ON metric_checkpoint_revisions(
+    source, timestamp, revision
+);
 CREATE TABLE IF NOT EXISTS sdk_records (
     trail_id TEXT NOT NULL REFERENCES trails(trail_id),
     record_id TEXT NOT NULL,
