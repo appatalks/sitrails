@@ -77,6 +77,190 @@ def test_failed_retention_commit_does_not_publish_resume_epoch(tmp_path):
     assert store.preferences("audit-resume-after") is None
 
 
+@pytest.mark.parametrize("days", [0, 7])
+def test_durable_metric_retention_in_active_mixed_trail(tmp_path, monkeypatch, days):
+    from sitrails.capture import relation
+    from sitrails.models import TrailImport
+
+    anchor = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr("sitrails.storage.now", lambda: anchor)
+    store = Store(tmp_path / "data")
+    trail = uuid4()
+    source = Source(type="copilot_otel", name="OTLP", instance="fixture")
+    old = event(trail).model_copy(update={
+        "kind": "metric.reported", "source": source, "timestamp": anchor - timedelta(days=8),
+    })
+    boundary = event(trail).model_copy(update={
+        "kind": "metric.reported", "source": source, "timestamp": anchor - timedelta(days=7),
+    })
+    recent = event(trail).model_copy(update={
+        "kind": "metric.reported", "source": source, "timestamp": anchor,
+    })
+    neighbor = event(trail).model_copy(update={
+        "kind": "user.message", "source": source, "timestamp": old.timestamp,
+    })
+    other_metric = event(trail).model_copy(update={
+        "kind": "metric.reported", "timestamp": old.timestamp,
+    })
+    edges = [relation(old, neighbor, "followed_by"), relation(recent, neighbor, "followed_by")]
+    batch = TrailImport(
+        trail, [(old, {"content": "old synthetic metric"}), (boundary, None),
+                (recent, None), (neighbor, {"content": "retained input"}),
+                (other_metric, None)],
+        edges, "active", 3, "fixture", old.timestamp, anchor, tokens=42,
+    )
+    assert store.import_session(batch) == 5
+    before = store.trail(trail)
+    old_ref = store.event(old.event_id)["payload_ref"]
+    store.save_preferences({"retention_days": days})
+    counts = store.expire_evidence(anchor)
+    assert counts == {"trails": 0, "events": int(days != 0), "objects": int(days != 0)}
+    with store.connection() as db:
+        ids = {row[0] for row in db.execute("SELECT event_id FROM events")}
+        relations = {row[0] for row in db.execute("SELECT relationship_id FROM relationships")}
+    assert ids == {str(item.event_id) for item in (boundary, recent, neighbor, other_metric)} | (
+        {str(old.event_id)} if not days else set()
+    )
+    assert relations == {str(edges[1].relationship_id)} | (
+        {str(edges[0].relationship_id)} if not days else set()
+    )
+    after = store.trail(trail)
+    assert after["event_count"] == before["event_count"] - int(days != 0)
+    for key in ("status", "request_count", "tokens", "title", "last_activity"):
+        assert after[key] == before[key]
+    assert store.objects.path.joinpath(old_ref).exists() is (not days)
+    assert len(store.forwarding_batch(0)) == 5 - int(days != 0)
+    assert store.import_session(batch, temporary_metric_stream=True) == 0
+
+
+@pytest.mark.parametrize("temporary_duplicate", [False, True])
+def test_metric_retention_preserves_related_review_and_shared_objects(
+    tmp_path, monkeypatch, temporary_duplicate,
+):
+    from sitrails.capture import relation
+    from sitrails.models import MonitoringQuery, TrailImport
+    from sitrails.monitoring import Monitoring
+
+    anchor = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr("sitrails.storage.now", lambda: anchor)
+    store = Store(tmp_path / "data")
+    trail = uuid4()
+    old = event(trail).model_copy(update={
+        "kind": "metric.reported",
+        "source": Source(type="copilot_otel", name="OTLP", instance="fixture"),
+        "timestamp": anchor - timedelta(days=8),
+    })
+    current = event(trail).model_copy(update={"kind": "user.message", "timestamp": anchor})
+    shared = {"content": "shared harmless evidence"}
+    store.import_session(TrailImport(
+        trail, [(old, shared), (current, shared)], [], "active", 1, "fixture",
+        old.timestamp, anchor,
+    ))
+    digest = store.event(old.event_id)["payload_ref"]
+    alert_ids = [uuid4(), uuid4()]
+    with store.connection() as db:
+        for alert_id, item, status in zip(
+            alert_ids, (old, current), ("open", "resolved"), strict=True,
+        ):
+            db.execute(
+                "INSERT INTO threat_alerts "
+                "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,confidence,"
+                "title,explanation,timestamp,source,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (str(alert_id), str(item.event_id), str(trail), "fixture", 1, "fixture",
+                 "medium", "medium", "Synthetic", "Synthetic evidence",
+                 item.timestamp.isoformat(), "fixture", status),
+            )
+        db.execute(
+            "INSERT INTO sdk_records VALUES (?,?,?,?)",
+            (str(trail), "fixture-record", str(old.event_id), "fixture-generation"),
+        )
+    store.save_preferences({"retention_days": 7, "audit_trails_enabled": False})
+    temporary = event(trail).model_copy(update={
+        "kind": "metric.reported", "source": old.source, "timestamp": old.timestamp,
+    })
+    cross = relation(temporary, old, "followed_by")
+    local_edge = relation(temporary, current, "followed_by")
+    store.import_session(TrailImport(
+        trail, [(temporary, None)], [cross, local_edge],
+        "active", 1, "fixture", old.timestamp, anchor,
+    ))
+    if temporary_duplicate:
+        store.import_session(TrailImport(
+            trail, [(old, shared)], [], "active", 1, "fixture", old.timestamp, anchor,
+        ))
+    with store.review_connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 2
+    monitoring_before = Monitoring(store).report(MonitoringQuery())["summary"]
+    with store.connection() as db:
+        db.execute(
+            "CREATE TRIGGER reject_metric_expiry BEFORE DELETE ON events BEGIN "
+            "SELECT RAISE(ABORT, 'synthetic retention failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic retention failure"):
+        store.expire_evidence(anchor)
+    with store.review_connection() as db:
+        assert db.execute("SELECT count(*) FROM relationships").fetchone()[0] == 2
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE event_id=?", (str(old.event_id),)
+        ).fetchone()[0] == 1
+    with store.connection() as db:
+        db.execute("DROP TRIGGER reject_metric_expiry")
+    assert store.expire_evidence(anchor) == {"trails": 0, "events": 1, "objects": 0}
+    assert store.objects.get(digest) == shared
+    with store.connection() as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT alert_id,status FROM threat_alerts"
+        )] == [(str(alert_ids[1]), "resolved")]
+        assert db.execute("SELECT event_id FROM sdk_records").fetchone()[0] is None
+    with store.review_connection() as db:
+        assert {row[0] for row in db.execute("SELECT relationship_id FROM relationships")} == (
+            {str(local_edge.relationship_id)}
+            | ({str(cross.relationship_id)} if temporary_duplicate else set())
+        )
+        assert db.execute(
+            "SELECT count(*) FROM events WHERE event_id=?", (str(temporary.event_id),)
+        ).fetchone()[0] == 1
+    assert Monitoring(store).report(MonitoringQuery())["summary"] == monitoring_before
+    assert store.trail(trail)["retention"] == "mixed"
+    store.close_temporary()
+
+
+def test_metric_retention_batches_oldest_first_and_filters_replays(tmp_path, monkeypatch):
+    from sitrails.models import TrailImport
+
+    anchor = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr("sitrails.storage.now", lambda: anchor)
+    monkeypatch.setattr("sitrails.storage.MAX_EXPIRED_METRICS_PER_PASS", 2)
+    store = Store(tmp_path / "data")
+    trail = uuid4()
+    source = Source(type="copilot_otel", name="OTLP", instance="fixture")
+    metrics = [event(trail).model_copy(update={
+        "kind": "metric.reported", "source": source, "timestamp": anchor - age,
+    }) for age in (
+        timedelta(days=10), timedelta(days=9), timedelta(days=7, microseconds=1),
+        timedelta(days=7),
+    )]
+    batch = TrailImport(trail, [(item, None) for item in metrics], [], "active", 0, "fixture",
+                        metrics[0].timestamp, anchor)
+    assert store.import_session(batch) == 4
+    store.save_preferences({"retention_days": 7})
+    assert store.expire_evidence(anchor)["events"] == 2
+    assert [item.event_id for _, item in store.forwarding_batch(0)] == [
+        metrics[2].event_id, metrics[3].event_id,
+    ]
+    assert store.import_session(batch, capture_time_retention=True) == 0
+    assert store.expire_evidence(anchor)["events"] == 1
+    assert store.expire_evidence(anchor)["events"] == 0
+    assert [item.event_id for _, item in store.forwarding_batch(0)] == [metrics[3].event_id]
+    assert store.import_session(
+        batch, checkpoint=("synthetic-metric-checkpoint", {"seen": True}),
+        capture_time_retention=True,
+    ) == 0
+    assert store.source_checkpoint("synthetic-metric-checkpoint") == {"seen": True}
+    store.purge_evidence()
+    assert store.import_session(batch, capture_time_retention=True) == 0
+
+
 def test_temporary_store_evicts_oldest_completed_trails_at_limit():
     from sitrails.storage import TemporaryStore
 

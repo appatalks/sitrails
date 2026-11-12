@@ -8,7 +8,7 @@ import time
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
@@ -19,7 +19,7 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from sitrails.app import create_app
-from sitrails.models import AlertQuery, UserPreferences
+from sitrails.models import Actor, AlertQuery, Event, Source, TrailImport, UserPreferences
 from sitrails.storage import Store, TemporaryStore, canonical
 
 TRACE_ID = "a" * 32
@@ -1000,10 +1000,11 @@ async def test_temporary_metrics_purge_removes_index(settings, metrics_clock):
         assert db.execute("SELECT count(*) FROM metric_checkpoint_revisions").fetchone()[0] == 0
 
 
-async def test_temporary_metrics_reject_oversized_timestamp_group_atomically(
+async def test_temporary_metrics_accept_oversized_timestamp_group_and_report_overflow(
     settings, monkeypatch, metrics_clock,
 ):
     monkeypatch.setattr("sitrails.storage.MAX_TEMP_SOURCE_REVISIONS", 2)
+    monkeypatch.setattr("sitrails.storage.MAX_TEMP_GLOBAL_METRIC_REVISIONS", 2)
     Store(settings.home).save_preferences({"audit_trails_enabled": False})
     app = create_app(replace(settings, otel_enabled=True))
     request = metric_at(0)
@@ -1015,15 +1016,24 @@ async def test_temporary_metrics_reject_oversized_timestamp_group_atomically(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
         ) as client:
-            rejected = await client.post("/v1/metrics", json=request)
-            assert rejected.status_code == 503
-            assert "exceeds its replay window" in rejected.text
-            assert app.state.store.trails()["total"] == 0
-            assert (await client.post("/v1/metrics", json=metric_at(1))).is_success
-            assert (await client.post("/v1/metrics", json=metric_at(2))).is_success
+            assert (await client.post("/v1/metrics", json=request)).is_success
+            assert (await client.post("/v1/metrics", json=request)).is_success
+            trail_id = uuid5(NAMESPACE_URL, "sitrails:copilot-otel-metrics:copilot-chat")
+            assert app.state.store.trail(trail_id)["event_count"] == 3
             status = (await client.get("/api/status")).json()
+            assert status["otel"]["metrics"]["temporary_checkpoints"] == {
+                "count": 3, "limit": 2, "overflow": 1,
+            }
+            assert status["otel"]["metrics"]["rejected_batches"] == 0
+            assert (await client.post("/v1/metrics", json=metric_at(1))).is_success
+            assert app.state.store.trail(trail_id)["event_count"] == 4
+            assert (await client.post("/v1/metrics", json=metric_at(0))).status_code == 503
+            status = (await client.get("/api/status")).json()
+            assert status["otel"]["metrics"]["temporary_checkpoints"] == {
+                "count": 1, "limit": 2, "overflow": 0,
+            }
             assert status["otel"]["metrics"]["rejected_batches"] == 1
-            assert status["otel"]["metrics"]["received_points"] == 2
+            assert status["otel"]["metrics"]["received_points"] == 7
 
 
 async def test_temporary_metrics_evicts_complete_timestamp_ties(
@@ -1215,6 +1225,75 @@ async def test_agent_glass_groups_otlp_traces_by_vscode_window(settings):
     item_counts = sorted(len(session["items"]) for session in sessions)
     assert item_counts[1] > item_counts[0]
     assert all(session["title"] == "Inspect [REDACTED]" for session in sessions)
+
+
+@pytest.mark.asyncio
+async def test_agent_glass_retirement_preserves_trail_and_exposes_api_metadata(settings):
+    app = create_app(replace(settings, otel_enabled=True))
+    assert (await post_traces(app, json.dumps(trace_request()).encode())).is_success
+    store = app.state.store
+    trail_id = UUID(TRACE_ID)
+    evidence = store.export(trail_id)
+    glass = app.state.agent_glass
+    original_id = next(iter(glass.sessions))
+    before = glass.cursor
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    for index in range(256):
+        sdk_trail = uuid4()
+        event = Event(
+            trail_id=sdk_trail,
+            timestamp=timestamp,
+            source=Source(type="test", name="Copilot SDK session", instance=str(index)),
+            actor=Actor(type="model", name="synthetic"),
+            kind="assistant.turn_start",
+            subject="synthetic",
+            attributes={"sdk_request_id": "request", "turn_id": "turn"},
+        )
+        glass.sync_copilot(TrailImport(
+            trail_id=sdk_trail,
+            events=[(event, None)],
+            relationships=[],
+            status="active",
+            request_count=1,
+            model="synthetic",
+            started_at=timestamp,
+            last_activity=timestamp,
+        ))
+    assert original_id not in glass.sessions
+    assert store.export(trail_id) == evidence
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+    ) as client:
+        response = await client.get(f"/api/agent-glass?since={before}")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["retired_session_count"] == 1
+    assert result["retired_active_session_count"] == 0
+    assert result["preview_coverage_incomplete"] is True
+    assert len(result["retained_sessions"]) == 256
+    assert str(original_id) not in {
+        session["session_id"] for session in result["retained_sessions"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_glass_snapshot_limit_does_not_remove_otel_evidence(settings, monkeypatch):
+    monkeypatch.setattr("sitrails.agent_glass.MAX_SESSION_SNAPSHOT_SIGNATURES", 1)
+    app = create_app(replace(settings, otel_enabled=True))
+    assert (await post_traces(app, json.dumps(trace_request()).encode())).is_success
+    evidence = app.state.store.export(UUID(TRACE_ID))
+    assert "Visible answer" in json.dumps(evidence)
+    assert CANARY not in json.dumps(evidence)
+    session = app.state.agent_glass.snapshot()["sessions"][0]
+    assert session["snapshot_limit_reached"] is True
+    assert session["truncated"] is True
+    assert len(app.state.agent_glass.sessions[UUID(session["session_id"])].snapshot_signatures) == 1
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+    ) as client:
+        response = await client.get("/api/agent-glass")
+    assert response.json()["sessions"][0]["snapshot_limit_reached"] is True
+    assert app.state.store.export(UUID(TRACE_ID)) == evidence
 
 
 @pytest.mark.asyncio

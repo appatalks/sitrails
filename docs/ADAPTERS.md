@@ -206,12 +206,19 @@ SDK preview separately keeps up to 256 sanitized events within the body-size lim
 Content-free source cursors and up to 20,000 sanitized revision fingerprints per
 snapshot Trail prevent prior temporary history from being silently restored after
 restart. Exceeding that revision bound reports degraded capture. OTLP metrics use
-a separate bounded window of up to 20,000 recent fingerprints per service Trail,
-plus a persistent timestamp cutoff; existing pre-upgrade fingerprints remain in
-place. Retries within the window are deduplicated. Unknown points at or before the
-cutoff, timestamps more than five minutes ahead of the recorder clock, and batches
-too large for the window are explicitly rejected, so very late, future-dated, or
-heavily concentrated points can still create coverage gaps. Older versions do not
+a separate rolling target of 20,000 recent fingerprints per service Trail, plus
+a persistent timestamp cutoff; in-flight batches, timestamp ties, and bounded
+catch-up can temporarily exceed that target without rejecting fresh metrics.
+Existing pre-upgrade fingerprints remain in place. A one-million-entry budget
+across indexed metric fingerprints rotates old timestamped entries and advances
+the corresponding service cutoffs.
+Untimestamped legacy fingerprints and in-flight batches are not discarded;
+the budget can temporarily overflow while rotation catches up or protection
+requires it, which is shown in recording status. Other source checkpoints are
+not included in this budget. Retries within the window are deduplicated.
+Unknown points at or before the cutoff and timestamps more than
+five minutes ahead of the recorder clock are explicitly rejected, so very late
+or future-dated points can still create coverage gaps. Older versions do not
 understand the rolling checkpoint and can replay temporary metrics after downgrade.
 An older version's purge can leave the newer metric index without its checkpoint;
 the upgraded recorder rejects that inconsistent state rather than silently replaying.

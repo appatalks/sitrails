@@ -434,8 +434,22 @@ label or a stable short session identifier is shown instead of page-based
 
 The Agent Glass live buffer is bounded and exists only in memory. **Save JSONL**
 downloads one buffered session through the browser; no extra server-side log
-file is created automatically. Copilot session evidence is also imported into
-its durable Trail, subject to redaction and the capture-content setting.
+file is created automatically. The browser retains at most 64 live, 64
+completed, and 64 unavailable previews, with at most 20 turns and 256 KiB of
+serialized turn data per preview. Older content and oversized fields are
+truncated visibly. When the live-preview limit is reached, the oldest preview
+is retired and coverage is marked incomplete; a retired or unavailable preview
+is not proof that the underlying activity stopped. A server preview can track
+up to 1,024 distinct snapshot keys; after that, new keys are omitted and the
+preview is marked incomplete, though tracked keys can still update. Server
+previews also track at most 256 active requests each; exceeding that limit
+retires and replaces the preview without interrupting capture. SDK previews
+retain at most 256 tools and 256 KiB of serialized tool context, or less if the
+session byte limit is smaller; older context may be omitted and truncation is
+shown. These limits are not a process-wide memory cap. Saved Trail evidence
+remains subject to its separate capture and retention settings.
+Copilot session evidence is also imported into its durable Trail, subject to
+redaction and the capture-content setting.
 Durable Trail payloads omit reasoning by default. The separate Copilot
 reasoning setting opts into serialized native `thinking` parts and SDK
 `think`-tool text only; hidden internal reasoning is never inferred. External

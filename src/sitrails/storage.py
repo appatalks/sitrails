@@ -99,6 +99,9 @@ AUXILIARY_SECRET_RECEIPTS = frozenset({
     "sensitive_field", "reasoning_omitted", "expired_aws_signed_url",
 })
 MAX_TEMP_SOURCE_REVISIONS = 20000
+MAX_TEMP_GLOBAL_METRIC_REVISIONS = 1_000_000
+MAX_TEMP_GLOBAL_METRIC_ROTATIONS_PER_PASS = 10_000
+MAX_EXPIRED_METRICS_PER_PASS = 10000
 _temporary_import_context = local()
 
 
@@ -117,6 +120,7 @@ class MetricCheckpointDelta:
     legacy: tuple[str, ...]
     additions: tuple[tuple[str, str], ...]
     cutoff: str | None
+    protect_before: str
 
 
 def _experimental_secret_detection_enabled(db: sqlite3.Connection) -> bool:
@@ -778,6 +782,10 @@ class Store:
         return None
 
     def expire_evidence(self, anchor: datetime | None = None) -> dict[str, int]:
+        with self._temporary_policy_lock:
+            return self._expire_evidence_locked(anchor)
+
+    def _expire_evidence_locked(self, anchor: datetime | None) -> dict[str, int]:
         days = self.retention_days()
         counts = {"trails": 0, "events": 0, "objects": 0}
         temporary_counts = dict(counts)
@@ -786,21 +794,34 @@ class Store:
             temporary_counts = self._temporary.expire_evidence(anchor)
         if not days:
             return temporary_counts
-        cutoff = ((anchor or now()) - timedelta(days=days)).isoformat()
-        with self.connection() as db:
+        cutoff = ((anchor or now()).astimezone(UTC) - timedelta(days=days)).isoformat()
+        temporary = self._temporary
+        with temporary._budget_lock if temporary is not None else nullcontext(), \
+                self.connection() as db:
+            if temporary is not None:
+                db.execute("ATTACH DATABASE ? AS retention_temporary", (temporary._uri,))
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "CREATE TEMP TABLE expired_trails AS SELECT trail_id FROM trails "
                 "WHERE last_activity<? AND active_count=0 AND status!='active'", (cutoff,),
             )
             counts["trails"] = db.execute("SELECT count(*) FROM expired_trails").fetchone()[0]
-            if not counts["trails"]:
-                return temporary_counts
             db.execute(
                 "CREATE TEMP TABLE expired_events AS SELECT event_id,envelope FROM events "
                 "WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
             )
+            if not isinstance(self, TemporaryStore):
+                db.execute(
+                    "INSERT INTO expired_events SELECT event_id,envelope FROM events "
+                    "WHERE timestamp<? AND kind='metric.reported' "
+                    "AND json_extract(envelope,'$.source.type')='copilot_otel' "
+                    "AND trail_id NOT IN (SELECT trail_id FROM expired_trails) "
+                    "ORDER BY timestamp,seq LIMIT ?",
+                    (cutoff, MAX_EXPIRED_METRICS_PER_PASS),
+                )
             counts["events"] = db.execute("SELECT count(*) FROM expired_events").fetchone()[0]
+            if not counts["events"] and not counts["trails"]:
+                return temporary_counts
             objects = db.execute(
                 "SELECT DISTINCT json_extract(envelope,'$.payload_ref') digest "
                 "FROM expired_events WHERE json_extract(envelope,'$.payload_ref') IS NOT NULL"
@@ -821,6 +842,16 @@ class Store:
                 "(SELECT event_id FROM expired_events)"
             )
             self._expire_external_relationships(db)
+            if temporary is not None:
+                db.execute(
+                    "DELETE FROM retention_temporary.external_relationships "
+                    "WHERE (source_event_id IN (SELECT event_id FROM expired_events) "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_temporary.events "
+                    "WHERE event_id=external_relationships.source_event_id)) "
+                    "OR (target_event_id IN (SELECT event_id FROM expired_events) "
+                    "AND NOT EXISTS (SELECT 1 FROM retention_temporary.events "
+                    "WHERE event_id=external_relationships.target_event_id))"
+                )
             db.execute(
                 "DELETE FROM sdk_records WHERE trail_id IN (SELECT trail_id FROM expired_trails)"
             )
@@ -2116,13 +2147,16 @@ class Store:
         session_counts: tuple[int, int] | None = None,
         capture_time_retention: bool = False,
         temporary_metric_stream: bool = False,
+        temporary_metric_protect_after: datetime | None = None,
     ) -> int:
         if not self.audit_trails_enabled:
             with self._temporary_policy_lock:
                 temporary = self._temporary_for_capture()
                 self._sync_temporary_policy()
                 if temporary_metric_stream:
-                    return self._import_temporary_metrics(batch, temporary)
+                    return self._import_temporary_metrics(
+                        batch, temporary, temporary_metric_protect_after,
+                    )
                 if checkpoint is None and batch.events:
                     return self._import_temporary_revisions(
                         batch, temporary, incremental, session_counts,
@@ -2147,6 +2181,29 @@ class Store:
                     if checkpoint is not None:
                         self._checkpoint(db, checkpoint)
                     return 0
+        if days and not isinstance(self, TemporaryStore):
+            cutoff = now() - timedelta(days=days)
+            omitted_ids = {
+                event.event_id for event, _ in batch.events
+                if event.kind == "metric.reported" and event.source.type == "copilot_otel"
+                and event.timestamp < cutoff
+            }
+            if omitted_ids:
+                if sdk_links is not None:
+                    sdk_links = {
+                        key: value if value not in omitted_ids else None
+                        for key, value in sdk_links.items()
+                    }
+                batch = replace(
+                    batch,
+                    events=[(event, payload) for event, payload in batch.events
+                            if event.event_id not in omitted_ids],
+                    relationships=[
+                        edge for edge in batch.relationships
+                        if edge.source_event_id not in omitted_ids
+                        and edge.target_event_id not in omitted_ids
+                    ],
+                )
         if not self.audit_trails_enabled or (
             self.audit_resume_after is not None and not capture_time_retention
         ):
@@ -2480,7 +2537,10 @@ class Store:
                     )
             return inserted
 
-    def _import_temporary_metrics(self, batch: TrailImport, temporary: TemporaryStore) -> int:
+    def _import_temporary_metrics(
+        self, batch: TrailImport, temporary: TemporaryStore,
+        protect_after: datetime | None,
+    ) -> int:
         from sitrails.capture import CaptureFormatError
 
         if not batch.events or batch.relationships or any(
@@ -2489,6 +2549,13 @@ class Store:
             for event, payload in batch.events
         ):
             raise CaptureFormatError("Invalid temporary metric stream")
+        if protect_after is None:
+            protect_after = min(event.timestamp for event, _ in batch.events)
+        if protect_after.utcoffset() is None or any(
+            event.timestamp < protect_after for event, _ in batch.events
+        ):
+            raise CaptureFormatError("Invalid temporary metric batch protection")
+        protect_before = protect_after.astimezone(UTC).isoformat(timespec="microseconds")
         suffix = hashlib.sha256(str(batch.trail_id).encode()).hexdigest()
         source = "temporary-metric-revisions:" + suffix
         with temporary._budget_lock:
@@ -2539,7 +2606,9 @@ class Store:
                 legacy_edges = legacy.get("relationship_ids", [])
                 if not isinstance(legacy_events, list) or not all(
                     isinstance(item, str) and DIGEST.fullmatch(item) for item in legacy_events
-                ) or not isinstance(legacy_edges, list) or legacy_edges:
+                ) or len(legacy_events) > MAX_TEMP_SOURCE_REVISIONS or (
+                    not isinstance(legacy_edges, list) or legacy_edges
+                ):
                     raise CaptureFormatError("Invalid legacy temporary metric checkpoint")
                 legacy_seen = {item for item in legacy_events if isinstance(item, str)}
             keyed = {
@@ -2565,18 +2634,17 @@ class Store:
                     "SELECT count(*) FROM metric_checkpoint_revisions "
                     "WHERE source=? AND timestamp IS NOT NULL", (source,),
                 ).fetchone()[0]
-                if count > MAX_TEMP_SOURCE_REVISIONS:
-                    raise CaptureFormatError("Invalid temporary metric checkpoint")
-                rolling_ages: list[str] | None = None
+                legacy_overlap: set[str] = set()
                 if legacy_seen:
-                    rolling_ages = [
-                        row["timestamp"] for row in db.execute(
-                            "SELECT revision,timestamp FROM metric_checkpoint_revisions "
-                            "WHERE source=? AND timestamp IS NOT NULL ORDER BY timestamp,revision",
-                            (source,),
-                        ) if row["revision"] not in legacy_seen
-                    ]
-                    count = len(rolling_ages)
+                    legacy_ids = sorted(legacy_seen)
+                    for offset in range(0, len(legacy_ids), 500):
+                        part = legacy_ids[offset:offset + 500]
+                        legacy_overlap.update(row[0] for row in db.execute(
+                            "SELECT revision FROM metric_checkpoint_revisions "
+                            "WHERE source=? AND timestamp IS NOT NULL AND revision IN ("
+                            + ",".join("?" for _ in part) + ")", (source, *part),
+                        ))
+                    count -= len(legacy_overlap)
                 incoming = [
                     (event, payload, revision) for revision, (event, payload) in keyed.items()
                     if revision not in legacy_seen
@@ -2599,18 +2667,17 @@ class Store:
                 ]
                 excess = count + len(additions) - MAX_TEMP_SOURCE_REVISIONS
                 if excess > 0:
-                    oldest = rolling_ages[:excess] if rolling_ages is not None else [
-                        row[0] for row in db.execute(
-                            "SELECT timestamp FROM metric_checkpoint_revisions "
-                            "WHERE source=? AND timestamp IS NOT NULL "
-                            "ORDER BY timestamp,revision LIMIT ?", (source, excess),
-                        )
-                    ]
-                    cutoff_text = sorted(oldest + [timestamp for _, timestamp in additions])[
-                        excess - 1
-                    ]
-                    if any(timestamp <= cutoff_text for _, timestamp in additions):
-                        raise CaptureFormatError("Temporary metric batch exceeds its replay window")
+                    limit = min(excess, MAX_TEMP_GLOBAL_METRIC_ROTATIONS_PER_PASS)
+                    oldest = [
+                        row["timestamp"] for row in db.execute(
+                            "SELECT revision,timestamp FROM metric_checkpoint_revisions "
+                            "WHERE source=? AND timestamp IS NOT NULL AND timestamp<? "
+                            "ORDER BY timestamp,revision LIMIT ?",
+                            (source, protect_before, limit + len(legacy_overlap)),
+                        ) if row["revision"] not in legacy_overlap
+                    ][:limit]
+                    if oldest:
+                        cutoff_text = oldest[-1]
             if not retained:
                 return 0
             checkpoint_value: dict[str, JsonValue] = {
@@ -2622,6 +2689,7 @@ class Store:
             )
             delta = MetricCheckpointDelta(
                 source, tuple(sorted(legacy_seen)), tuple(additions), cutoff_text,
+                protect_before,
             )
             return temporary.import_session(
                 filtered, checkpoint=(source, checkpoint_value), metric_delta=delta,
@@ -3195,6 +3263,20 @@ class Store:
             with self._temporary_policy_lock:
                 self._temporary_policy_dirty = True
 
+    def metric_checkpoint_status(self) -> dict[str, JsonValue]:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT revision_count FROM metric_checkpoint_usage WHERE singleton=1"
+            ).fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("Temporary metric checkpoint usage is missing")
+        count = int(row[0])
+        return {
+            "count": count,
+            "limit": MAX_TEMP_GLOBAL_METRIC_REVISIONS,
+            "overflow": max(0, count - MAX_TEMP_GLOBAL_METRIC_REVISIONS),
+        }
+
     def temporary_retention_status(self) -> dict[str, JsonValue]:
         with self._temporary_policy_lock:
             temporary = self._temporary
@@ -3647,6 +3729,67 @@ class TemporaryStore(Store):
         )
 
     @staticmethod
+    def _rotate_global_metric_checkpoints(db: sqlite3.Connection, protect_before: str) -> None:
+        from sitrails.capture import CaptureFormatError
+
+        row = db.execute(
+            "SELECT revision_count FROM durable_checkpoint.metric_checkpoint_usage "
+            "WHERE singleton=1"
+        ).fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("Temporary metric checkpoint usage is missing")
+        excess = int(row[0]) - MAX_TEMP_GLOBAL_METRIC_REVISIONS
+        if excess <= 0:
+            return
+        candidates: dict[str, str] = {}
+        for source, timestamp in db.execute(
+            "SELECT source,timestamp FROM durable_checkpoint.metric_checkpoint_revisions "
+            "WHERE timestamp IS NOT NULL AND timestamp<? ORDER BY timestamp,source,revision "
+            "LIMIT ?",
+            (protect_before, min(excess, MAX_TEMP_GLOBAL_METRIC_ROTATIONS_PER_PASS)),
+        ):
+            candidates[source] = timestamp
+        for source, timestamp in candidates.items():
+            saved = db.execute(
+                "SELECT checkpoint FROM durable_checkpoint.source_cursors WHERE source=?",
+                (source,),
+            ).fetchone()
+            if saved is None:
+                raise CaptureFormatError("Temporary metric checkpoint state is missing")
+            try:
+                checkpoint = parse_json(saved[0])
+                if not isinstance(checkpoint, dict) or set(checkpoint) != {
+                    "cutoff", "legacy_digest",
+                }:
+                    raise ValueError
+                digest = checkpoint["legacy_digest"]
+                if digest is not None and not (
+                    isinstance(digest, str) and DIGEST.fullmatch(digest)
+                ):
+                    raise ValueError
+                boundary = datetime.fromisoformat(timestamp)
+                if boundary.utcoffset() is None or (
+                    boundary.astimezone(UTC).isoformat(timespec="microseconds") != timestamp
+                ):
+                    raise ValueError
+                previous = checkpoint["cutoff"]
+                if previous is not None:
+                    if not isinstance(previous, str):
+                        raise ValueError
+                    prior = datetime.fromisoformat(previous)
+                    if prior.utcoffset() is None or prior >= boundary:
+                        raise ValueError
+                checkpoint["cutoff"] = timestamp
+            except (ValueError, OverflowError) as exc:
+                raise CaptureFormatError("Invalid temporary metric checkpoint") from exc
+            db.execute(
+                "DELETE FROM durable_checkpoint.metric_checkpoint_revisions "
+                "WHERE source=? AND timestamp IS NOT NULL AND timestamp<=?",
+                (source, timestamp),
+            )
+            TemporaryStore._write_durable_checkpoint(db, (source, checkpoint))
+
+    @staticmethod
     def _checkpoint(
         db: sqlite3.Connection, checkpoint: tuple[str, dict[str, JsonValue]],
     ) -> None:
@@ -3681,6 +3824,8 @@ class TemporaryStore(Store):
             )
         if attached:
             TemporaryStore._write_durable_checkpoint(db, checkpoint)
+            if isinstance(delta, MetricCheckpointDelta):
+                TemporaryStore._rotate_global_metric_checkpoints(db, delta.protect_before)
         else:
             Store._checkpoint(db, checkpoint)
 
@@ -3762,6 +3907,7 @@ class TemporaryStore(Store):
         session_counts: tuple[int, int] | None = None,
         capture_time_retention: bool = False,
         temporary_metric_stream: bool = False,
+        temporary_metric_protect_after: datetime | None = None,
         external_relationships: list[Relationship] | None = None,
         metric_delta: MetricCheckpointDelta | None = None,
     ) -> int:

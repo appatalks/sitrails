@@ -1,12 +1,34 @@
 export function createAgentGlass({api, node}) {
   const PAGE_SIZE = 6;
+  const COMPLETED_LIMIT = 64;
+  const ACTIVE_LIMIT = 64;
+  const UNAVAILABLE_LIMIT = 64;
+  const TURN_LIMIT = 20;
+  const TRANSCRIPT_BYTE_LIMIT = 256 * 1024;
+  const FIELD_LIMIT = 8192;
+  const TOOL_LIMIT = 16384;
+  const SYNC_INTERVAL = 10000;
   const sessions = new Map();
   const scrollStates = new Map();
+  const encoder = new TextEncoder();
   let cursor = 0;
   let page = 0;
   let timer = null;
   let running = false;
   let generation = 0;
+  let lastSync = 0;
+  let needsSync = true;
+  let clearError = false;
+  let browserRetired = false;
+  const coverage = node("p");
+  coverage.id = "glass-coverage";
+  coverage.setAttribute("role", "status");
+  coverage.hidden = true;
+  document.getElementById("glass-policy").after(coverage);
+
+  function isLive(session) {
+    return !session.detached && (session.status === "active" || session.active_requests > 0);
+  }
 
   function text(value) {
     if (typeof value === "string") return value;
@@ -21,7 +43,7 @@ export function createAgentGlass({api, node}) {
   }
 
   function transcript() {
-    return {turns: []};
+    return {turns: [], truncated: false};
   }
 
   function turn() {
@@ -72,6 +94,7 @@ export function createAgentGlass({api, node}) {
   }
 
   function consumeItems(target, items) {
+    if (!items.length) return;
     for (const item of items) {
       const payload = item.payload;
       if (item.kind === "request" && payload && typeof payload === "object") {
@@ -105,18 +128,95 @@ export function createAgentGlass({api, node}) {
       } else if (item.kind === "copilot_snapshot" && payload && typeof payload === "object") {
         if (typeof payload.request_id !== "string") continue;
         const snapshot = turn();
-        snapshot.request_id = payload.request_id;
+        snapshot.request_id = payload.request_id.length <= 512 ? payload.request_id : null;
+        if (snapshot.request_id === null) target.truncated = true;
         snapshot.input = typeof payload.input === "string" ? [payload.input] : [];
         snapshot.response = text(payload.response);
         snapshot.reasoning = text(payload.reasoning);
         snapshot.tools = Array.isArray(payload.tools) ? payload.tools : [];
         if (typeof payload.error === "string") snapshot.errors.push(payload.error);
         if (Array.isArray(payload.errors)) snapshot.errors.push(...payload.errors.map(text).filter(Boolean));
-        const index = target.turns.findIndex((item) => item.request_id === payload.request_id);
+        const index = snapshot.request_id === null ? -1 :
+          target.turns.findIndex((item) => item.request_id === snapshot.request_id);
         if (index === -1) target.turns.push(snapshot);
         else target.turns[index] = snapshot;
       }
+      if (target.turns.length > TURN_LIMIT) {
+        target.turns.splice(0, target.turns.length - TURN_LIMIT);
+        target.truncated = true;
+      }
+      for (let index = 0; index < target.turns.length; index += 1) {
+        const active = target.turns[index];
+        for (const key of ["context", "input", "descriptions", "reasoning", "response", "errors", "tools"]) {
+          active[key] = bounded(
+            active[key], {remaining: key === "tools" ? TOOL_LIMIT : FIELD_LIMIT}, target, 0,
+            key === "response" || key === "reasoning",
+          );
+        }
+      }
     }
+    boundTranscriptBytes(target);
+  }
+
+  function boundTranscriptBytes(target) {
+    const size = (value) => encoder.encode(JSON.stringify(value)).byteLength;
+    const sizes = target.turns.map(size);
+    let bytes = 2 + Math.max(0, sizes.length - 1) + sizes.reduce((total, item) => total + item, 0);
+    while (bytes > TRANSCRIPT_BYTE_LIMIT && target.turns.length > 1) {
+      target.turns.shift();
+      bytes -= sizes.shift() + 1;
+      target.truncated = true;
+    }
+    let fieldLimit = FIELD_LIMIT;
+    let toolLimit = TOOL_LIMIT;
+    while (bytes > TRANSCRIPT_BYTE_LIMIT && target.turns.length) {
+      target.truncated = true;
+      if (fieldLimit === 0 && toolLimit === 0) {
+        target.turns.length = 0;
+        break;
+      }
+      fieldLimit = Math.floor(fieldLimit / 2);
+      toolLimit = Math.floor(toolLimit / 2);
+      const active = target.turns[0];
+      for (const key of ["context", "input", "descriptions", "reasoning", "response", "errors", "tools"]) {
+        active[key] = bounded(
+          active[key], {remaining: key === "tools" ? toolLimit : fieldLimit}, target, 0,
+          key === "response" || key === "reasoning",
+        );
+      }
+      bytes = size(target.turns);
+    }
+  }
+
+  function bounded(value, budget, target, depth = 0, tail = false) {
+    if (typeof value === "string") {
+      const length = Math.max(0, budget.remaining);
+      if (value.length > length) target.truncated = true;
+      budget.remaining -= Math.min(value.length, length);
+      return tail && length ? value.slice(-length) : value.slice(0, length);
+    }
+    if (value === null || typeof value !== "object") return value;
+    if (depth >= 6) {
+      target.truncated = true;
+      return Array.isArray(value) ? [] : {};
+    }
+    const entries = Object.entries(value);
+    const result = Array.isArray(value) ? [] : Object.create(null);
+    for (const [key, child] of entries.slice(0, 100)) {
+      if (budget.remaining <= 0 || key.length > 512) {
+        target.truncated = true;
+        break;
+      }
+      budget.remaining -= key.length + 1;
+      if (budget.remaining < 0) {
+        target.truncated = true;
+        break;
+      }
+      if (Array.isArray(result)) result.push(bounded(child, budget, target, depth + 1));
+      else result[key] = bounded(child, budget, target, depth + 1);
+    }
+    if (entries.length > 100) target.truncated = true;
+    return result;
   }
 
   function save(session) {
@@ -179,7 +279,7 @@ export function createAgentGlass({api, node}) {
   function renderTranscript(session) {
     const live = node("div", undefined, "glass-stream");
     const output = session.transcript;
-    output.turns.slice(-20).forEach((languageTurn) => {
+    output.turns.forEach((languageTurn) => {
       const turnElement = node("div", undefined, "glass-turn");
       if (languageTurn.context.length) turnElement.append(section("context", languageTurn.context.join("\n\n"), "glass-context"));
       if (languageTurn.input.length) turnElement.append(section("input", languageTurn.input.join("\n\n"), "glass-input"));
@@ -198,6 +298,7 @@ export function createAgentGlass({api, node}) {
 
   function rememberScrollPositions() {
     document.querySelectorAll(".glass-pane[data-session-id]").forEach((pane) => {
+      if (!sessions.has(pane.dataset.sessionId)) return;
       const stream = pane.querySelector(".glass-stream");
       if (!stream) return;
       const previous = scrollStates.get(pane.dataset.sessionId);
@@ -214,7 +315,6 @@ export function createAgentGlass({api, node}) {
     const pagination = document.getElementById("glass-pagination");
     const previous = document.getElementById("glass-previous");
     const next = document.getElementById("glass-next");
-    const isLive = (session) => session.status === "active" || session.active_requests > 0;
     const ordered = [...sessions.values()];
     const pageCount = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
     page = Math.min(page, pageCount - 1);
@@ -228,7 +328,7 @@ export function createAgentGlass({api, node}) {
     grid.replaceChildren();
     visible.forEach((session) => {
       const pane = node("section", undefined, "glass-pane");
-      pane.dataset.status = session.status;
+      pane.dataset.status = session.detached ? "unavailable" : session.status;
       pane.dataset.sessionId = session.session_id;
       const header = node("header");
       const identity = node("div", undefined, "glass-identity");
@@ -249,17 +349,35 @@ export function createAgentGlass({api, node}) {
       const saveButton = node("button", "save log", "glass-save");
       saveButton.type = "button";
       saveButton.setAttribute("aria-label", "Save JSONL");
+      saveButton.disabled = session.detached;
+      if (session.detached) saveButton.title = "Session no longer available on the server";
       saveButton.addEventListener("click", () => save(session));
       controls.append(followButton, saveButton);
       header.append(identity, controls);
       const stream = renderTranscript(session);
       pane.append(header);
+      if (session.detached || session.snapshot_limit_reached === true ||
+          session.transcript.truncated || session.viewer_truncated || session.truncated) {
+        const notices = node("div", undefined, "glass-waiting");
+        notices.style.padding = "0 10px";
+        if (session.detached) {
+          notices.append(node("p", "> Server no longer reports this previously live stream; retained until cleared."));
+        }
+        if (session.snapshot_limit_reached === true) {
+          notices.append(node("p", "> Snapshot tracking limit reached. New snapshot keys are omitted; tracked keys can still update."));
+        }
+        if (session.transcript.truncated || session.viewer_truncated || session.truncated) {
+          notices.append(node("p", "> Preview truncated or incomplete; save log is limited to the server's retained session."));
+        }
+        pane.append(notices);
+      }
       pane.append(stream);
       grid.append(pane);
       const scrollState = scrollStates.get(session.session_id) || {top: 0, follow: true};
       followButton.hidden = scrollState.follow;
       stream.scrollTop = scrollState.follow ? stream.scrollHeight : scrollState.top;
       stream.addEventListener("scroll", () => {
+        if (!stream.isConnected || !sessions.has(session.session_id)) return;
         scrollState.top = stream.scrollTop;
         scrollState.follow = stream.scrollHeight - stream.clientHeight - stream.scrollTop < 32;
         followButton.hidden = scrollState.follow;
@@ -277,30 +395,143 @@ export function createAgentGlass({api, node}) {
       `${ordered.filter(isLive).length} live · ${ordered.length} streams`;
   }
 
+  function removeSession(id) {
+    sessions.delete(id);
+    scrollStates.delete(id);
+  }
+
+  function trimCompleted() {
+    let excess = [...sessions.values()].filter((session) => !isLive(session) && !session.detached).length - COMPLETED_LIMIT;
+    for (const session of sessions.values()) {
+      if (excess <= 0) break;
+      if (!isLive(session) && !session.detached) {
+        removeSession(session.session_id);
+        excess -= 1;
+      }
+    }
+  }
+
+  function trimUnavailable() {
+    let excess = [...sessions.values()].filter((session) => session.detached).length - UNAVAILABLE_LIMIT;
+    for (const session of sessions.values()) {
+      if (excess <= 0) break;
+      if (session.detached) {
+        removeSession(session.session_id);
+        browserRetired = true;
+        excess -= 1;
+      }
+    }
+  }
+
+  function applySnapshot(result, full) {
+    let changed = full || result.sessions.length > 0;
+    const previousCursor = result.cursor < cursor ? 0 : cursor;
+    const allowed = full
+      ? new Set(result.sessions.filter((session) => !isLive(session)).slice(-COMPLETED_LIMIT).map((session) => session.session_id))
+      : null;
+    const active = full ? result.sessions.filter(isLive) : [];
+    const allowedActive = full ? new Set(active.slice(-ACTIVE_LIMIT).map((session) => session.session_id)) : null;
+    if (full && active.length > ACTIVE_LIMIT) browserRetired = true;
+    if (full) {
+      const present = new Map(result.sessions.map((session) => [session.session_id, session]));
+      for (const session of sessions.values()) {
+        const update = present.get(session.session_id);
+        if (!update) {
+          if (isLive(session) || session.detached) session.detached = true;
+          else removeSession(session.session_id);
+        } else if (isLive(update) && !allowedActive.has(session.session_id)) {
+          removeSession(session.session_id);
+          browserRetired = true;
+        } else if (!isLive(update) && !allowed.has(session.session_id)) {
+          removeSession(session.session_id);
+        }
+      }
+    } else if (Array.isArray(result.retained_sessions)) {
+      const present = new Set(result.retained_sessions.map((session) => session.session_id));
+      for (const session of sessions.values()) {
+        if (!present.has(session.session_id)) {
+          if (isLive(session)) {
+            session.detached = true;
+            changed = true;
+          } else if (!session.detached) {
+            removeSession(session.session_id);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const update of result.sessions) {
+      if (full && !isLive(update) && !allowed.has(update.session_id)) continue;
+      if (full && isLive(update) && !allowedActive.has(update.session_id)) continue;
+      let current = sessions.get(update.session_id);
+      const replaced = current?.preview_id && update.preview_id && current.preview_id !== update.preview_id;
+      if (replaced) {
+        removeSession(update.session_id);
+        browserRetired = true;
+        current = undefined;
+      }
+      const liveTranscript = current?.transcript || transcript();
+      const items = current ? update.items.filter((item) => item.seq > previousCursor) : update.items;
+      consumeItems(liveTranscript, items);
+      const {items: _items, ...metadata} = update;
+      sessions.set(update.session_id, {
+        ...current,
+        ...metadata,
+        detached: false,
+        transcript: liveTranscript,
+        viewer_truncated: update.viewer_truncated || current?.viewer_truncated || result.cursor < cursor ||
+          replaced || (!current && !full && cursor > 0),
+      });
+    }
+    cursor = result.cursor;
+    trimCompleted();
+    trimUnavailable();
+    return changed;
+  }
+
+  function updateCoverage(result) {
+    const messages = [];
+    if (browserRetired) {
+      messages.push("Browser retired or replaced previews; live preview coverage is incomplete.");
+    }
+    if (result.preview_coverage_incomplete || result.retired_session_count > 0) {
+      const total = result.retired_session_count;
+      const active = result.retired_active_session_count;
+      messages.push(`Server preview coverage is incomplete${Number.isInteger(total) ? `: ${total} retired${Number.isInteger(active) ? `, including ${active} active` : ""}` : ""}.`);
+    }
+    coverage.textContent = messages.join(" ");
+    coverage.hidden = messages.length === 0;
+  }
+
   async function poll() {
     if (!running) return;
     const currentGeneration = generation;
     try {
-      const result = await api(`/api/agent-glass?since=${cursor}`);
+      const full = needsSync || Date.now() - lastSync >= SYNC_INTERVAL;
+      let result = await api(`/api/agent-glass?since=${full ? 0 : cursor}`);
       if (currentGeneration !== generation) return;
-      cursor = result.cursor;
-      for (const update of result.sessions) {
-        const current = sessions.get(update.session_id);
-        const liveTranscript = current?.transcript || transcript();
-        consumeItems(liveTranscript, update.items);
-        sessions.set(update.session_id, {
-          ...current,
-          ...update,
-          items: [...(current?.items || []), ...update.items].slice(-300),
-          transcript: liveTranscript,
-          viewer_truncated: update.viewer_truncated || current?.viewer_truncated || (current?.items || []).length + update.items.length > 300,
-        });
+      let authoritative = full;
+      const liveCount = [...sessions.values()].filter(isLive).length;
+      const additions = result.sessions.filter((update) => isLive(update) && !isLive(sessions.get(update.session_id) || {})).length;
+      // Incremental updates alone cannot distinguish an old retired stream from a new one.
+      if (!full && (result.cursor < cursor || liveCount + additions > ACTIVE_LIMIT)) {
+        result = await api("/api/agent-glass?since=0");
+        if (currentGeneration !== generation) return;
+        authoritative = true;
+      }
+      const changed = applySnapshot(result, authoritative);
+      updateCoverage(result);
+      if (authoritative) {
+        lastSync = Date.now();
+        needsSync = false;
       }
       document.getElementById("glass-policy").textContent = result.capture_content
         ? `Sanitized proxy streams and persisted Copilot updates are visible. Reported reasoning capture is ${result.capture_copilot_reasoning ? "enabled for supported native, SDK, and explicitly typed OpenTelemetry parts" : "off"}; OpenTelemetry labels do not prove editor visibility, and hidden internal reasoning is never inferred.`
         : "Metadata-only mode is active. Enable payload capture in Settings to view live content.";
-      if (result.sessions.length) render();
-      document.getElementById("glass-error").hidden = true;
+      document.getElementById("glass-policy").textContent +=
+        ` Browser preview retains up to ${COMPLETED_LIMIT} completed, ${ACTIVE_LIMIT} live and ${UNAVAILABLE_LIMIT} unavailable streams, with up to ${TURN_LIMIT} turns and 256 KiB of serialized UTF-8 turn data per preview. Oldest live previews are retired when full; counts describe previews, not total activity. Fields are limited to ${FIELD_LIMIT} code units and tools to ${TOOL_LIMIT}; long output and reasoning show their latest text. Server snapshots and logs may also be truncated; server restarts can leave previews incomplete or duplicated. Trail records are separate.`;
+      if (changed) render();
+      if (!clearError) document.getElementById("glass-error").hidden = true;
     } catch (error) {
       if (currentGeneration !== generation) return;
       document.getElementById("glass-error").textContent = error.message;
@@ -310,8 +541,9 @@ export function createAgentGlass({api, node}) {
   }
 
   function start() {
-    if (running) return;
+    if (running || document.getElementById("glass-clear").disabled) return;
     running = true;
+    needsSync = true;
     poll();
   }
 
@@ -326,16 +558,30 @@ export function createAgentGlass({api, node}) {
     const button = document.getElementById("glass-clear");
     button.disabled = true;
     stop();
+    let cleared = false;
     try {
       const result = await api("/api/agent-glass/clear-completed", {method: "POST"});
+      cleared = true;
       for (const id of result.cleared) {
-        sessions.delete(id);
-        scrollStates.delete(id);
+        removeSession(id);
+      }
+      for (const session of sessions.values()) {
+        if (session.detached) removeSession(session.session_id);
       }
       render();
+      const snapshot = await api("/api/agent-glass?since=0");
+      applySnapshot(snapshot, true);
+      updateCoverage(snapshot);
+      lastSync = Date.now();
+      needsSync = false;
+      render();
+      clearError = false;
       document.getElementById("glass-error").hidden = true;
     } catch (error) {
-      document.getElementById("glass-error").textContent = `Could not clear completed streams: ${error.message}`;
+      clearError = true;
+      document.getElementById("glass-error").textContent = cleared
+        ? `Completed streams were cleared, but synchronization failed: ${error.message}`
+        : `Could not clear completed streams: ${error.message}`;
       document.getElementById("glass-error").hidden = false;
     } finally {
       button.disabled = false;

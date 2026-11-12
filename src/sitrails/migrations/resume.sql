@@ -11,6 +11,23 @@ CREATE TABLE IF NOT EXISTS metric_checkpoint_revisions (
 CREATE INDEX IF NOT EXISTS metric_checkpoint_age ON metric_checkpoint_revisions(
     source, timestamp, revision
 );
+CREATE INDEX IF NOT EXISTS metric_checkpoint_global_age ON metric_checkpoint_revisions(
+    timestamp, source, revision
+) WHERE timestamp IS NOT NULL;
+CREATE TABLE IF NOT EXISTS metric_checkpoint_usage (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    revision_count INTEGER NOT NULL CHECK(revision_count>=0)
+);
+INSERT OR IGNORE INTO metric_checkpoint_usage(singleton, revision_count)
+SELECT 1, count(*) FROM metric_checkpoint_revisions;
+CREATE TRIGGER IF NOT EXISTS metric_checkpoint_count_insert
+AFTER INSERT ON metric_checkpoint_revisions BEGIN
+    UPDATE metric_checkpoint_usage SET revision_count=revision_count+1 WHERE singleton=1;
+END;
+CREATE TRIGGER IF NOT EXISTS metric_checkpoint_count_delete
+AFTER DELETE ON metric_checkpoint_revisions BEGIN
+    UPDATE metric_checkpoint_usage SET revision_count=revision_count-1 WHERE singleton=1;
+END;
 CREATE TABLE IF NOT EXISTS sdk_records (
     trail_id TEXT NOT NULL REFERENCES trails(trail_id),
     record_id TEXT NOT NULL,
@@ -45,3 +62,6 @@ CREATE TABLE IF NOT EXISTS receipt_baselines (
 CREATE INDEX IF NOT EXISTS events_sdk_user_seq ON events(seq)
 WHERE kind='user.message'
 AND json_extract(envelope,'$.source.type')='copilot_session';
+CREATE INDEX IF NOT EXISTS events_otel_metric_expiry ON events(timestamp,seq)
+WHERE kind='metric.reported'
+AND json_extract(envelope,'$.source.type')='copilot_otel';
