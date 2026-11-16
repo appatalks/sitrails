@@ -271,6 +271,47 @@ def test_purge_frees_evidence_preserves_preferences_and_sets_fresh_epoch(setting
     assert reopened.import_session(batch) == 1
 
 
+def test_purge_preflight_avoids_repeated_path_metadata_reads(settings, monkeypatch):
+    from pathlib import Path
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic payload"})
+    temporary = store.objects.path / ".write-synthetic"
+    temporary.write_bytes(b"temporary")
+    expected_bytes = sum(path.stat().st_size for path in store.objects.path.iterdir())
+    original_stat = Path.stat
+    metadata_reads = []
+
+    def counted_stat(path, *args, **kwargs):
+        if path.parent == store.objects.path:
+            metadata_reads.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counted_stat)
+    result = store.purge_evidence()
+    assert result["objects"] == 2
+    assert result["object_bytes"] == expected_bytes
+    assert len(metadata_reads) <= result["objects"]
+    assert not list(store.objects.path.iterdir())
+
+
+@pytest.mark.parametrize("entry_type", ["symlink", "directory"])
+def test_purge_preflight_rejects_nonregular_object_entries(settings, entry_type):
+    store = Store(settings.home)
+    event = store.append(evidence(), {"content": "synthetic retained payload"})
+    payload = next(store.objects.path.iterdir())
+    unexpected = store.objects.path / ".write-synthetic"
+    if entry_type == "symlink":
+        unexpected.symlink_to(payload)
+    else:
+        unexpected.mkdir()
+    with pytest.raises(OSError, match="Unexpected object-store entry"):
+        store.purge_evidence()
+    assert store.trail(event.trail_id) is not None
+    assert payload.is_file()
+    assert Store(settings.home).capture_after is None
+
+
 def test_purge_reports_warning_when_checkpoint_is_busy(settings, monkeypatch):
     store = Store(settings.home)
     store.append(evidence(), {"content": "synthetic checkpoint evidence"})

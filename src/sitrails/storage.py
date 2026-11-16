@@ -956,14 +956,17 @@ class Store:
             if operation_id is None and self.pending_purge() is not None:
                 raise ValueError("A previously accepted purge must be resumed first")
             objects = []
-            for path in self.objects.path.iterdir():
-                if path.is_symlink() or not path.is_file() or not (
-                    DIGEST.fullmatch(path.name) or path.name.startswith(".write-")
-                ):
-                    raise OSError("Unexpected object-store entry; purge cannot proceed")
-                objects.append(path)
+            removed_bytes = 0
+            with os.scandir(self.objects.path) as entries:
+                for entry in entries:
+                    if not (DIGEST.fullmatch(entry.name) or entry.name.startswith(".write-")):
+                        raise OSError("Unexpected object-store entry; purge cannot proceed")
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise OSError("Unexpected object-store entry; purge cannot proceed")
+                    objects.append(self.objects.path / entry.name)
+                    removed_bytes += info.st_size
             epoch = now()
-            removed_bytes = sum(path.stat().st_size for path in objects)
             if operation and operation.get("status") == "incomplete":
                 epoch_value = operation.get("epoch")
                 if not isinstance(epoch_value, str):
