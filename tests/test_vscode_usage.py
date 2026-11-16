@@ -510,6 +510,8 @@ async def test_usage_metadata_is_opt_in_and_independent_from_payload_capture(
 async def test_numeric_usage_keeps_working_when_sdk_archive_exceeds_read_cap(
     settings, tmp_path, monkeypatch
 ):
+    from network import wait_for_catch_up
+
     from sitrails.copilot import MAX_SESSION_BYTES
 
     root = tmp_path / "agentSessionData"
@@ -535,6 +537,7 @@ async def test_numeric_usage_keeps_working_when_sdk_archive_exceeds_read_cap(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
+            await wait_for_catch_up(client)
             status = (await client.get("/api/status")).json()
             assert status["copilot"]["status"] == "degraded"
             assert "2 MiB record limit" in status["copilot"]["errors"][0]

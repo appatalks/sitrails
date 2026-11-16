@@ -162,6 +162,8 @@ def test_shared_checkpoint_connection_failure_is_masked_and_recovers(
 async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(
     settings, discovery_home, monkeypatch
 ):
+    from network import wait_for_catch_up
+
     monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
     directory = discovery_home / ".config/Code/User/workspaceStorage/workspace/chatSessions"
     directory.mkdir(parents=True)
@@ -175,6 +177,7 @@ async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
+            await wait_for_catch_up(client)
             status = (await client.get("/api/status")).json()
             assert status["recording"] is True
             assert status["degraded"] is False
@@ -278,6 +281,8 @@ def test_discovery_errors_do_not_block_healthy_roots(settings, discovery_home, m
 
 
 async def test_automatic_passive_api_with_no_source_selection(settings, discovery_home):
+    from network import wait_for_catch_up
+
     source = sdk_directory(discovery_home, "auto-session")
 
     def upstream(request):
@@ -296,6 +301,7 @@ async def test_automatic_passive_api_with_no_source_selection(settings, discover
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
+            await wait_for_catch_up(client)
             status = (await client.get("/api/status")).json()
             assert not status["proxy_enabled"] and status["copilot"]["mode"] == "automatic"
             assert status["copilot"]["status"] == "watching"

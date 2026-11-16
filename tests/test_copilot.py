@@ -684,6 +684,8 @@ def test_migration_from_schema_one_preserves_evidence(settings):
 
 
 async def test_passive_api_initial_scan_without_upstream(settings, sdk_source):
+    from network import wait_for_catch_up
+
     calls = []
 
     def upstream(request):
@@ -698,6 +700,7 @@ async def test_passive_api_initial_scan_without_upstream(settings, sdk_source):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
         ) as client:
+            await wait_for_catch_up(client)
             status = (await client.get("/api/status")).json()
             assert status["recording"] and not status["proxy_enabled"]
             assert status["copilot"]["status"] == "watching"

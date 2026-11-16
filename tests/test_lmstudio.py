@@ -125,6 +125,8 @@ async def test_subscribed_endpoint_failure_remains_degraded(settings, failure):
 async def test_optional_discovery_api_health_and_settings(settings, capture_content):
     from dataclasses import replace
 
+    from network import wait_for_catch_up
+
     from sitrails.app import create_app
 
     def upstream(request):
@@ -141,6 +143,7 @@ async def test_optional_discovery_api_health_and_settings(settings, capture_cont
             base_url=f"http://127.0.0.1:{settings.port}",
         ) as client,
     ):
+        await wait_for_catch_up(client)
         status = (await client.get("/api/status")).json()
         assert status["degraded"] is False
         assert status["lmstudio"]["status"] == "not_monitoring"

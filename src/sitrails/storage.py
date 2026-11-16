@@ -830,71 +830,221 @@ class Store:
                 self._session_secrets.pop(identity, None)
         return {key: counts[key] + temporary_counts[key] for key in counts}
 
-    def purge_evidence(self) -> dict[str, int]:
+    def purge_status(self, operation_id: str) -> dict[str, JsonValue] | None:
+        if str(UUID(operation_id)) != operation_id:
+            raise ValueError("Invalid purge operation ID")
+        value = self.preferences(f"purge-operation:{operation_id}")
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("Invalid purge operation state")
+        return value
+
+    def pending_purge(self) -> str | None:
+        value = self.preferences("purge-pending")
+        if value is not None and not isinstance(value, str):
+            raise ValueError("Invalid pending purge state")
+        return value
+
+    def latest_purge(self) -> dict[str, JsonValue] | None:
+        value = self.preferences("purge-latest")
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Invalid latest purge state")
+        return self.purge_status(value)
+
+    def queue_purge(self, operation_id: str) -> dict[str, JsonValue]:
+        if str(UUID(operation_id)) != operation_id:
+            raise ValueError("Invalid purge operation ID")
+        key = f"purge-operation:{operation_id}"
+        with self.connection() as db:
+            db.execute("PRAGMA busy_timeout=250")
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
+            if existing:
+                value = parse_json(existing[0])
+                if not isinstance(value, dict):
+                    raise ValueError("Invalid purge operation state")
+                return value
+            pending = db.execute(
+                "SELECT value FROM preferences WHERE key='purge-pending'"
+            ).fetchone()
+            if pending:
+                raise ValueError("Another purge is already pending")
+            record: dict[str, JsonValue] = {
+                "operation_id": operation_id, "status": "accepted", "phase": "stopping",
+                "created_at": now().isoformat(),
+            }
+            db.execute("INSERT INTO preferences VALUES (?,?)", (key, canonical(record).decode()))
+            db.execute(
+                "INSERT INTO preferences VALUES ('purge-pending',?)",
+                (canonical(operation_id).decode(),),
+            )
+            db.execute(
+                "INSERT INTO preferences VALUES ('purge-latest',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (canonical(operation_id).decode(),),
+            )
+            return record
+
+    def purge_evidence(self, operation_id: str | None = None) -> dict[str, int | str]:
         if self._lock is not None:
             raise OSError("Stop the recorder before purging evidence")
         self.acquire()
         try:
+            operation = self.purge_status(operation_id) if operation_id else None
+            if operation_id and operation is None:
+                raise ValueError("Unknown purge operation")
+            if operation and operation.get("status") in (
+                "completed", "completed_with_warning", "failed_before_deletion",
+            ):
+                return {
+                    key: value for key, value in operation.items()
+                    if key in (
+                        "operation_id", "status", "phase", "events", "trails", "relationships",
+                        "objects", "object_bytes", "message", "failure_category",
+                    )
+                    and isinstance(value, (int, str))
+                }
+            if operation_id is None and self.pending_purge() is not None:
+                raise ValueError("A previously accepted purge must be resumed first")
             objects = []
             for path in self.objects.path.iterdir():
                 if path.is_symlink() or not path.is_file() or not (
                     DIGEST.fullmatch(path.name) or path.name.startswith(".write-")
                 ):
-                    raise OSError("Unexpected object-store entry; no evidence was purged")
+                    raise OSError("Unexpected object-store entry; purge cannot proceed")
                 objects.append(path)
             epoch = now()
-            with self.connection() as db:
-                counts = {
-                    table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-                    for table in ("events", "trails", "relationships")
-                }
-                baseline_rows = db.execute(
-                    "SELECT json_extract(envelope,'$.attributes.receipt_key') receipt_key,"
-                    "json_extract(envelope,'$.attributes.numeric_digest') numeric_digest "
-                    "FROM events WHERE seq IN (SELECT max(seq) FROM events "
-                    "WHERE kind IN ('usage.turn','usage.credit') "
-                    "GROUP BY json_extract(envelope,'$.attributes.receipt_key'))"
-                ).fetchall()
-                for row in baseline_rows:
-                    if isinstance(row["receipt_key"], str) and isinstance(
-                        row["numeric_digest"], str
-                    ) and DIGEST.fullmatch(row["numeric_digest"]):
-                        db.execute(
-                            "INSERT INTO receipt_baselines VALUES (?,?) "
-                            "ON CONFLICT(receipt_key) DO UPDATE "
-                            "SET numeric_digest=excluded.numeric_digest",
-                            (row["receipt_key"], row["numeric_digest"]),
-                        )
-                db.execute("UPDATE trails SET title_event_id=NULL")
-                for table in (
-                    "relationships", "sdk_records", "native_requests", "source_cursors",
-                    "events", "trails",
-                ):
-                    db.execute(f"DELETE FROM {table}")
-                db.execute("DELETE FROM sqlite_sequence WHERE name='events'")
-                db.execute("DELETE FROM preferences WHERE key LIKE 's3-forwarding:%'")
-                db.execute(
-                    "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
-                    "evaluated=0,unavailable=0"
-                )
-                db.execute(
-                    "INSERT INTO preferences VALUES ('capture-epoch',?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (canonical(epoch.isoformat()).decode(),),
-                )
             removed_bytes = sum(path.stat().st_size for path in objects)
+            if operation and operation.get("status") == "incomplete":
+                epoch_value = operation.get("epoch")
+                if not isinstance(epoch_value, str):
+                    raise ValueError("Invalid purge operation boundary")
+                epoch = datetime.fromisoformat(epoch_value)
+                counts = {key: int(cast(int, operation[key])) for key in (
+                    "events", "trails", "relationships",
+                )}
+                removed_bytes = int(cast(int, operation["object_bytes"]))
+                object_count = int(cast(int, operation["objects"]))
+            else:
+                object_count = len(objects)
+                with self.connection() as db:
+                    counts = {
+                        table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                        for table in ("events", "trails", "relationships")
+                    }
+                    baseline_rows = db.execute(
+                        "SELECT json_extract(envelope,'$.attributes.receipt_key') receipt_key,"
+                        "json_extract(envelope,'$.attributes.numeric_digest') numeric_digest "
+                        "FROM events WHERE seq IN (SELECT max(seq) FROM events "
+                        "WHERE kind IN ('usage.turn','usage.credit') "
+                        "GROUP BY json_extract(envelope,'$.attributes.receipt_key'))"
+                    ).fetchall()
+                    for row in baseline_rows:
+                        if isinstance(row["receipt_key"], str) and isinstance(
+                            row["numeric_digest"], str
+                        ) and DIGEST.fullmatch(row["numeric_digest"]):
+                            db.execute(
+                                "INSERT INTO receipt_baselines VALUES (?,?) "
+                                "ON CONFLICT(receipt_key) DO UPDATE "
+                                "SET numeric_digest=excluded.numeric_digest",
+                                (row["receipt_key"], row["numeric_digest"]),
+                            )
+                    db.execute("UPDATE trails SET title_event_id=NULL")
+                    for table in (
+                        "relationships", "sdk_records", "native_requests", "source_cursors",
+                        "events", "trails",
+                    ):
+                        db.execute(f"DELETE FROM {table}")
+                    db.execute("DELETE FROM sqlite_sequence WHERE name='events'")
+                    db.execute("DELETE FROM preferences WHERE key LIKE 's3-forwarding:%'")
+                    db.execute(
+                        "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
+                        "evaluated=0,unavailable=0"
+                    )
+                    db.execute(
+                        "INSERT INTO preferences VALUES ('capture-epoch',?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (canonical(epoch.isoformat()).decode(),),
+                    )
+                    if operation is not None:
+                        operation.update({
+                            "status": "incomplete", "phase": "payload_cleanup",
+                            "updated_at": now().isoformat(), "epoch": epoch.isoformat(), **counts,
+                            "objects": object_count, "object_bytes": removed_bytes,
+                        })
+                        db.execute(
+                            "UPDATE preferences SET value=? WHERE key=?",
+                            (canonical(operation).decode(), f"purge-operation:{operation_id}"),
+                        )
             for path in objects:
                 path.unlink()
-            with self.connection() as db:
-                result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                if result[0]:
-                    raise OSError("Evidence purged, but SQLite checkpoint is busy")
-                db.execute("VACUUM")
-                result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                if result[0]:
-                    raise OSError("Evidence purged, but SQLite space reclamation is busy")
             self.capture_after = epoch
-            return {**counts, "objects": len(objects), "object_bytes": removed_bytes}
+            if operation is not None:
+                operation.update({"phase": "compacting", "updated_at": now().isoformat()})
+                with self.connection() as db:
+                    db.execute(
+                        "UPDATE preferences SET value=? WHERE key=?",
+                        (canonical(operation).decode(), f"purge-operation:{operation_id}"),
+                    )
+            summary: dict[str, int | str] = {
+                **counts, "objects": object_count, "object_bytes": removed_bytes,
+            }
+            try:
+                with self.connection() as db:
+                    result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if result[0]:
+                        raise sqlite3.OperationalError("SQLite checkpoint is busy")
+                    db.execute("VACUUM")
+                    result = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if result[0]:
+                        raise sqlite3.OperationalError("SQLite space reclamation is busy")
+            except sqlite3.Error:
+                summary["status"] = "completed_with_warning"
+            if operation is not None:
+                summary.setdefault("status", "completed")
+                assert operation_id is not None
+                summary["operation_id"] = operation_id
+                summary["phase"] = "completed"
+                operation.update(summary)
+                operation["completed_at"] = now().isoformat()
+                with self.connection() as db:
+                    db.execute(
+                        "UPDATE preferences SET value=? WHERE key=?",
+                        (canonical(operation).decode(), f"purge-operation:{operation_id}"),
+                    )
+                    db.execute("DELETE FROM preferences WHERE key='purge-pending'")
+            return summary
+        except (OSError, ValueError, sqlite3.Error):
+            if operation_id is not None:
+                try:
+                    with self.connection() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        key = f"purge-operation:{operation_id}"
+                        row = db.execute(
+                            "SELECT value FROM preferences WHERE key=?", (key,),
+                        ).fetchone()
+                        record = parse_json(row[0]) if row else None
+                        if isinstance(record, dict) and record.get("status") == "accepted":
+                            record.update({
+                                "status": "failed_before_deletion",
+                                "phase": "failed_before_deletion",
+                                "failure_category": "pre_deletion_error",
+                                "message": "No local evidence was deleted.",
+                                "completed_at": now().isoformat(),
+                            })
+                            db.execute(
+                                "UPDATE preferences SET value=? WHERE key=?",
+                                (canonical(record).decode(), key),
+                            )
+                            pending = db.execute(
+                                "SELECT value FROM preferences WHERE key='purge-pending'",
+                            ).fetchone()
+                            if pending and parse_json(pending[0]) == operation_id:
+                                db.execute("DELETE FROM preferences WHERE key='purge-pending'")
+                except (OSError, ValueError, sqlite3.Error):
+                    logger.error("Unable to persist pre-deletion purge failure")
+            raise
         finally:
             self.release()
 

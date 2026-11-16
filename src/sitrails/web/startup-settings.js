@@ -8,6 +8,17 @@ export function createStartupSettings({api, node, showSettingsTab}) {
   let forwardingTimer = null;
   let credentialsChanged = false;
   let loginReport = null;
+  const purgeOperationKey = "sitrails-purge-operation";
+  async function apiWithin(path, options, timeout) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {return await api(path, {...options, signal: controller.signal});}
+    finally {clearTimeout(timer);}
+  }
+  function showPurgeResult(result) {
+    $("purge-result").hidden = false;
+    $("purge-result").textContent = ["completed", "completed_with_warning"].includes(result.status) ? `Local logs purged: ${result.events.toLocaleString()} events, ${result.trails.toLocaleString()} Trails, and ${result.objects.toLocaleString()} payloads removed. Recording resumed with a fresh capture boundary.${result.status === "completed_with_warning" ? " SQLite space reclamation was not completed." : ""}` : result.status === "incomplete" ? "Local logs were removed, but payload cleanup is incomplete. Restart the managed recorder to resume cleanup." : result.status === "accepted" ? "Purge is pending. Restart the managed recorder to retry." : result.status === "failed_before_deletion" ? "Local log purge failed before deletion. No local evidence was deleted." : `Local log purge failed: ${result.message} Inspect local evidence before retrying; some data may already have been removed.`;
+  }
   function loginControls() {
     const enabled = $("login-enabled").checked;
     if (!enabled) $("login-tray").checked = false;
@@ -154,7 +165,7 @@ export function createStartupSettings({api, node, showSettingsTab}) {
       input.disabled = report.locked.includes(key);
       input.title = input.disabled ? "Restricted by explicit launch options" : "";
     }
-    $("startup-status").textContent = report.restart_required || credentialsChanged ? "Saved changes are pending a restart." : "No pending startup changes.";
+    $("startup-status").textContent = report.purge_recovery_blocked ? "Purge recovery is incomplete. Restart to retry." : report.restart_required || credentialsChanged ? "Saved changes are pending a restart." : report.stage === "catching_up" ? "Recorder is catching up." : report.stage === "degraded" ? "Collector scan failed; retrying." : "No pending startup changes.";
     $("forwarding-status").textContent = report.active.s3_bucket ? `Set destination: s3://${report.active.s3_bucket}/${report.active.s3_prefix}` : "Forwarding is disabled.";
     $("startup-locks").textContent = report.locked.length ? `Launch restrictions: ${report.locked.join(", ")}. Relaunch without the corresponding disable flags to allow these options.` : "";
     $("startup-config-path").textContent = `Configuration: ${report.config_path}`;
@@ -162,13 +173,13 @@ export function createStartupSettings({api, node, showSettingsTab}) {
     $("startup-discard").disabled = !report.restart_required;
     $("startup-manual").hidden = report.restart_supported;
     $("startup-error").hidden = true;
-    $("purge-open").disabled = !report.restart_supported || report.restart_required || credentialsChanged;
+    $("purge-open").disabled = report.purge_recovery_blocked || !report.restart_supported || report.restart_required || credentialsChanged;
     $("purge-storage").textContent = `Local data directory: ${report.active.home}`;
     $("purge-availability").textContent = !report.restart_supported ? "In-app purge requires launching with sitrails start. Otherwise stop the recorder and use sitrails purge --confirm." : report.restart_required || credentialsChanged ? "Apply pending startup changes before purging local logs." : "";
     $("purge-result").hidden = !report.purge_result;
     if (report.purge_result) {
-      const result = report.purge_result;
-      $("purge-result").textContent = result.status === "completed" ? `Local logs purged: ${result.events.toLocaleString()} events, ${result.trails.toLocaleString()} Trails, and ${result.objects.toLocaleString()} payloads removed. Recording resumed with a fresh capture boundary.` : `Local log purge failed: ${result.message} Inspect local evidence before retrying; some data may already have been removed.`;
+      showPurgeResult(report.purge_result);
+      if (["completed", "completed_with_warning", "failed_before_deletion"].includes(report.purge_result.status) && report.purge_result.operation_id === localStorage.getItem(purgeOperationKey)) localStorage.removeItem(purgeOperationKey);
     }
     clearSecrets();
     void loadCredentials();
@@ -225,14 +236,26 @@ export function createStartupSettings({api, node, showSettingsTab}) {
   async function restartRecorder(purge = false) {
     const action = purge ? "purge" : "restart";
     $(`${action}-confirm`).disabled = true;
+    let operationId = null;
     try {
-      const response = await api(`/api/${action}`, {method: "POST", ...(purge ? {headers: {"content-type": "application/json"}, body: JSON.stringify({confirm: "purge-local-events"})} : {})});
+      if (purge) {
+        operationId = localStorage.getItem(purgeOperationKey) || crypto.randomUUID();
+        localStorage.setItem(purgeOperationKey, operationId);
+      }
+      const options = {method: "POST", ...(purge ? {headers: {"content-type": "application/json"}, body: JSON.stringify({confirm: "purge-local-events", operation_id: operationId})} : {})};
+      const response = purge ? await apiWithin(`/api/${action}`, options, 15000) : await api(`/api/${action}`, options);
+      if (purge && ["completed", "completed_with_warning", "failed_before_deletion"].includes(response.status)) {
+        localStorage.removeItem(purgeOperationKey);
+        $(`${action}-confirm-dialog`).close();
+        showPurgeResult(response);
+        return;
+      }
       $(`${action}-confirm-dialog`).close();
-      $("startup-status").textContent = purge ? "Purging local logs and restarting recorder..." : "Restarting recorder...";
+      $("startup-status").textContent = purge ? "Stopping recorder for local log purge..." : "Restarting recorder...";
       $("purge-open").disabled = true;
       if (purge) {
         $("purge-result").hidden = false;
-        $("purge-result").textContent = "Purging local logs and restarting recorder...";
+        $("purge-result").textContent = "Stopping recorder for local log purge...";
       }
       $("startup-restart").disabled = true; $("startup-save").disabled = true;
       const nextUrl = `${response.url}/#settings`;
@@ -241,21 +264,47 @@ export function createStartupSettings({api, node, showSettingsTab}) {
         reconnectTimer = setTimeout(() => location.assign(nextUrl), 1500);
         return;
       }
-      const deadline = Date.now() + 30000;
+      const deadline = performance.now() + (purge ? 120000 : 30000);
+      let attempts = 0;
       async function reconnect() {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          error(new Error("Automatic reconnect timed out. Use Open restarted recorder or restart from the terminal."));
+          return;
+        }
+        const controller = new AbortController();
+        const attemptTimer = setTimeout(() => controller.abort(), Math.min(2000, remaining));
         try {
-          const report = await api("/api/settings");
+          const report = await api("/api/settings", {signal: controller.signal});
+          if (performance.now() >= deadline) throw new Error("Reconnect deadline elapsed");
           if (report.startup.restarting || report.startup.restart_required) throw new Error("Restart pending");
           if (location.href === nextUrl) location.reload(); else location.assign(nextUrl);
           return;
         } catch {
-          if (Date.now() < deadline) reconnectTimer = setTimeout(reconnect, 500);
-          else error(new Error("Automatic reconnect timed out. Use Open restarted recorder or restart from the terminal."));
-        }
+          const timeLeft = deadline - performance.now();
+          if (timeLeft > 0) {
+            const delay = Math.min(2000, 250 * 2 ** Math.min(attempts++, 3));
+            reconnectTimer = setTimeout(reconnect, Math.min(timeLeft, delay * (0.8 + Math.random() * 0.4)));
+          } else error(new Error("Automatic reconnect timed out. Use Open restarted recorder or restart from the terminal."));
+        } finally {clearTimeout(attemptTimer);}
       }
       reconnectTimer = setTimeout(reconnect, 500);
     } catch (failure) {
-      $(`${action}-error`).textContent = failure.message; $(`${action}-error`).hidden = false;
+      let message = failure.message;
+      if (purge && (failure.name === "AbortError" || failure instanceof TypeError)) {
+        message = "Purge acceptance is unknown. Check the recorder before retrying; the same operation ID will be reused.";
+        try {
+          const result = await apiWithin(`/api/purge/${operationId}`, {}, 2000);
+          if (["completed", "completed_with_warning", "failed_before_deletion"].includes(result.status)) {
+            localStorage.removeItem(purgeOperationKey);
+            $(`${action}-confirm-dialog`).close();
+            showPurgeResult(result);
+            return;
+          }
+          message = `Purge status: ${result.status}. Check the recorder before retrying.`;
+        } catch {}
+      }
+      $(`${action}-error`).textContent = message; $(`${action}-error`).hidden = false;
     } finally {$(`${action}-confirm`).disabled = false;}
   }
   $("restart-confirm").addEventListener("click", () => restartRecorder());

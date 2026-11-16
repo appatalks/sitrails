@@ -107,6 +107,9 @@ class StartupManager:
         self.shutting_down = False
         self.credentials_changed = False
         self.purge_requested = False
+        self.purge_operation_id: str | None = None
+        self.purge_recovery_blocked = False
+        self.stage = "starting"
         self.purge_result: dict[str, JsonValue] | None = None
 
     def pending(self) -> Settings:
@@ -126,6 +129,8 @@ class StartupManager:
             "restart_required": active != desired or self.credentials_changed,
             "credentials_changed": self.credentials_changed,
             "purge_result": self.purge_result,
+            "purge_recovery_blocked": self.purge_recovery_blocked,
+            "stage": self.stage,
             "restart_supported": self.restart is not None, "restarting": self.restarting,
             "locked": list(self.locked), "config_path": str(self.path),
             "next_url": f"http://127.0.0.1:{pending.port}",

@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
 from contextlib import contextmanager
 
 import uvicorn
+
+
+async def wait_for_catch_up(client):
+    async with asyncio.timeout(10):
+        while True:
+            stage = (await client.get("/api/ready")).json()["stage"]
+            if stage != "catching_up":
+                assert stage == "ready"
+                return
+            await asyncio.sleep(0.01)
 
 
 @contextmanager
