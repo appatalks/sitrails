@@ -395,6 +395,56 @@ def test_cross_site_dashboard_link_opens_without_exposing_api(settings, request,
                 browser.close()
 
 
+def test_initial_refresh_does_not_clear_open_settings_credentials(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.startup import StartupManager
+
+    def factory(port):
+        configured = replace(settings, port=port)
+        startup = StartupManager(configured)
+        startup.restart = lambda: None
+        return create_app(configured, startup=startup)
+
+    with serve(factory) as (_, base), sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.route(
+                "**/api/s3-credentials",
+                lambda route: route.fulfill(
+                    json={"available": True, "stored": False},
+                ),
+            )
+            page.add_init_script("""(() => {
+                            const originalFetch = window.fetch;
+                            window.fetch = (input, options) => {
+                                if (typeof input === 'string' &&
+                                    input.startsWith('/api/trails?') && !window.held) {
+                                    window.held = true;
+                                    return new Promise(resolve => {
+                                        window.releaseInitialTrails = () =>
+                                            resolve(originalFetch(input, options));
+                                    });
+                                }
+                                return originalFetch(input, options);
+                            };
+                        })()""")
+            page.goto(base)
+            page.wait_for_function("() => typeof window.releaseInitialTrails === 'function'")
+            page.get_by_role("button", name="Settings", exact=True).first.click()
+            page.get_by_role("tab", name="Forwarding", exact=True).click()
+            page.locator("#s3-access-key-id").fill("synthetic-access-id")
+            page.evaluate("window.releaseInitialTrails()")
+            expect(page.locator("#nav-settings")).to_be_enabled()
+            expect(page.locator("#settings-section")).to_be_visible()
+            expect(page.locator("#s3-access-key-id")).to_have_value("synthetic-access-id")
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("width", [1540, 390])
 def test_s3_save_and_restart_includes_unsaved_credentials(settings, request, width, monkeypatch):
     if not request.config.getoption("--browser-tests"):

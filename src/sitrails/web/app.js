@@ -201,7 +201,8 @@ async function refreshStatus() {
     const temporary = status.temporary_retention;
     const used = Math.ceil(temporary.usage_bytes / 104857.6) / 10;
     const limit = temporary.limit_bytes / 1048576;
-    $("temporary-retention-status").textContent = `${used} / ${limit} MiB · ${temporary.evicted_trails} evicted · Cleared when the recorder stops`;
+    const overflow = status.otel?.metrics?.temporary_checkpoints?.overflow || 0;
+    $("temporary-retention-status").textContent = `${used} / ${limit} MiB · ${temporary.evicted_trails} evicted · Cleared when the recorder stops${overflow ? ` · Metric checkpoint budget exceeded by ${overflow.toLocaleString()}` : ""}`;
   }
   $("active-total").textContent = status.proxy_enabled ? status.active_requests : status.active_sessions;
   $("activity-label").textContent = status.proxy_enabled ? "Proxy requests in flight" : "Active recorded sessions";
@@ -223,6 +224,9 @@ async function refreshStatus() {
         if (counters.last_error) panel.append(node("p", `${signal} last rejection: ${counters.last_error}`, "redacted"));
       }
     }
+    const checkpoints = status.otel.metrics.temporary_checkpoints;
+    if (checkpoints?.overflow > 0) panel.append(node("p",
+      `Temporary metric replay checkpoints exceed the ${checkpoints.limit.toLocaleString()} fingerprint budget by ${checkpoints.overflow.toLocaleString()}. Protected fingerprints are retained; this budget does not block fresh metrics.`, "redacted"));
   } else {
     panel.append(node("p", "Copilot OpenTelemetry receiver disabled at startup."));
   }
@@ -694,5 +698,5 @@ try {
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
   $("nav-alerts").disabled = false;
   const section = location.hash.slice(1);
-  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section)) await switchSection(section);
+  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) await switchSection(section);
 } catch (e) {error(e.message);}

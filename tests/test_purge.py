@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -114,6 +115,105 @@ def test_time_retention_removes_temporary_external_relationships():
             assert db.execute("SELECT count(*) FROM external_relationships").fetchone()[0] == 0
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("enable_after_start", [False, True])
+async def test_metric_retention_catches_up_between_housekeeping_scans(
+    settings, monkeypatch, enable_after_start,
+):
+    from sitrails.app import create_app
+    from sitrails.storage import MAX_EXPIRED_METRICS_PER_PASS
+
+    app = create_app(settings)
+    store = app.state.store
+    anchor = now()
+    old = evidence().model_copy(update={
+        "kind": "metric.reported",
+        "source": Source(type="copilot_otel", name="OTLP", instance="synthetic"),
+        "timestamp": anchor - timedelta(days=8),
+    })
+    current = evidence().model_copy(update={"trail_id": old.trail_id, "timestamp": anchor})
+    store.import_session(TrailImport(
+        old.trail_id, [(current, None)], [], "active", 1, "fixture", anchor, anchor,
+    ))
+    with store.connection() as db:
+        def rows():
+            for _ in range(2 * MAX_EXPIRED_METRICS_PER_PASS + 1):
+                item = old.model_copy(update={"event_id": uuid4()})
+                yield (str(item.event_id), str(item.trail_id), item.timestamp.isoformat(),
+                       item.kind, item.status, item.model_dump_json(), "")
+
+        db.executemany(
+            "INSERT INTO events(event_id,trail_id,timestamp,kind,status,envelope,search_text) "
+            "VALUES (?,?,?,?,?,?,?)", rows(),
+        )
+    if not enable_after_start:
+        store.save_preferences({"retention_days": 7})
+    calls = []
+    original_expire = store.expire_evidence
+
+    def expire():
+        result = original_expire()
+        calls.append(("expire", result["events"]))
+        return result
+
+    monkeypatch.setattr(store, "expire_evidence", expire)
+    monkeypatch.setattr(store, "scan_threats", lambda: calls.append(("scan", 0)))
+    started = asyncio.get_running_loop().time()
+    async with app.router.lifespan_context(app):
+        if enable_after_start:
+            import httpx
+            from network import wait_for_catch_up
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+            ) as client:
+                await wait_for_catch_up(client)
+                preferences = (await client.get("/api/settings")).json()["preferences"]
+                response = await client.put(
+                    "/api/settings", json={**preferences, "retention_days": 7},
+                )
+                assert response.status_code == 200
+        deadline = asyncio.get_running_loop().time() + 25
+        while sum(count for kind, count in calls if kind == "expire") < (
+            2 * MAX_EXPIRED_METRICS_PER_PASS + 1
+        ):
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+        assert asyncio.get_running_loop().time() - started < 60
+        await asyncio.sleep(0.1)
+        expired = [count for kind, count in calls if kind == "expire" and count]
+        assert expired == [MAX_EXPIRED_METRICS_PER_PASS, MAX_EXPIRED_METRICS_PER_PASS, 1]
+        assert len([1 for kind, _ in calls if kind == "expire"]) == 3 + enable_after_start
+        first = next(i for i, call in enumerate(calls) if call == ("expire", expired[0]))
+        last = next(i for i, call in enumerate(calls) if call == ("expire", 1))
+        assert any(kind == "scan" for kind, _ in calls[first + 1:last])
+        assert store.events(old.trail_id)["total"] == 1
+
+
+async def test_retention_exact_batch_stops_after_empty_followup(settings, monkeypatch):
+    from sitrails.app import create_app
+    from sitrails.storage import MAX_EXPIRED_METRICS_PER_PASS
+
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    app = create_app(settings)
+    calls = []
+
+    def expire():
+        count = MAX_EXPIRED_METRICS_PER_PASS if not calls else 0
+        calls.append((count, time.monotonic()))
+        return {"trails": 0, "events": count, "objects": 0}
+
+    monkeypatch.setattr(app.state.store, "expire_evidence", expire)
+    monkeypatch.setattr(app.state.store, "scan_threats", lambda: None)
+    async with app.router.lifespan_context(app):
+        deadline = asyncio.get_running_loop().time() + 2
+        while len(calls) < 2:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        assert [count for count, _ in calls] == [MAX_EXPIRED_METRICS_PER_PASS, 0]
+        assert calls[1][1] - calls[0][1] >= 0.02
 
 
 async def test_retention_settings_apply_immediately_and_survive_restart(client):

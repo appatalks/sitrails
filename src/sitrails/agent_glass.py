@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import JsonValue
 
@@ -14,11 +14,21 @@ from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import first_line
 
 FRAME_BOUNDARY = re.compile(rb"(?:\r\n|\r|\n){2}")
+MAX_GLASS_SESSIONS = 256
+MAX_SESSION_SNAPSHOT_SIGNATURES = 1024
+MAX_PREVIEW_ACTIVE_REQUESTS = 256
+MAX_SDK_TOOL_CONTEXT_COUNT = 256
+MAX_SDK_TOOL_CONTEXT_BYTES = 256 * 1024
 
 
 def after_cursor(item: dict[str, JsonValue], cursor: int) -> bool:
     seq = item.get("seq")
     return isinstance(seq, int) and not isinstance(seq, bool) and seq > cursor
+
+
+def snapshot_signature(value: JsonValue) -> str:
+    canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 class SSEFrames:
@@ -72,6 +82,15 @@ class GlassSession:
     truncated: bool = False
     byte_count: int = 0
     items: list[dict[str, JsonValue]] = field(default_factory=list)
+    snapshot_signatures: dict[tuple[UUID, str], str] = field(default_factory=dict)
+    snapshot_limit_reached: bool = False
+    active_request_limit_reached: bool = False
+    sdk_tools: dict[str, list[dict[str, JsonValue]]] = field(default_factory=dict)
+    sdk_tool_order: dict[tuple[str, str], None] = field(default_factory=dict)
+    sdk_tool_context_truncated: bool = False
+    sdk_active_requests: set[str] = field(default_factory=set)
+    otel_active_requests: set[tuple[UUID, str]] = field(default_factory=set)
+    preview_id: UUID = field(default_factory=uuid4)
 
 
 class AgentGlass:
@@ -88,9 +107,10 @@ class AgentGlass:
         self.request_sessions: dict[UUID, UUID] = {}
         self.copilot_active: dict[UUID, set[str]] = {}
         self.copilot_group_by_trail: dict[UUID, str] = {}
-        self.copilot_snapshots: dict[tuple[UUID, str], str] = {}
-        self.otel_snapshots: dict[tuple[UUID, str], str] = {}
         self.cursor = 0
+        self.retired_session_count = 0
+        self.retired_active_session_count = 0
+        self.retired_active_request_limit_count = 0
 
     def configure(self, capture_content: bool, capture_copilot_reasoning: bool = False) -> None:
         self.capture_content = capture_content
@@ -159,6 +179,12 @@ class AgentGlass:
         agent = str(event.attributes.get("agent", "Unidentified client"))
         path = str(event.attributes.get("path", ""))
         session = self._matching_session(group_key, agent, event.actor.name, path)
+        limit_rollover = (
+            session is not None and session.active_requests >= MAX_PREVIEW_ACTIVE_REQUESTS
+        )
+        if limit_rollover and session is not None:
+            self._retire_session(session.session_id, active_request_limit=True)
+            session = None
         if session is None:
             session = GlassSession(
                 session_id=event.event_id,
@@ -169,6 +195,8 @@ class AgentGlass:
                 started_at=event.timestamp.isoformat(),
                 title=self._short_title(agent) if agent != "Unidentified client" else None,
                 group_key=group_key,
+                active_request_limit_reached=limit_rollover,
+                truncated=limit_rollover,
             )
             self.sessions[event.event_id] = session
         session.active_requests += 1
@@ -247,8 +275,9 @@ class AgentGlass:
         stream_key, label = self._native_stream(source.instance)
         session_id = uuid5(NAMESPACE_URL, f"sitrails:agent-glass:{stream_key}")
         session = self.sessions.get(session_id)
-        if session is None:
-            session = GlassSession(
+
+        def new_session(*, limit_reached: bool = False) -> GlassSession:
+            result = GlassSession(
                 session_id=session_id,
                 trail_id=batch.trail_id,
                 agent=label,
@@ -256,9 +285,39 @@ class AgentGlass:
                 path="VS Code Copilot Chat",
                 started_at=batch.started_at.isoformat(),
                 group_key=stream_key,
+                active_request_limit_reached=limit_reached,
+                truncated=limit_reached,
             )
-            self.sessions[session_id] = session
+            self.sessions[session_id] = result
+            return result
 
+        if session is None:
+            session = new_session()
+        selected = set([request_id for request_id in requests if request_id in active][
+            -MAX_PREVIEW_ACTIVE_REQUESTS:
+        ])
+        other_active = sum(
+            len(request_ids)
+            for trail_id, request_ids in self.copilot_active.items()
+            if trail_id != batch.trail_id
+            and self.copilot_group_by_trail.get(trail_id) == stream_key
+        )
+        overflow = other_active + len(active) > MAX_PREVIEW_ACTIVE_REQUESTS
+        unchanged_overflow = (
+            session.active_request_limit_reached
+            and len(active) > MAX_PREVIEW_ACTIVE_REQUESTS
+            and not other_active
+            and selected == previous
+        )
+        if overflow and not unchanged_overflow:
+            self._retire_session(session_id, active_request_limit=True)
+            session = new_session(limit_reached=True)
+            previous = set()
+        active = selected
+        changed = active | previous
+
+        previous_metadata = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
         self.copilot_group_by_trail[batch.trail_id] = stream_key
         session.trail_id = batch.trail_id
         session.model = batch.model
@@ -331,14 +390,13 @@ class AgentGlass:
                     if isinstance(error, str):
                         snapshot["error"] = error
             clean = sanitize(snapshot, omit_reasoning=False).value
-            signature = json.dumps(clean, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
             snapshot_key = (batch.trail_id, request_id)
-            if self.copilot_snapshots.get(snapshot_key) != signature:
+            if not self._admit_snapshot(session, snapshot_key):
+                continue
+            signature = snapshot_signature(clean)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
                 self._append(session, "copilot_snapshot", clean)
-            if request_id in active:
-                self.copilot_snapshots[snapshot_key] = signature
-            else:
-                self.copilot_snapshots.pop(snapshot_key, None)
+            session.snapshot_signatures[snapshot_key] = signature
 
         if active:
             self.copilot_active[batch.trail_id] = active
@@ -351,6 +409,7 @@ class AgentGlass:
             if self.copilot_group_by_trail.get(trail_id) == stream_key
         )
         session.status = "active" if session.active_requests else batch.status
+        self._publish_metadata_change(session, previous_metadata, previous_seq)
         self._trim_sessions()
 
     @staticmethod
@@ -444,8 +503,9 @@ class AgentGlass:
             return
 
         session = self.sessions.get(session_id)
-        if session is None:
-            session = GlassSession(
+
+        def new_session(*, limit_reached: bool = False) -> GlassSession:
+            result = GlassSession(
                 session_id=session_id,
                 trail_id=batch.trail_id,
                 agent=stream_label,
@@ -453,30 +513,72 @@ class AgentGlass:
                 path="VS Code Copilot Chat",
                 started_at=batch.started_at.isoformat(),
                 group_key=f"copilot-otel:{stream_id}",
+                active_request_limit_reached=limit_reached,
+                truncated=limit_reached,
             )
-            self.sessions[session_id] = session
+            self.sessions[session_id] = result
+            return result
+
+        if session is None:
+            session = new_session()
+        previous_active = session.otel_active_requests
+        observed = {(batch.trail_id, span_id) for span_id, _ in snapshots}
+        incoming_order = [
+            (batch.trail_id, span_id)
+            for span_id, snapshot in snapshots
+            if snapshot["status"] == "active"
+        ]
+        incoming_active = set(incoming_order)
+        remaining_active = previous_active - observed
+        selected = set(incoming_order[-MAX_PREVIEW_ACTIVE_REQUESTS:])
+        overflow = len(remaining_active | incoming_active) > MAX_PREVIEW_ACTIVE_REQUESTS
+        unchanged_overflow = (
+            session.active_request_limit_reached
+            and len(incoming_active) > MAX_PREVIEW_ACTIVE_REQUESTS
+            and not remaining_active
+            and selected == previous_active
+        )
+        if overflow and not unchanged_overflow:
+            self._retire_session(session_id, active_request_limit=True)
+            session = new_session(limit_reached=True)
+            previous_active = set()
+            remaining_active = set()
+        active = remaining_active | selected
+        previous_metadata = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
         session.trail_id = batch.trail_id
         session.agent = stream_label
         session.model = batch.model
         session.started_at = min(session.started_at, batch.started_at.isoformat())
-        session.status = batch.status
-        session.active_requests = sum(
-            1
-            for _, snapshot in snapshots
-            if snapshot["status"] == "active"
-        )
+        session.otel_active_requests = active
+        session.active_requests = len(active)
+        session.status = "active" if active else batch.status
         session.last_activity = datetime.now(UTC)
 
         for span_id, snapshot in snapshots:
             clean = sanitize(snapshot, omit_reasoning=False).value
-            signature = json.dumps(clean, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-            snapshot_key = (session_id, f"otel:{batch.trail_id}:{span_id}")
-            if self.otel_snapshots.get(snapshot_key) != signature:
+            snapshot_key = (batch.trail_id, span_id)
+            if snapshot["status"] == "active" and snapshot_key not in active:
+                continue
+            if (
+                session.active_request_limit_reached
+                and snapshot["status"] != "active"
+                and snapshot_key not in previous_active
+                and snapshot_key not in session.snapshot_signatures
+            ):
+                continue
+            if not self._admit_snapshot(session, snapshot_key):
+                continue
+            signature = snapshot_signature(clean)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
                 self._append(session, "copilot_snapshot", clean)
-                self.otel_snapshots[snapshot_key] = signature
+                session.snapshot_signatures[snapshot_key] = signature
+        self._publish_metadata_change(session, previous_metadata, previous_seq)
         self._trim_sessions()
 
-    def _sync_copilot_sdk(self, batch: TrailImport) -> None:
+    def _sync_copilot_sdk(self, batch: TrailImport, *, limit_rollover: bool = False) -> None:
+        session_id = uuid5(batch.trail_id, "sitrails:agent-glass:copilot-sdk")
+        existing_session = self.sessions.get(session_id)
         request_order: list[str] = []
         request_input: dict[str, str] = {}
         responses: dict[str, list[str]] = {}
@@ -486,6 +588,8 @@ class AgentGlass:
         original_requests: dict[str, str] = {}
         turn_requests: dict[str, str] = {}
         open_turns: set[str] = set()
+        touched_tools: dict[tuple[str, str], None] = {}
+        clean_tool_keys: dict[tuple[str, str], tuple[str, str]] = {}
         current_request: str | None = None
 
         def ensure_request(request_id: str) -> None:
@@ -497,17 +601,11 @@ class AgentGlass:
             reasoning[request_id] = []
             tools[request_id] = {}
             statuses[request_id] = "ok"
-            previous = self.copilot_snapshots.get((batch.trail_id, request_id))
-            if previous and self.capture_content:
-                snapshot = parse_json(previous)
-                previous_tools = snapshot.get("tools") if isinstance(snapshot, dict) else None
-                if isinstance(previous_tools, list):
-                    for tool in previous_tools:
-                        if not isinstance(tool, dict):
-                            continue
-                        call_id = tool.get("call_id")
-                        if isinstance(call_id, str):
-                            tools[request_id][call_id] = tool
+            if existing_session is not None and self.capture_content:
+                for tool in existing_session.sdk_tools.get(request_id, []):
+                    call_id = tool.get("call_id")
+                    if isinstance(call_id, str):
+                        tools[request_id][call_id] = dict(tool)
 
         for event, payload in batch.events:
             original_id = event.attributes.get("original_event_id")
@@ -579,7 +677,10 @@ class AgentGlass:
                         if isinstance(call_id, str)
                         else f"{event.actor.name}:{len(tools[request_id])}"
                     )
-                    tool = tools[request_id].setdefault(key, {"call_id": key})
+                    tool = tools[request_id].pop(key, {"call_id": key})
+                    touched_key = (request_id, key)
+                    touched_tools.pop(touched_key, None)
+                    touched_tools[touched_key] = None
                     tool.update(
                         name=event.actor.name, status=event.status,
                         timestamp_precision="event",
@@ -600,15 +701,39 @@ class AgentGlass:
                         if self.capture_content and isinstance(payload, dict):
                             tool["result"] = payload.get("result")
                             tool["error"] = payload.get("error")
+                    tools[request_id][key] = tool
 
         active = {turn_requests[turn_id] for turn_id in open_turns if turn_id in turn_requests}
-        previous = self.copilot_active.get(batch.trail_id, set())
+        previous = existing_session.sdk_active_requests if existing_session else set()
+        selected = set([request_id for request_id in request_order if request_id in active][
+            -MAX_PREVIEW_ACTIVE_REQUESTS:
+        ])
+        overflow = len(active) > MAX_PREVIEW_ACTIVE_REQUESTS
+        unchanged_overflow = (
+            existing_session is not None
+            and existing_session.active_request_limit_reached
+            and selected == previous
+        )
+        if overflow and not limit_rollover and not unchanged_overflow:
+            if existing_session is None:
+                self.sessions[session_id] = GlassSession(
+                    session_id=session_id,
+                    trail_id=batch.trail_id,
+                    agent="Copilot SDK",
+                    model=batch.model,
+                    path="Copilot SDK session",
+                    started_at=batch.started_at.isoformat(),
+                    group_key=f"copilot-sdk:{batch.trail_id}",
+                )
+            self._retire_session(session_id, active_request_limit=True)
+            self._sync_copilot_sdk(batch, limit_rollover=True)
+            return
+        active = selected
         changed = set(request_order) | previous
         if not changed:
             return
 
-        session_id = uuid5(batch.trail_id, "sitrails:agent-glass:copilot-sdk")
-        session = self.sessions.get(session_id)
+        session = existing_session
         if session is None:
             session = GlassSession(
                 session_id=session_id,
@@ -618,14 +743,20 @@ class AgentGlass:
                 path="Copilot SDK session",
                 started_at=batch.started_at.isoformat(),
                 group_key=f"copilot-sdk:{batch.trail_id}",
+                active_request_limit_reached=limit_rollover,
+                truncated=limit_rollover,
             )
             self.sessions[session_id] = session
 
+        previous_metadata = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
         session.model = batch.model
         session.truncated |= batch.truncated
         session.active_requests = len(active)
         session.status = "active" if active else batch.status
         session.last_activity = datetime.now(UTC)
+        if session.active_request_limit_reached:
+            changed = active | previous
         for request_id in request_order:
             if request_id not in changed:
                 continue
@@ -644,21 +775,39 @@ class AgentGlass:
                 if self.capture_copilot_reasoning and reasoning[request_id]:
                     snapshot["reasoning"] = "\n".join(reasoning[request_id])
             clean = sanitize(snapshot, omit_reasoning=False).value
-            signature = json.dumps(clean, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
             snapshot_key = (batch.trail_id, request_id)
-            if self.copilot_snapshots.get(snapshot_key) != signature:
+            if not self._admit_snapshot(session, snapshot_key):
+                continue
+            signature = snapshot_signature(clean)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
                 self._append(session, "copilot_snapshot", clean)
-            self.copilot_snapshots[snapshot_key] = signature
+            session.snapshot_signatures[snapshot_key] = signature
+            clean_tools = clean.get("tools") if isinstance(clean, dict) else None
+            if isinstance(clean_tools, list):
+                retained_tools = [
+                    tool for tool in clean_tools if isinstance(tool, dict)
+                ]
+                for raw_key, tool in zip(tools[request_id], retained_tools, strict=True):
+                    clean_call_id = tool.get("call_id")
+                    if isinstance(clean_call_id, str):
+                        clean_tool_keys[(request_id, raw_key)] = (request_id, clean_call_id)
+                if retained_tools:
+                    session.sdk_tools[request_id] = retained_tools
+                else:
+                    session.sdk_tools.pop(request_id, None)
+            else:
+                session.sdk_tools.pop(request_id, None)
 
         retained_requests = set(request_order)
-        for snapshot_key in list(self.copilot_snapshots):
-            if snapshot_key[0] == batch.trail_id and snapshot_key[1] not in retained_requests:
-                self.copilot_snapshots.pop(snapshot_key)
+        for request_id in list(session.sdk_tools):
+            if request_id not in retained_requests:
+                session.sdk_tools.pop(request_id)
 
-        if active:
-            self.copilot_active[batch.trail_id] = active
-        else:
-            self.copilot_active.pop(batch.trail_id, None)
+        self._limit_sdk_tool_context(session, [
+            clean_tool_keys[key] for key in touched_tools if key in clean_tool_keys
+        ])
+        session.sdk_active_requests = active
+        self._publish_metadata_change(session, previous_metadata, previous_seq)
         self._trim_sessions()
 
     def _request_session(self, request_id: UUID) -> GlassSession | None:
@@ -696,7 +845,9 @@ class AgentGlass:
             if session.status != "active" and session.active_requests == 0
         ]
         for session_id in completed:
-            del self.sessions[session_id]
+            self._remove_session(session_id)
+        if completed:
+            self.cursor += 1
         return [str(session_id) for session_id in completed]
 
     def snapshot(self, since: int = 0, item_limit: int = 300) -> dict[str, JsonValue]:
@@ -710,6 +861,7 @@ class AgentGlass:
             changed.append(
                 {
                     "session_id": str(session.session_id),
+                    "preview_id": str(session.preview_id),
                     "trail_id": str(session.trail_id),
                     "agent": session.agent,
                     "title": session.title,
@@ -720,6 +872,9 @@ class AgentGlass:
                     "active_requests": session.active_requests,
                     "status": session.status,
                     "truncated": session.truncated,
+                    "snapshot_limit_reached": session.snapshot_limit_reached,
+                    "active_request_limit_reached": session.active_request_limit_reached,
+                    "sdk_tool_context_truncated": session.sdk_tool_context_truncated,
                     "viewer_truncated": len(items) > item_limit,
                     "items": items[-item_limit:],
                 }
@@ -728,6 +883,14 @@ class AgentGlass:
             "cursor": self.cursor,
             "capture_content": self.capture_content,
             "capture_copilot_reasoning": self.capture_copilot_reasoning,
+            "retired_session_count": self.retired_session_count,
+            "retired_active_session_count": self.retired_active_session_count,
+            "retired_active_request_limit_count": self.retired_active_request_limit_count,
+            "preview_coverage_incomplete": self.retired_session_count > 0,
+            "retained_sessions": [
+                {"session_id": str(session.session_id), "preview_id": str(session.preview_id)}
+                for session in self.sessions.values()
+            ],
             "sessions": changed,
         }
 
@@ -747,11 +910,95 @@ class AgentGlass:
             "started_at": session.started_at,
             "status": session.status,
             "truncated": session.truncated,
+            "snapshot_limit_reached": session.snapshot_limit_reached,
+            "active_request_limit_reached": session.active_request_limit_reached,
+            "sdk_tool_context_truncated": session.sdk_tool_context_truncated,
         }
         return "\n".join(
             json.dumps(item, ensure_ascii=True, separators=(",", ":"))
             for item in [header, *session.items]
         ) + "\n"
+
+    def _publish_metadata_change(
+        self,
+        session: GlassSession,
+        previous: tuple[Status, int, bool],
+        previous_seq: int,
+    ) -> None:
+        if (
+            session.updated_seq == previous_seq
+            and (session.status, session.active_requests, session.truncated) != previous
+        ):
+            self.cursor += 1
+            session.updated_seq = self.cursor
+
+    def _admit_snapshot(self, session: GlassSession, key: tuple[UUID, str]) -> bool:
+        if key in session.snapshot_signatures:
+            return True
+        if not session.snapshot_limit_reached:
+            if len(session.snapshot_signatures) < MAX_SESSION_SNAPSHOT_SIGNATURES:
+                return True
+            session.snapshot_limit_reached = True
+            session.truncated = True
+            self.cursor += 1
+            session.updated_seq = self.cursor
+        return False
+
+    def _limit_sdk_tool_context(
+        self, session: GlassSession, touched: list[tuple[str, str]],
+    ) -> None:
+        available: dict[tuple[str, str], dict[str, JsonValue]] = {}
+        discarded = False
+        for request_id, tools in session.sdk_tools.items():
+            for tool in tools:
+                call_id = tool.get("call_id")
+                if isinstance(call_id, str):
+                    discarded |= (request_id, call_id) in available
+                    available[(request_id, call_id)] = tool
+                else:
+                    discarded = True
+        order = {key: None for key in session.sdk_tool_order if key in available}
+        for key in available:
+            order.setdefault(key, None)
+        for key in touched:
+            if key in order:
+                order.pop(key)
+                order[key] = None
+
+        budget = min(MAX_SDK_TOOL_CONTEXT_BYTES, self.max_session_bytes)
+        used = 4
+        kept: list[tuple[str, str]] = []
+        requests: dict[str, int] = {}
+        for request_id, call_id in reversed(order):
+            tool = available[(request_id, call_id)]
+            extra = len(json.dumps(
+                [request_id, call_id], ensure_ascii=True, separators=(",", ":"),
+            ).encode())
+            extra += len(json.dumps(tool, ensure_ascii=True, separators=(",", ":")).encode())
+            if kept:
+                extra += 1
+            if request_id in requests:
+                extra += 1
+            else:
+                extra += len(json.dumps(request_id, ensure_ascii=True).encode()) + 3
+                if requests:
+                    extra += 1
+            if len(kept) >= MAX_SDK_TOOL_CONTEXT_COUNT or used + extra > budget:
+                continue
+            used += extra
+            kept.append((request_id, call_id))
+            requests[request_id] = requests.get(request_id, 0) + 1
+
+        session.sdk_tools = {}
+        session.sdk_tool_order = {}
+        for key in reversed(kept):
+            session.sdk_tool_order[key] = None
+            session.sdk_tools.setdefault(key[0], []).append(available[key])
+        if (discarded or len(kept) < len(order)) and not session.sdk_tool_context_truncated:
+            session.sdk_tool_context_truncated = True
+            session.truncated = True
+            self.cursor += 1
+            session.updated_seq = self.cursor
 
     def _append(self, session: GlassSession, kind: str, payload: JsonValue) -> None:
         if session.title is None and self.capture_content:
@@ -770,6 +1017,14 @@ class AgentGlass:
             "payload": payload,
         }
         size = len(json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode())
+        if size > self.max_session_bytes:
+            item["payload"] = None
+            item["payload_truncated"] = True
+            session.truncated = True
+            size = len(json.dumps(item, ensure_ascii=True, separators=(",", ":")).encode())
+            if size > self.max_session_bytes:
+                session.updated_seq = self.cursor
+                return
         session.items.append(item)
         session.byte_count += size
         session.updated_seq = self.cursor
@@ -780,11 +1035,37 @@ class AgentGlass:
             )
             session.truncated = True
 
+    def _remove_session(self, session_id: UUID) -> None:
+        session = self.sessions.pop(session_id)
+        for request_id, owner in list(self.request_sessions.items()):
+            if owner == session_id:
+                self.request_sessions.pop(request_id)
+        if session.group_key is not None:
+            trails = [
+                trail_id for trail_id, group in self.copilot_group_by_trail.items()
+                if group == session.group_key
+            ]
+            for trail_id in trails:
+                self.copilot_group_by_trail.pop(trail_id)
+                self.copilot_active.pop(trail_id, None)
+
+    def _retire_session(self, session_id: UUID, *, active_request_limit: bool = False) -> None:
+        session = self.sessions[session_id]
+        self.retired_session_count += 1
+        if session.status == "active" or session.active_requests:
+            self.retired_active_session_count += 1
+        if active_request_limit:
+            self.retired_active_request_limit_count += 1
+        self._remove_session(session_id)
+        self.cursor += 1
+
     def _trim_sessions(self) -> None:
-        if len(self.sessions) <= 256:
-            return
-        for session_id, session in list(self.sessions.items()):
-            if session.status != "active":
-                del self.sessions[session_id]
-                if len(self.sessions) <= 256:
-                    return
+        while len(self.sessions) > MAX_GLASS_SESSIONS:
+            session_id = next(
+                (
+                    session_id for session_id, session in self.sessions.items()
+                    if session.status != "active" and session.active_requests == 0
+                ),
+                next(iter(self.sessions)),
+            )
+            self._retire_session(session_id)

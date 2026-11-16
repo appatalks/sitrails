@@ -322,10 +322,16 @@ def decode_metrics(raw: bytes, content_type: str) -> list[MetricPoint]:
 def _import_batch(store: Store, points: list[MetricPoint]) -> int:
     if not points:
         return 0
+    with store._temporary_policy_lock:
+        return _import_locked_batch(store, points)
+
+
+def _import_locked_batch(store: Store, points: list[MetricPoint]) -> int:
     grouped: dict[str, list[MetricPoint]] = defaultdict(list)
     for point in points:
         grouped[point.service].append(point)
     inserted = 0
+    protect_after = min(point.timestamp for point in points)
     for service, resource_points in grouped.items():
         trail_id = uuid5(NAMESPACE_URL, "sitrails:copilot-otel-metrics:" + service)
         source = Source(type="copilot_otel", name="Copilot OpenTelemetry", instance=service)
@@ -396,7 +402,9 @@ def _import_batch(store: Store, points: list[MetricPoint]) -> int:
             last_activity=max(point.timestamp for point in resource_points),
             tokens=None,
         )
-        inserted += store.import_session(batch)
+        inserted += store.import_session(
+            batch, temporary_metric_stream=True, temporary_metric_protect_after=protect_after,
+        )
     return inserted
 
 

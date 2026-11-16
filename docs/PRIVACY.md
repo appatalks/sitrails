@@ -99,10 +99,20 @@ but independent source working state and live previews can outlive an eviction.
 The in-memory backend creates no named temporary evidence files, but the OS may
 swap memory or write crash dumps; stopping the recorder is not secure erasure.
 When local redaction is off, temporary memory and exports can contain plaintext
-credentials. Source cursor metadata, bounded sanitized revision fingerprints,
-and native file signatures remain on disk to limit replay of expired temporary
-history while retention is off. Source formats that exceed revision bounds report
-degraded capture.
+credentials. Source cursor metadata, sanitized revision fingerprints, and native
+file signatures remain on disk to limit replay of expired temporary history
+while retention is off. Other source formats that exceed revision bounds report
+degraded capture. OTLP metrics retain a rolling set of fingerprints and a
+timestamp cutoff; unknown points at or before that cutoff are rejected rather than
+restoring expired temporary history. Points more than five minutes ahead of the
+recorder clock are also rejected to protect the cutoff. Across services, indexed
+metric fingerprints have a one-million-entry budget; old timestamped entries are
+rotated with per-service cutoffs. The 20,000-entry per-service target can be
+exceeded temporarily by protected batches or ties and while rotation catches up.
+Untimestamped legacy fingerprints are retained. The budget can temporarily
+overflow for protected fingerprints, in-flight batches, or while bounded
+rotation catches up; recording status reports the overflow. This is not a byte
+quota and does not cover other source metadata.
 
 Saved evidence whose alert scan was pending is paused while durable retention is
 off and resumes when it is re-enabled. Temporary activity continues to be scanned.
@@ -119,10 +129,14 @@ detection coverage. This setting applies after saving and requires idle proxy ca
 
 **Settings > Recording > Log retention** defaults to **Unlimited**. Select 1, 3,
 7, 14, 30, or 90 days to automatically delete whole inactive Trails whose last
-activity is older than the selected period. Active Trails are preserved. Expiry
-also deletes the Trail's alerts, relationships, and payload objects not shared
-with retained events. This applies to existing evidence even with audit retention
-off. Cleanup runs at startup, every minute, and immediately after saving settings.
+activity is older than the selected period. Active Trails are preserved, but
+individual durable OTLP metric events older than the period expire even if their
+service Trail is still being updated. Expiry also deletes the affected alerts,
+relationships, and payload objects not shared with retained events. This applies
+to existing evidence even with audit retention off. Cleanup runs at startup,
+every minute, and immediately after saving settings. Full cleanup batches
+trigger additional bounded passes on the two-second housekeeping cadence;
+a sustained ingestion rate above cleanup throughput can still create a backlog.
 Deletion is permanent; increasing the period later cannot restore expired evidence.
 Original source files, exports, S3 copies, and live Agent Glass memory are not
 purged by this policy. Source checkpoints and correlation state may remain for

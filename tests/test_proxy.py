@@ -315,6 +315,71 @@ async def test_agent_glass_reuses_pane_for_sequential_requests(settings):
     await use_app(settings, httpx.MockTransport(upstream), callback)
 
 
+@pytest.mark.parametrize("pressure", ["session", "request"])
+async def test_retired_active_proxy_preview_does_not_interrupt_capture(
+    settings, monkeypatch, pressure,
+):
+    from sitrails.models import Actor, Event, Source
+
+    if pressure == "session":
+        monkeypatch.setattr("sitrails.agent_glass.MAX_GLASS_SESSIONS", 1)
+    else:
+        monkeypatch.setattr("sitrails.agent_glass.MAX_PREVIEW_ACTIVE_REQUESTS", 1)
+    app_ref = {}
+    first = sse({"choices": [{"index": 0, "delta": {"content": "first part"}}]})
+    second = sse({"choices": [{"index": 0, "delta": {"content": "second part"}}]})
+
+    class RetiringStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            glass = app_ref["app"].state.agent_glass
+            competing = Event(
+                trail_id=uuid4(), kind="model.request", subject="Synthetic pressure",
+                actor=Actor(type="model", name="fixture"),
+                source=Source(type="test", name="Fixture", instance="local"),
+            )
+            group_key = "synthetic-pressure" if pressure == "session" else "agent:fixture"
+            glass.start(competing, BODY, group_key=group_key)
+            yield second
+            yield b"data: [DONE]\n\n"
+
+    async def upstream(request):
+        if json.loads(request.content).get("stream"):
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=RetiringStream(),
+            )
+        return httpx.Response(200, json={
+            "model": "local-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "later"}}],
+        })
+
+    async def callback(client, app):
+        app_ref["app"] = app
+        headers = {"x-sitrails-agent": "fixture"}
+        response = await client.post(
+            "/v1/chat/completions", json={**BODY, "stream": True}, headers=headers,
+        )
+        assert response.content == first + second + b"data: [DONE]\n\n"
+        trail_id = UUID(response.headers["x-sitrails-trail-id"])
+        evidence = json.dumps(app.state.store.export(trail_id))
+        assert "first part" in evidence and "second part" in evidence
+        glass = app.state.agent_glass
+        assert glass.retired_active_session_count == 1
+        assert len(glass.sessions) == 1
+        assert len(glass.request_sessions) == 1
+
+        assert (await client.post("/v1/chat/completions", json=BODY, headers=headers)).is_success
+        assert json.dumps(app.state.store.export(trail_id)) == evidence
+        snapshot = glass.snapshot()
+        assert snapshot["retired_active_session_count"] == 2
+        assert snapshot["retired_active_request_limit_count"] == (2 if pressure == "request" else 0)
+        assert snapshot["preview_coverage_incomplete"] is True
+        assert len(snapshot["sessions"]) == 1
+        assert snapshot["sessions"][0]["status"] == "ok"
+
+    await use_app(settings, httpx.MockTransport(upstream), callback)
+
+
 @pytest.mark.parametrize("code", [400, 401, 429, 500])
 async def test_upstream_http_errors_unchanged(settings, code):
     raw = b'{"error":{"message":"rate limited","password":"synthetic-error-secret"}}'
