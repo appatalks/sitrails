@@ -363,7 +363,24 @@ relationships, captured object files, and resume projections while preserving
 settings and pricing preferences. It requires the recorder to be stopped and
 holds the recorder's exclusive data-directory lock. Source applications' files
 are never purged, and no backup is created. SQLite vacuuming reclaims local
-space; it is not a guarantee of secure erasure on SSDs or external backups.
+space when possible; it is not a guarantee of secure erasure on SSDs or external
+backups. If checkpointing or vacuuming fails after evidence and payload removal,
+the result reports successful deletion with a space-reclamation warning.
+
+The managed in-app purge records a random operation ID and sanitized phase,
+timestamps, and aggregate counts locally. Repeating the same ID does not run
+another purge. An interrupted purge resumes before recording restarts. If payload
+cleanup cannot complete, the recorder exposes status in a read-only recovery
+mode and a managed restart retries cleanup. Admission can proceed during a
+collector scan; a concurrent settings change or a busy SQLite writer may instead
+return busy. Confirmation bodies have a two-second read deadline, and the
+journal waits at most 250 ms for a SQLite write lock, although filesystem I/O
+itself is not bounded. The browser retains the random operation ID locally for
+safe retries. The API is unavailable during the actual purge, so live progress
+is not available until the recorder starts again. Shutdown checks for
+cancellation between collector phases and S3 uploads, but an individual
+filesystem, database, or network operation may take longer and has no hard
+overall shutdown deadline.
 
 A purge establishes a fresh recording epoch. Current readers exclude
 pre-purge evidence instead of refilling the store with active archives' old

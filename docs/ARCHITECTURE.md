@@ -129,6 +129,13 @@ private `startup.json` anchored to the launch data directory. The Settings API
 reports active versus pending values and explicit launch restrictions. Managed
 CLI launches use a graceful Uvicorn loop: confirmed restart blocks new proxy
 admission, drains the app lifespan, then recreates the app with pending settings.
+Purge admission journals a client operation ID before signaling shutdown; the
+database deletion and its cleanup phase are committed together. After a process
+replacement, pending cleanup runs under the recorder lock before capture starts.
+If cleanup remains incomplete, a read-only recovery mode exposes its status and
+permits restart. Operation records contain only IDs, phases, timestamps, and
+aggregate counts. Initial storage recovery precedes API availability, while the
+initial collector scan runs afterward with a visible `catching_up` stage.
 Embedded launches expose saving but not automatic restart. Storage-location
 changes require an empty target and never migrate the original evidence.
 Envelope/export versions remain 1. Import batches and their relationships

@@ -20,8 +20,23 @@ def run_recorder(base: Settings, locked: dict[str, bool]) -> None:
         values = StartupSettings.from_settings(configured).model_dump()
         values.update(locked)
         configured = StartupSettings.model_validate(values).apply(base)
+        recovery_store = Store(configured.home)
+        pending_purge = recovery_store.pending_purge()
+        recovery_blocked = False
+        if pending_purge is not None:
+            try:
+                purge_result = {**recovery_store.purge_evidence(pending_purge)}
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logging.getLogger("sitrails").error(
+                    "Local purge recovery failed (%s)", type(exc).__name__,
+                )
+                purge_result = recovery_store.purge_status(pending_purge)
+                recovery_blocked = recovery_store.pending_purge() is not None
+        elif purge_result is None:
+            purge_result = recovery_store.latest_purge()
         startup = StartupManager(configured, path, locked)
         startup.purge_result = purge_result
+        startup.purge_recovery_blocked = recovery_blocked
         app = create_app(configured, startup=startup)
         server = uvicorn.Server(uvicorn.Config(
             app, host="127.0.0.1", port=configured.port, access_log=False,
@@ -58,9 +73,24 @@ def run_recorder(base: Settings, locked: dict[str, bool]) -> None:
         if not requested:
             return
         if startup.purge_requested:
+            store: Store | None = None
             try:
-                purge_result = {"status": "completed", **Store(configured.home).purge_evidence()}
+                store = Store(configured.home)
+                result = (
+                    store.purge_evidence(startup.purge_operation_id)
+                    if startup.purge_operation_id else store.purge_evidence()
+                )
+                purge_result = {"status": "completed", **result}
             except (OSError, ValueError, sqlite3.Error) as exc:
-                logging.getLogger("sitrails").error("Local evidence purge failed: %s", exc)
-                purge_result = {"status": "failed", "message": str(exc)}
+                logging.getLogger("sitrails").error(
+                    "Local evidence purge failed (%s)", type(exc).__name__,
+                )
+                purge_result = {"status": "failed", "message": "Local purge could not complete."}
+                if store is not None and startup.purge_operation_id:
+                    try:
+                        purge_result = (
+                            store.purge_status(startup.purge_operation_id) or purge_result
+                        )
+                    except (OSError, ValueError, sqlite3.Error):
+                        logging.getLogger("sitrails").error("Unable to read local purge status")
         configured = startup.pending()

@@ -232,9 +232,11 @@ def main() -> None:
 
             home = args.home.expanduser() if args.home else settings.home
             home = load_startup(home / "startup.json", replace(settings, home=home)).home
-            result = Store(home).purge_evidence()
-            print(json.dumps(result))
+            purge_summary = Store(home).purge_evidence()
+            print(json.dumps(purge_summary))
             print("Settings preserved. Recording will not re-import pre-purge evidence.")
+            if purge_summary.get("status") == "completed_with_warning":
+                print("Warning: SQLite space reclamation was not completed.")
             return
         if args.command == "reset-alerts":
             if not args.confirm:

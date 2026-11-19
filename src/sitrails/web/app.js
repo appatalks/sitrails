@@ -698,5 +698,5 @@ try {
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
   $("nav-alerts").disabled = false;
   const section = location.hash.slice(1);
-  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section)) await switchSection(section);
+  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) await switchSection(section);
 } catch (e) {error(e.message);}

@@ -787,7 +787,7 @@ def test_restart_and_purge_errors_remain_accessible(
             expect(link).to_have_text("Open restarted recorder")
             if switch_during_reconnect:
                 page.get_by_role("tab", name="Display", exact=True).click()
-            page.clock.fast_forward(31000)
+            page.clock.fast_forward(121000 if action == "purge" else 31000)
             error = page.locator("#startup-error")
             expect(error).to_have_attribute("role", "alert")
             expect(error).to_contain_text("Automatic reconnect timed out", timeout=10000)

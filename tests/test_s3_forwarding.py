@@ -550,6 +550,36 @@ async def test_worker_failure_is_reported_and_stop_is_prompt(settings, caplog):
     assert "synthetic-upload-secret" not in caplog.text
 
 
+async def test_stop_finishes_inflight_upload_without_starting_another(settings):
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowS3(FakeS3):
+        def put_object(self, **kwargs):
+            started.set()
+            release.wait(5)
+            super().put_object(**kwargs)
+
+    store = Store(settings.home)
+    captured(store)
+    captured(store)
+    client = SlowS3()
+    forwarder = S3Forwarder(store, replace(settings, s3_bucket="test-bucket"), client)
+    stop = asyncio.Event()
+    forwarding = asyncio.create_task(asyncio.to_thread(forwarder.forward_once, stop))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        stop.set()
+    finally:
+        release.set()
+        uploaded = await forwarding
+    assert uploaded == 1
+    assert len(client.uploads) == 1
+    assert forwarder.disclosure()["pending_events"] == 1
+
+
 async def test_app_worker_uploads_proxy_events_and_reports_status(settings, monkeypatch):
     client = FakeS3()
     monkeypatch.setattr(

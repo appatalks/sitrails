@@ -984,7 +984,8 @@ async def test_temporary_metrics_checkpoint_failure_rolls_back_events(
             assert app.state.store.trails()["total"] == 1
 
 
-async def test_temporary_metrics_purge_removes_index(settings, metrics_clock):
+@pytest.mark.parametrize("managed", [False, True])
+async def test_temporary_metrics_purge_removes_index(settings, metrics_clock, managed):
     Store(settings.home).save_preferences({"audit_trails_enabled": False})
     app = create_app(replace(settings, otel_enabled=True))
     async with app.router.lifespan_context(app):
@@ -995,7 +996,10 @@ async def test_temporary_metrics_purge_removes_index(settings, metrics_clock):
         with app.state.store.connection() as db:
             assert db.execute("SELECT count(*) FROM metric_checkpoint_revisions").fetchone()[0] == 1
     store = Store(settings.home)
-    store.purge_evidence()
+    operation_id = str(uuid4()) if managed else None
+    if operation_id is not None:
+        store.queue_purge(operation_id)
+    store.purge_evidence(operation_id)
     with store.connection() as db:
         assert db.execute("SELECT count(*) FROM metric_checkpoint_revisions").fetchone()[0] == 0
 

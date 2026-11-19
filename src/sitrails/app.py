@@ -10,7 +10,7 @@ from functools import partial
 from importlib.resources import files
 from itertools import islice
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 import httpx
@@ -62,8 +62,9 @@ RETENTION_INTERVAL_SECONDS = 60.0
 
 
 class LocalBoundary:
-    def __init__(self, app: ASGIApp, port: int):
+    def __init__(self, app: ASGIApp, port: int, startup: StartupManager):
         self.app = app
+        self.startup = startup
         self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -89,6 +90,15 @@ class LocalBoundary:
             await JSONResponse({"detail": "Cross-origin access is not allowed"}, 403)(
                 scope, receive, send
             )
+            return
+        if (
+            self.startup.purge_recovery_blocked and scope["method"] not in ("GET", "HEAD")
+            and scope["path"] not in ("/api/restart", "/api/shutdown")
+        ):
+            response = JSONResponse(
+                {"detail": "Local purge recovery is incomplete; restart to retry"}, 503,
+            )
+            await response(scope, receive, send)
             return
 
         async def secured_send(message: Message) -> None:
@@ -185,6 +195,7 @@ def create_app(
             capture_reasoning=preferences.capture_copilot_reasoning,
         )
     collector_lock = anyio.Lock()
+    control_lock = anyio.Lock()
     eva = (
         EvaCollector(
             settings.eva_db,
@@ -225,51 +236,86 @@ def create_app(
     vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
     retention_checked = -RETENTION_INTERVAL_SECONDS
     retention_catchup = False
+    scan_running = False
+    stop = asyncio.Event()
 
     async def expire_retention() -> None:
         nonlocal retention_checked, retention_catchup
         counts = await anyio.to_thread.run_sync(store.expire_evidence)
         retention_checked = asyncio.get_running_loop().time()
-        # Whole-Trail and temporary deletions can also cause one harmless extra pass.
         retention_catchup = counts["events"] >= MAX_EXPIRED_METRICS_PER_PASS
 
+    async def scan_steps() -> None:
+        if stop.is_set():
+            return
+        current = asyncio.get_running_loop().time()
+        interval = (
+            HOUSEKEEPING_INTERVAL_SECONDS if retention_catchup else RETENTION_INTERVAL_SECONDS
+        )
+        if current - retention_checked >= interval:
+            await expire_retention()
+        if stop.is_set():
+            return
+        if collector is not None:
+            await anyio.to_thread.run_sync(collector.scan)
+        if stop.is_set():
+            return
+        if vscode_usage is not None:
+            await anyio.to_thread.run_sync(vscode_usage.scan)
+        if stop.is_set():
+            return
+        if eva is not None:
+            await anyio.to_thread.run_sync(eva.scan)
+        if stop.is_set():
+            return
+        if lmstudio is not None:
+            await lmstudio.tick()
+        if stop.is_set():
+            return
+        await anyio.to_thread.run_sync(store.scan_threats)
+
     async def scan() -> None:
+        nonlocal scan_running
         async with collector_lock:
-            current = asyncio.get_running_loop().time()
-            interval = (
-                HOUSEKEEPING_INTERVAL_SECONDS if retention_catchup else RETENTION_INTERVAL_SECONDS
-            )
-            if current - retention_checked >= interval:
-                await expire_retention()
-            if collector is not None:
-                await anyio.to_thread.run_sync(collector.scan)
-            if vscode_usage is not None:
-                await anyio.to_thread.run_sync(vscode_usage.scan)
-            if eva is not None:
-                await anyio.to_thread.run_sync(eva.scan)
-            if lmstudio is not None:
-                await lmstudio.tick()
-            await anyio.to_thread.run_sync(store.scan_threats)
+            scan_running = True
+            try:
+                await scan_steps()
+            finally:
+                scan_running = False
 
     async def watch(stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
+                await scan()
+                if not stop.is_set():
+                    startup.stage = "ready"
+            except Exception as exc:
+                startup.stage = "degraded"
+                logging.getLogger("sitrails").error(
+                    "Collector scan failed (%s)", type(exc).__name__,
+                )
+            try:
                 await asyncio.wait_for(stop.wait(), timeout=HOUSEKEEPING_INTERVAL_SECONDS)
             except TimeoutError:
-                await scan()
+                pass
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         store.acquire()
-        stop = asyncio.Event()
         watcher: asyncio.Task[None] | None = None
         s3_watcher: asyncio.Task[None] | None = None
         try:
-            await anyio.to_thread.run_sync(store.recover)
-            await scan()
-            watcher = asyncio.create_task(watch(stop))
-            if s3 is not None:
-                s3_watcher = asyncio.create_task(s3.watch(stop))
+            if store.pending_purge() is not None and not startup.purge_recovery_blocked:
+                raise RuntimeError("Pending local purge requires a managed recorder restart")
+            if not startup.purge_recovery_blocked:
+                startup.stage = "recovering"
+                await anyio.to_thread.run_sync(store.recover)
+                startup.stage = "catching_up"
+                watcher = asyncio.create_task(watch(stop))
+                if s3 is not None:
+                    s3_watcher = asyncio.create_task(s3.watch(stop))
+            else:
+                startup.stage = "purge_incomplete"
             yield
         finally:
             stop.set()
@@ -316,7 +362,7 @@ def create_app(
     app.state.vscode_usage = vscode_usage
     app.state.s3_forwarder = s3
 
-    app.add_middleware(LocalBoundary, port=settings.port)
+    app.add_middleware(LocalBoundary, port=settings.port, startup=startup)
 
     @app.exception_handler(sqlite3.Error)
     async def database_error(request: Request, exc: sqlite3.Error) -> Response:
@@ -331,13 +377,17 @@ def create_app(
     async def ready() -> dict[str, JsonValue]:
         return {
             "service": "sitrails", "version": __version__,
-            "ready": not startup.shutting_down and not startup.restarting,
+            "ready": not startup.shutting_down and not startup.restarting
+            and not startup.purge_recovery_blocked,
+            "stage": startup.stage,
         }
 
     @app.get("/api/status")
     async def status() -> dict[str, JsonValue]:
         degraded = (
-            (settings.proxy_enabled and recorder.degraded)
+            startup.purge_recovery_blocked
+            or startup.stage == "degraded"
+            or (settings.proxy_enabled and recorder.degraded)
             or (collector is not None and collector.state.status == "degraded")
             or (eva is not None and eva.status == "degraded")
             or (lmstudio is not None and lmstudio.status == "degraded")
@@ -463,7 +513,8 @@ def create_app(
                 raise HTTPException(413, "Startup settings exceed 16 KiB")
         try:
             desired = StartupSettings.model_validate(parse_json(bytes(body)))
-            await anyio.to_thread.run_sync(partial(startup.save, desired))
+            async with control_lock:
+                await anyio.to_thread.run_sync(partial(startup.save, desired))
         except S3DependencyUnavailable as exc:
             raise HTTPException(422, str(exc)) from None
         except (ValueError, RecursionError):
@@ -494,38 +545,91 @@ def create_app(
             raise HTTPException(422, "Invalid AWS credential fields") from None
         finally:
             body.clear()
-        try:
-            await anyio.to_thread.run_sync(partial(credential_store.save, credentials))
-        except KeyringUnavailable:
-            raise HTTPException(503, "System keyring is unavailable or locked") from None
-        startup.credentials_changed = True
+        async with control_lock:
+            if startup.restarting or startup.shutting_down:
+                raise HTTPException(
+                    409, "Wait for the recorder transition before changing credentials"
+                )
+            try:
+                await anyio.to_thread.run_sync(partial(credential_store.save, credentials))
+            except KeyringUnavailable:
+                raise HTTPException(503, "System keyring is unavailable or locked") from None
+            startup.credentials_changed = True
         return {"available": True, "stored": True}
 
     @app.delete("/api/s3-credentials")
     async def remove_s3_credentials() -> dict[str, bool]:
-        try:
-            await anyio.to_thread.run_sync(credential_store.remove)
-        except KeyringUnavailable:
-            raise HTTPException(503, "System keyring is unavailable or locked") from None
-        startup.credentials_changed = True
+        async with control_lock:
+            if startup.restarting or startup.shutting_down:
+                raise HTTPException(
+                    409, "Wait for the recorder transition before changing credentials"
+                )
+            try:
+                await anyio.to_thread.run_sync(credential_store.remove)
+            except KeyringUnavailable:
+                raise HTTPException(503, "System keyring is unavailable or locked") from None
+            startup.credentials_changed = True
         return {"available": True, "stored": False}
+
+    @app.get("/api/purge/{operation_id}")
+    async def get_purge_status(operation_id: str) -> dict[str, JsonValue]:
+        try:
+            result = await anyio.to_thread.run_sync(store.purge_status, operation_id)
+        except ValueError:
+            raise HTTPException(422, "Invalid purge operation ID") from None
+        if result is None:
+            raise HTTPException(404, "Purge operation not found")
+        return result
 
     @app.post("/api/purge")
     async def purge_local_evidence(request: Request) -> Response:
         if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
             raise HTTPException(415, "Purge confirmation requires application/json")
         body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > 1024:
-                raise HTTPException(413, "Purge confirmation exceeds 1 KiB")
         try:
-            confirmed = parse_json(bytes(body)) == {"confirm": "purge-local-events"}
+            async with asyncio.timeout(2):
+                async for chunk in request.stream():
+                    body.extend(chunk)
+                    if len(body) > 1024:
+                        raise HTTPException(413, "Purge confirmation exceeds 1 KiB")
+        except TimeoutError:
+            raise HTTPException(408, "Purge confirmation timed out") from None
+        try:
+            payload = parse_json(bytes(body))
         except (ValueError, RecursionError):
-            confirmed = False
-        if not confirmed:
+            payload = None
+        if not isinstance(payload, dict) or payload.get("confirm") != "purge-local-events" or (
+            set(payload) - {"confirm", "operation_id"}
+        ):
             raise HTTPException(422, "Explicit confirmation is required to purge local evidence")
-        async with collector_lock:
+        supplied_id = payload.get("operation_id")
+        if "operation_id" in payload and not isinstance(supplied_id, str):
+            raise HTTPException(422, "Invalid purge operation ID")
+        operation_id = supplied_id if isinstance(supplied_id, str) else str(uuid4())
+        try:
+            existing = store.purge_status(operation_id)
+        except ValueError:
+            raise HTTPException(422, "Invalid purge operation ID") from None
+        if existing is not None:
+            return JSONResponse(
+                {**existing, "purging": True, "url": startup.report()["next_url"]},
+                status_code=202,
+            )
+        try:
+            control_lock.acquire_nowait()
+        except anyio.WouldBlock:
+            raise HTTPException(409, "Recorder settings are changing; try again shortly") from None
+        collector_acquired = False
+        try:
+            collector_lock.acquire_nowait()
+            collector_acquired = True
+        except anyio.WouldBlock:
+            if not scan_running:
+                control_lock.release()
+                raise HTTPException(
+                    409, "Recorder settings are changing; try again shortly"
+                ) from None
+        try:
             if recorder.active:
                 raise HTTPException(409, "Wait for active proxy requests to finish before purging")
             if startup.report()["restart_required"]:
@@ -534,12 +638,28 @@ def create_app(
                 next_url = startup.prepare_restart()
             except (ValueError, OSError) as exc:
                 raise HTTPException(409, str(exc)) from None
+            try:
+                store.queue_purge(operation_id)
+            except (ValueError, OSError, sqlite3.Error):
+                startup.restarting = False
+                raise HTTPException(
+                    409, "Unable to accept purge; another operation may be pending"
+                ) from None
             startup.purge_requested = True
+            startup.purge_operation_id = operation_id
             recorder.configuration_transition = True
+            stop.set()
+            assert startup.restart is not None
+            startup.restart()
             return JSONResponse(
-                {"purging": True, "url": next_url},
-                background=BackgroundTask(startup.restart) if startup.restart else None,
+                {"purging": True, "url": next_url, "operation_id": operation_id,
+                 "status": "accepted", "phase": "stopping"},
+                status_code=202 if supplied_id else 200,
             )
+        finally:
+            if collector_acquired:
+                collector_lock.release()
+            control_lock.release()
 
     @app.post("/api/shutdown")
     async def shutdown_recorder() -> Response:
@@ -696,7 +816,8 @@ def create_app(
         options: Annotated[AlertQuery, Depends()],
     ) -> dict[str, JsonValue]:
         try:
-            await anyio.to_thread.run_sync(store.scan_threats)
+            if not startup.purge_recovery_blocked:
+                await anyio.to_thread.run_sync(store.scan_threats)
             return await anyio.to_thread.run_sync(partial(store.threat_alerts, options))
         except ValueError:
             raise HTTPException(422, "Invalid alert time window") from None
@@ -801,6 +922,10 @@ def create_app(
                     409, "This option was disabled at startup; restart without the CLI restriction"
                 )
         async with collector_lock:
+            if startup.restarting or startup.shutting_down:
+                raise HTTPException(
+                    409, "Wait for the recorder transition before changing settings"
+                )
             recording_change = any(
                 getattr(desired, key) != getattr(preferences, key)
                 for key in capabilities if key != "experimental_secret_detection_enabled"

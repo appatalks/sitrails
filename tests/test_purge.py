@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
@@ -160,10 +163,12 @@ async def test_metric_retention_catches_up_between_housekeeping_scans(
     async with app.router.lifespan_context(app):
         if enable_after_start:
             import httpx
+            from network import wait_for_catch_up
 
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
             ) as client:
+                await wait_for_catch_up(client)
                 preferences = (await client.get("/api/settings")).json()["preferences"]
                 response = await client.put(
                     "/api/settings", json={**preferences, "retention_days": 7},
@@ -266,6 +271,357 @@ def test_purge_frees_evidence_preserves_preferences_and_sets_fresh_epoch(setting
     assert reopened.import_session(batch) == 1
 
 
+def test_purge_preflight_avoids_repeated_path_metadata_reads(settings, monkeypatch):
+    from pathlib import Path
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic payload"})
+    temporary = store.objects.path / ".write-synthetic"
+    temporary.write_bytes(b"temporary")
+    expected_bytes = sum(path.stat().st_size for path in store.objects.path.iterdir())
+    original_stat = Path.stat
+    metadata_reads = []
+
+    def counted_stat(path, *args, **kwargs):
+        if path.parent == store.objects.path:
+            metadata_reads.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counted_stat)
+    result = store.purge_evidence()
+    assert result["objects"] == 2
+    assert result["object_bytes"] == expected_bytes
+    assert len(metadata_reads) <= result["objects"]
+    assert not list(store.objects.path.iterdir())
+
+
+@pytest.mark.parametrize("entry_type", ["symlink", "directory"])
+def test_purge_preflight_rejects_nonregular_object_entries(settings, entry_type):
+    store = Store(settings.home)
+    event = store.append(evidence(), {"content": "synthetic retained payload"})
+    payload = next(store.objects.path.iterdir())
+    unexpected = store.objects.path / ".write-synthetic"
+    if entry_type == "symlink":
+        unexpected.symlink_to(payload)
+    else:
+        unexpected.mkdir()
+    with pytest.raises(OSError, match="Unexpected object-store entry"):
+        store.purge_evidence()
+    assert store.trail(event.trail_id) is not None
+    assert payload.is_file()
+    assert Store(settings.home).capture_after is None
+
+
+def test_purge_reports_warning_when_checkpoint_is_busy(settings, monkeypatch):
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic checkpoint evidence"})
+    original_connection = store.connection
+
+    @contextmanager
+    def short_connection():
+        with original_connection() as db:
+            db.execute("PRAGMA busy_timeout=1")
+            yield db
+
+    monkeypatch.setattr(store, "connection", short_connection)
+    with sqlite3.connect(store.db) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM events").fetchone()[0] == 1
+        result = store.purge_evidence()
+    assert result["status"] == "completed_with_warning"
+    assert result["events"] == 1
+    assert store.trails()["total"] == 0
+    assert not list(store.objects.path.iterdir())
+    assert Store(settings.home).capture_after is not None
+
+
+def test_purge_records_failure_before_deletion(settings):
+    store = Store(settings.home)
+    event = store.append(evidence(), {"content": "synthetic preserved payload"})
+    operation_id = str(uuid4())
+    store.queue_purge(operation_id)
+    unexpected = store.objects.path / "unexpected"
+    unexpected.write_text("unrelated fixture")
+    with pytest.raises(OSError, match="Unexpected object-store entry"):
+        store.purge_evidence(operation_id)
+    assert store.purge_status(operation_id)["status"] == "failed_before_deletion"
+    assert store.pending_purge() is None
+    unexpected.unlink()
+    assert store.purge_evidence(operation_id)["status"] == "failed_before_deletion"
+    assert store.trail(event.trail_id) is not None
+
+
+def test_purge_recovery_preserves_operation_boundary(settings, monkeypatch):
+    from pathlib import Path
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic old payload"})
+    operation_id = str(uuid4())
+    store.queue_purge(operation_id)
+    original_unlink = Path.unlink
+
+    def fail_object_unlink(path, *args, **kwargs):
+        if path.parent == store.objects.path:
+            raise OSError("Synthetic cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_object_unlink)
+        with pytest.raises(OSError, match="Synthetic cleanup failure"):
+            store.purge_evidence(operation_id)
+    assert store.purge_status(operation_id)["status"] == "incomplete"
+    assert store.purge_status(operation_id)["phase"] == "payload_cleanup"
+    assert Store(settings.home).capture_after is not None
+    result = Store(settings.home).purge_evidence(operation_id)
+    assert result["events"] == result["objects"] == 1
+    assert result["status"] == "completed"
+    assert result["phase"] == "completed"
+    assert result["operation_id"] == operation_id
+    assert Store(settings.home).latest_purge()["operation_id"] == operation_id
+    new_event = evidence()
+    Store(settings.home).append(new_event, {"content": "synthetic new payload"})
+    assert Store(settings.home).purge_evidence(operation_id) == result
+    assert Store(settings.home).trail(new_event.trail_id) is not None
+
+
+async def test_purge_operation_id_is_idempotent(settings):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    startup = StartupManager(settings)
+    called = []
+    startup.restart = lambda: called.append(True)
+    app = create_app(settings, startup=startup)
+    operation_id = str(uuid4())
+    body = {"confirm": "purge-local-events", "operation_id": operation_id}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            first = await client.post("/api/purge", json=body)
+            repeat = await client.post("/api/purge", json=body)
+            assert first.status_code == repeat.status_code == 202
+            assert first.json()["operation_id"] == repeat.json()["operation_id"] == operation_id
+            assert app.state.store.pending_purge() == operation_id
+            status = await client.get(f"/api/purge/{operation_id}")
+            assert status.status_code == 200
+            assert status.json()["status"] == "accepted"
+            assert status.json()["phase"] == "stopping"
+            assert called == [True]
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+def test_managed_purge_reports_store_open_failure(settings, monkeypatch):
+    from sitrails.runtime import run_recorder
+
+    managers = []
+    calls = []
+
+    def create_store(home):
+        calls.append(home)
+        if len(calls) == 2:
+            raise OSError("Synthetic storage failure")
+        return Store(home)
+
+    def create_application(configured, startup):
+        managers.append(startup)
+        return object()
+
+    class Server:
+        def __init__(self, config):
+            self.should_exit = False
+
+        def run(self):
+            if len(managers) == 1:
+                managers[-1].prepare_restart()
+                managers[-1].purge_requested = True
+                managers[-1].purge_operation_id = str(uuid4())
+                managers[-1].restart()
+
+    monkeypatch.setattr("sitrails.runtime.Store", create_store)
+    monkeypatch.setattr("sitrails.runtime.create_app", create_application)
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
+    run_recorder(settings, {})
+    assert managers[-1].purge_result["status"] == "failed"
+
+
+def test_managed_start_recovers_pending_purge_before_serving(settings, monkeypatch):
+    from sitrails.runtime import run_recorder
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic pending evidence"})
+    operation_id = str(uuid4())
+    store.queue_purge(operation_id)
+    served = []
+
+    class Server:
+        def __init__(self, config):
+            self.should_exit = False
+
+        def run(self):
+            reopened = Store(settings.home)
+            assert reopened.pending_purge() is None
+            assert reopened.purge_status(operation_id)["status"] == "completed"
+            assert reopened.trails()["total"] == 0
+            served.append(True)
+
+    monkeypatch.setattr("sitrails.runtime.uvicorn.Server", Server)
+    run_recorder(settings, {})
+    assert served == [True]
+
+
+async def test_api_is_available_during_initial_catch_up(settings, monkeypatch):
+    import httpx
+
+    from sitrails.app import create_app
+
+    app = create_app(settings)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_scan():
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(app.state.store, "scan_threats", slow_scan)
+    lifespan = app.router.lifespan_context(app)
+    entering = asyncio.create_task(lifespan.__aenter__())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        done, _ = await asyncio.wait({entering}, timeout=0.5)
+        assert entering in done
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            ready = (await client.get("/api/ready")).json()
+            assert ready["ready"]
+            assert ready["stage"] == "catching_up"
+    finally:
+        release.set()
+        await entering
+        await lifespan.__aexit__(None, None, None)
+
+
+async def test_incomplete_purge_exposes_status_but_blocks_writes(settings, monkeypatch):
+    from pathlib import Path
+
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic incomplete payload"})
+    operation_id = str(uuid4())
+    store.queue_purge(operation_id)
+    original_unlink = Path.unlink
+
+    def fail_object_unlink(path, *args, **kwargs):
+        if path.parent == store.objects.path:
+            raise OSError("Synthetic cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_object_unlink)
+        with pytest.raises(OSError):
+            store.purge_evidence(operation_id)
+    startup = StartupManager(settings)
+    startup.purge_recovery_blocked = True
+    startup.purge_result = store.purge_status(operation_id)
+    app = create_app(settings, startup=startup)
+
+    def forbidden_scan():
+        raise AssertionError("Recovery mode must not run a threat scan")
+
+    monkeypatch.setattr(app.state.store, "scan_threats", forbidden_scan)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            assert (await client.get(f"/api/purge/{operation_id}")).json()["status"] == "incomplete"
+            assert (await client.post("/v1/chat/completions", json={})).status_code == 503
+            assert (await client.put("/api/settings", json={})).status_code == 503
+            assert (await client.get("/api/settings")).status_code == 200
+            assert (await client.get("/api/alerts")).status_code == 200
+            assert not (await client.get("/api/ready")).json()["ready"]
+            assert (await client.get("/api/status")).json()["degraded"]
+
+
+def test_incomplete_purge_recovers_across_process_replacement(settings):
+    import socket
+    import subprocess
+    import sys
+
+    import httpx
+    from network import eventually
+
+    store = Store(settings.home)
+    store.append(evidence(), {"content": "synthetic process recovery payload"})
+    operation_id = str(uuid4())
+    store.queue_purge(operation_id)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    script = """
+from pathlib import Path
+import sys
+from sitrails.config import Settings
+from sitrails.runtime import run_recorder
+original = Path.unlink
+def unlink(path, *args, **kwargs):
+    if path.parent.name == 'objects':
+        raise OSError('synthetic cleanup failure')
+    return original(path, *args, **kwargs)
+if sys.argv[3] == 'fail':
+    Path.unlink = unlink
+run_recorder(Settings(home=Path(sys.argv[1]), port=int(sys.argv[2]),
+    proxy_enabled=False, otel_enabled=True, copilot_auto_discover=False,
+    eva_enabled=False, lmstudio_enabled=False), {})
+"""
+    base = f"http://127.0.0.1:{port}"
+    process = None
+    try:
+        with httpx.Client(trust_env=False, timeout=1) as client:
+            for mode in ("fail", "resume", "check"):
+                process = subprocess.Popen(
+                    [sys.executable, "-c", script, str(settings.home), str(port), mode],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+
+                def available(current_process=process):
+                    if current_process.poll() is not None:
+                        raise AssertionError(current_process.communicate()[0])
+                    try:
+                        return client.get(base + "/api/ready").status_code == 200
+                    except httpx.HTTPError:
+                        return False
+
+                eventually(available, timeout=10)
+                status = client.get(f"{base}/api/purge/{operation_id}").json()
+                if mode == "fail":
+                    assert status["status"] == "incomplete"
+                    assert not client.get(base + "/api/ready").json()["ready"]
+                    assert client.put(base + "/api/settings", json={}).status_code == 503
+                else:
+                    assert status["status"] == "completed"
+                    assert client.get(base + "/api/ready").json()["ready"]
+                    result = client.get(base + "/api/settings").json()["startup"]["purge_result"]
+                    assert result["operation_id"] == operation_id
+                    assert result["status"] == "completed"
+                    assert Store(settings.home).trails()["total"] == 0
+                    assert not list((settings.home / "objects").iterdir())
+                process.terminate()
+                process.communicate(timeout=10)
+                process = None
+    finally:
+        if process is not None:
+            process.kill()
+            process.communicate(timeout=10)
+
+
 async def test_purge_api_requires_confirmation_and_safe_restart(settings):
     import httpx
 
@@ -316,6 +672,215 @@ async def test_purge_api_requires_managed_launch(client):
     response = await http.post("/api/purge", json={"confirm": "purge-local-events"})
     assert response.status_code == 409
     assert not app.state.recorder.configuration_transition
+
+
+async def test_purge_admission_does_not_wait_for_collection(settings, monkeypatch):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    settings = replace(settings, copilot_auto_discover=True)
+    Store(settings.home).save_preferences({"vscode_usage_enabled": True})
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    app = create_app(settings, startup=startup)
+    started = threading.Event()
+    release = threading.Event()
+    usage_scans = []
+
+    def slow_scan():
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(app.state.collector, "scan", slow_scan)
+    monkeypatch.setattr(app.state.vscode_usage, "scan", lambda: usage_scans.append(True))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            scan = asyncio.create_task(client.post("/api/collectors/copilot/scan"))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                response = await asyncio.wait_for(
+                    client.post("/api/purge", json={"confirm": "purge-local-events"}), 0.5,
+                )
+                assert response.status_code == 200
+                assert startup.purge_requested
+                assert not release.is_set()
+            finally:
+                release.set()
+                await scan
+            assert not usage_scans
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_queued_capture_settings_cannot_undo_purge_transition(settings, monkeypatch):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    settings = replace(settings, copilot_auto_discover=True)
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    app = create_app(settings, startup=startup)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_scan():
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(app.state.collector, "scan", slow_scan)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            preferences = (await client.get("/api/settings")).json()["preferences"]
+            scan = asyncio.create_task(client.post("/api/collectors/copilot/scan"))
+            assert await asyncio.to_thread(started.wait, 2)
+            saving = asyncio.create_task(client.put("/api/settings", json=preferences))
+            try:
+                await asyncio.sleep(0.01)
+                response = await client.post("/api/purge", json={"confirm": "purge-local-events"})
+                assert response.status_code == 200
+            finally:
+                release.set()
+                await scan
+            assert (await saving).status_code == 409
+            assert app.state.recorder.configuration_transition
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_purge_confirmation_body_has_deadline(settings):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"confirm":'
+            await asyncio.Event().wait()
+
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    app = create_app(settings, startup=startup)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            response = await asyncio.wait_for(client.post(
+                "/api/purge", content=SlowBody(), headers={"content-type": "application/json"},
+            ), 3)
+            assert response.status_code == 408
+            assert not startup.purge_requested
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_purge_admission_returns_busy_for_database_writer(settings):
+    import time
+
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    app = create_app(settings, startup=startup)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            with sqlite3.connect(app.state.store.db) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                started = time.monotonic()
+                response = await client.post(
+                    "/api/purge", json={"confirm": "purge-local-events"},
+                )
+                assert response.status_code == 409
+                assert time.monotonic() - started < 1.5
+                assert not startup.restarting
+                assert not startup.purge_requested
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_purge_admission_rejects_concurrent_startup_save(settings, monkeypatch):
+    import httpx
+
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager, StartupSettings
+
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    app = create_app(settings, startup=startup)
+    started = threading.Event()
+    release = threading.Event()
+    original_save = startup.save
+
+    def slow_save(desired):
+        started.set()
+        release.wait(5)
+        original_save(desired)
+
+    monkeypatch.setattr(startup, "save", slow_save)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+        ) as client:
+            desired = StartupSettings.from_settings(
+                replace(settings, max_body_bytes=4096),
+            ).model_dump(mode="json")
+            saving = asyncio.create_task(client.put("/api/startup-settings", json=desired))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                response = await asyncio.wait_for(
+                    client.post("/api/purge", json={"confirm": "purge-local-events"}), 0.5,
+                )
+                assert response.status_code == 409
+                assert app.state.store.pending_purge() is None
+            finally:
+                release.set()
+                await saving
+    finally:
+        await app.state.recorder.client.aclose()
+
+
+async def test_purge_restart_is_signalled_when_response_disconnects(settings):
+    from sitrails.app import create_app
+    from sitrails.startup import StartupManager
+
+    startup = StartupManager(settings)
+    called = []
+    startup.restart = lambda: called.append(True)
+    app = create_app(settings, startup=startup)
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/api/purge",
+        "raw_path": b"/api/purge", "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 12345), "server": ("127.0.0.1", 8000),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b'{"confirm":"purge-local-events"}'}
+
+    async def send(message):
+        raise OSError("Synthetic disconnected client")
+
+    try:
+        with pytest.raises(OSError, match="Synthetic disconnected client"):
+            await app(scope, receive, send)
+        assert startup.purge_requested
+        assert called == [True]
+    finally:
+        await app.state.recorder.client.aclose()
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -381,6 +946,57 @@ def test_purge_refuses_running_recorder_and_unexpected_files(settings):
         store.purge_evidence()
     assert store.trails()["total"] == 1
     assert unrelated.read_text() == "not a captured object"
+
+
+def exercise_ambiguous_purge_admission(page):
+        from playwright.sync_api import expect
+
+        page.route("**/api/purge", lambda route: route.abort())
+        page.locator("#purge-open").click()
+        page.locator("#purge-confirm").click()
+        expect(page.locator("#purge-error")).to_contain_text("acceptance is unknown")
+        operation_id = page.evaluate("localStorage.getItem('sitrails-purge-operation')")
+        assert operation_id
+        page.unroute("**/api/purge")
+        submitted = []
+
+        def reject_retry(route):
+                submitted.append(route.request.post_data_json["operation_id"])
+                route.fulfill(status=409, json={"detail": "Synthetic busy response"})
+
+        page.route("**/api/purge", reject_retry)
+        page.locator("#purge-confirm").click()
+        expect(page.locator("#purge-error")).to_contain_text("Synthetic busy response")
+        assert submitted == [operation_id]
+        page.unroute("**/api/purge")
+        page.locator("#purge-cancel").click()
+
+
+def exercise_hung_purge_reconnect(page):
+        from playwright.sync_api import expect
+
+        page.evaluate("""() => {
+            const originalFetch = window.fetch;
+            const originalNow = performance.now.bind(performance);
+            let offset = 0;
+            Object.defineProperty(performance, 'now', {value: () => originalNow() + offset});
+            window.fetch = (input, options) => {
+                if (input === '/api/settings' && options?.signal) {
+                      offset = 121000;
+                    return new Promise((resolve, reject) => {
+                        options.signal.addEventListener('abort', () =>
+                            reject(new DOMException('Aborted', 'AbortError')));
+                    });
+                }
+                return originalFetch(input, options);
+            };
+        }""")
+        page.locator("#purge-open").click()
+        page.locator("#purge-confirm").click()
+        expect(page.locator("#startup-error")).to_contain_text(
+                "Automatic reconnect timed out", timeout=5000,
+        )
+        expect(page.locator("#startup-reconnect")).to_be_visible()
 
 
 @pytest.mark.parametrize("width", [1540, 390])
@@ -472,6 +1088,20 @@ def test_settings_purge_confirmation_and_restart(settings, request, tmp_path, wi
                     expect(page.locator("#purge-result")).to_contain_text(
                         "Local logs purged: 1 events, 1 Trails, and 1 payloads removed"
                     )
+                    def warning_response(route):
+                        response = route.fetch()
+                        payload = response.json()
+                        payload["startup"]["purge_result"]["status"] = "completed_with_warning"
+                        route.fulfill(response=response, json=payload)
+
+                    page.route("**/api/settings", warning_response)
+                    page.reload()
+                    expect(page.locator("#purge-result")).to_contain_text(
+                        "SQLite space reclamation was not completed"
+                    )
+                    page.unroute("**/api/settings")
+                    exercise_ambiguous_purge_admission(page)
+                    exercise_hung_purge_reconnect(page)
                 finally:
                     browser.close()
     finally:
