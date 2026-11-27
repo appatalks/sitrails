@@ -320,9 +320,11 @@ identity without rewriting old evidence. Copilot API-equivalent cost estimates
 use bundled model rates, not account charges or subscription usage, and do not
 send recorded content to pricing providers.
 The Monitoring URLs tab scans available retained event metadata and payloads
-locally for URL-shaped values with any scheme, including temporary evidence, using the selected time
-window and source. Embedded `data:` URLs and common opaque hash identifiers
-are excluded. It displays recorded values as retained, so paths and query
+locally for URL candidates, including temporary evidence, using the selected
+time window and source. Custom schemes require `://`; supported opaque forms
+are `mailto:`, `tel:`, `sms:`, `sip:`, `sips:`, `geo:`, and `magnet:`.
+Local file references, embedded `data:` URLs, and other opaque values are
+excluded. It displays recorded values as retained, so paths and query
 parameters may be sensitive, especially when local redaction is off. URLs are
 not fetched or checked for validity, access, or execution, and text matching can
 produce ambiguous candidates. Uncaptured, truncated, deleted,

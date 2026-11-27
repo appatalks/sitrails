@@ -31,7 +31,10 @@ def test_monitoring_tabs_and_recorded_urls(settings, request, viewport):
         source=Source(type="fixture", name="Fixture", instance="local"),
         actor=Actor(type="human", name="Fixture"),
     )
-    store.append(event, {"content": "Review https://example.test/a?x=1 and https://other.test/x"})
+    store.append(event, {"content": (
+        "Review https://example.test/a?x=1 and https://other.test/x; "
+        "k:d[k] Footprint:** file:/home/example/document"
+    )})
     old = event.model_copy(update={
         "event_id": uuid4(), "timestamp": datetime.now(UTC) - timedelta(days=2),
     })
@@ -58,6 +61,8 @@ def test_monitoring_tabs_and_recorded_urls(settings, request, viewport):
                 expect(page.locator("#monitor-urls")).to_contain_text("https://example.test/a?x=1")
                 expect(page.locator("#monitor-url-status")).to_contain_text("3 distinct URLs")
                 assert page.locator("#monitor-urls a").count() == 0
+                expect(page.locator("#monitor-urls")).not_to_contain_text("Footprint:**")
+                expect(page.locator("#monitor-urls")).not_to_contain_text("file:/home/")
                 page.locator("#window-form").get_by_role("button", name="24h", exact=True).click()
                 expect(page.locator("#monitor-url-status")).to_contain_text("2 distinct URLs")
                 expect(page.locator("#monitor-urls")).not_to_contain_text("https://old.example/path")

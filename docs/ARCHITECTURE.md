@@ -233,9 +233,9 @@ not heuristically merged into invoices.
 
 The separate URLs tab scans retained event envelopes and payload objects on
 demand, including temporary evidence, rather than adding an index or changing
-capture. It groups identical URL-shaped values by event and source, excluding
-embedded `data:` URLs and common opaque hash identifiers, without fetching
-them. Bounded scans fail explicitly when their limits are exceeded.
+capture. It groups hierarchical URL candidates and selected opaque URL forms
+by event and source, excluding local file references and embedded `data:` URLs,
+without fetching them. Bounded scans fail explicitly when their limits are exceeded.
 
 Costs use Decimal arithmetic, an offline verified pricing snapshot, or validated
 local overrides persisted separately from recording preferences. Missing rates,

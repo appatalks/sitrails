@@ -65,7 +65,7 @@ def test_monitoring_urls_scan_recorded_evidence_and_respect_filters(settings, te
     store.append(item, {
         "content": (
             "See (https://example.test/a?x=1). https://example.test/a?x=1 "
-            "file:///tmp/fixture.txt mailto:review@example.test custom:opaque-value"
+            "file:///tmp/fixture.txt mailto:review@example.test custom://host/opaque-value"
         ),
         "nested": json.dumps({"value": "https://nested.example/path"}),
         "exact": "https://punctuation.example/path!",
@@ -80,9 +80,9 @@ def test_monitoring_urls_scan_recorded_evidence_and_respect_filters(settings, te
     assert by_url["https://metadata.example/path"]["events"] == 2
     assert "https://nested.example/path" in by_url
     assert "https://punctuation.example/path!" in by_url
-    assert "file:///tmp/fixture.txt" in by_url
+    assert "file:///tmp/fixture.txt" not in by_url
     assert "mailto:review@example.test" in by_url
-    assert "custom:opaque-value" in by_url
+    assert "custom://host/opaque-value" in by_url
     assert ("https://secret.example/private" in by_url) is not redaction
     assert "https://example.test/a?x=1)." not in by_url
     filtered = monitor.urls(MonitoringQuery(before=(stamp + timedelta(hours=1)).isoformat()))
@@ -124,11 +124,11 @@ def test_recorded_urls_excludes_embedded_data_and_hashes():
     digest = "a" * 64
     content = (
         f"sha256:{digest} data:image/png;base64,AAAA "
-        "https://example.test/a?sha256=abc custom:opaque-value sha256://example.test/path"
+        "https://example.test/a?sha256=abc custom://host/path sha256://example.test/path"
     )
     assert recorded_urls(content) == {
         "https://example.test/a?sha256=abc",
-        "custom:opaque-value",
+        "custom://host/path",
         "sha256://example.test/path",
     }
     assert recorded_urls({
@@ -137,6 +137,38 @@ def test_recorded_urls_excludes_embedded_data_and_hashes():
         "query": "https://example.test/data:image/png;base64,AAAA",
     }) == {
         "ftp://host/a", "https://example.test/data:image/png;base64,AAAA",
+    }
+
+
+def test_recorded_urls_rejects_non_url_labels_and_local_files():
+    from sitrails.monitoring import recorded_urls
+
+    text = (
+        f"{'a' * 32}:{'b' * 32} {'c' * 32}:{'d' * 32} "
+        "k:d[k] Footprint:** NUM:.7f v:0 "
+        "file:/home/example/document file:///tmp/example.txt custom:opaque-value "
+        "https://example.test/a?x=1 custom://host/path mailto:review@example.test"
+    )
+    assert recorded_urls(text) == {
+        "https://example.test/a?x=1",
+        "custom://host/path",
+        "mailto:review@example.test",
+    }
+    assert recorded_urls({
+        "nested": json.dumps({
+            "body": "FTP://example.test/x mailto:user@example.test magnet:?xt=urn:example:123",
+        }),
+        "custom": "custom:///path",
+        "with_url": "label:https://example.test/resource",
+        "invalid": "http:///missing-host https://",
+        "embedded": "data:text/plain,https://embedded.example/path",
+        "local": "FILE://host/path",
+    }) == {
+        "FTP://example.test/x",
+        "mailto:user@example.test",
+        "magnet:?xt=urn:example:123",
+        "custom:///path",
+        "https://example.test/resource",
     }
 
 

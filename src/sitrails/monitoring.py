@@ -21,8 +21,12 @@ from sitrails.timewindow import time_window
 logger = logging.getLogger("sitrails")
 MAX_RECORDS = 50000
 MAX_URLS = 10000
-URL_CANDIDATE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\\]+""")
-HASH_LABELS = {"md5", "sha1", "sha256", "sha384", "sha512"}
+URL_CANDIDATE = re.compile(
+    r"""(?<![A-Za-z0-9+.-])(?:[A-Za-z][A-Za-z0-9+.-]*://|"""
+    r"""(?:mailto|tel|sms|sip|sips|geo|magnet|data|file):)[^\s<>"'`\\]+""",
+    re.IGNORECASE,
+)
+NETWORK_SCHEMES = {"http", "https", "ftp", "ftps", "ssh", "ws", "wss"}
 
 
 def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
@@ -46,11 +50,11 @@ def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
                         url = url[:-1]
             try:
                 parts = urlsplit(url)
-                if parts.scheme == "data" or (
-                    parts.scheme in HASH_LABELS and not parts.netloc
-                ):
+                if parts.scheme in {"data", "file"}:
                     continue
-                if parts.scheme and (parts.netloc or parts.path):
+                if parts.scheme in NETWORK_SCHEMES and not parts.hostname:
+                    continue
+                if parts.scheme and (parts.netloc or parts.path or parts.query):
                     found.add(url)
             except ValueError:
                 continue
