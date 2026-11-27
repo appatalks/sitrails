@@ -851,6 +851,16 @@ def create_app(
                 413 if "exceed" in str(exc) or "Too many" in str(exc) else 400, str(exc)
             ) from None
 
+    @app.get("/api/monitoring/urls")
+    async def monitoring_urls(options: Annotated[MonitoringQuery, Depends()]) -> Response:
+        try:
+            result = await anyio.to_thread.run_sync(partial(monitoring.urls, options))
+        except ValueError as exc:
+            raise HTTPException(
+                413 if "exceeds" in str(exc) else 400, str(exc)
+            ) from None
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/pricing")
     async def get_pricing() -> dict[str, JsonValue]:
         return await anyio.to_thread.run_sync(monitoring.pricing)

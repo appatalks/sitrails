@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -19,6 +20,46 @@ from sitrails.timewindow import time_window
 
 logger = logging.getLogger("sitrails")
 MAX_RECORDS = 50000
+MAX_URLS = 10000
+URL_CANDIDATE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\\]+""")
+
+
+def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
+    if depth > 32:
+        raise ValueError("URL scan exceeds the supported nesting depth")
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for key, child in value.items():
+            found.update(recorded_urls(key, depth + 1))
+            found.update(recorded_urls(child, depth + 1))
+    elif isinstance(value, list):
+        for child in value:
+            found.update(recorded_urls(child, depth + 1))
+    elif isinstance(value, str):
+        for match in URL_CANDIDATE.finditer(value):
+            url = match.group()
+            if value.strip() != url:
+                url = url.rstrip(".,;:!?")
+                for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+                    while url.endswith(closing) and url.count(closing) > url.count(opening):
+                        url = url[:-1]
+            try:
+                parts = urlsplit(url)
+                if parts.scheme and (parts.netloc or parts.path):
+                    found.add(url)
+            except ValueError:
+                continue
+        if value.lstrip().startswith(("{", "[", '"')) and len(value) <= 65536:
+            try:
+                nested = parse_json(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if nested != value:
+                    found.update(recorded_urls(nested, depth + 1))
+    if len(found) > MAX_URLS:
+        raise ValueError("URL scan exceeds 10000 distinct URLs; narrow the time window")
+    return found
 
 
 def counter(value: JsonValue) -> int | None:
@@ -368,6 +409,51 @@ def bucket_start(at: datetime, bucket: str) -> datetime:
 class Monitoring:
     def __init__(self, store: Store):
         self.store = store
+
+    def urls(self, options: MonitoringQuery) -> dict[str, JsonValue]:
+        start, end = time_window(options.after, options.before)
+        conditions = ["(? IS NULL OR timestamp >= ?)", "(? IS NULL OR timestamp < ?)"]
+        params: list[str | int | None] = [start, start, end, end]
+        if options.source:
+            conditions.append("json_extract(envelope, '$.source.type') = ?")
+            params.append(options.source)
+        params.append(MAX_RECORDS + 1)
+        results: dict[str, dict[str, JsonValue]] = {}
+        with self.store.review_connection() as db:
+            rows = db.execute(
+                "SELECT envelope FROM events WHERE " + " AND ".join(conditions)
+                + " ORDER BY seq LIMIT ?", params,
+            ).fetchall()
+            if len(rows) > MAX_RECORDS:
+                raise ValueError("URL scan exceeds 50000 events; narrow the time window")
+            for row in rows:
+                event = Event.model_validate_json(row["envelope"])
+                urls = recorded_urls(event.model_dump(mode="json"))
+                if event.payload_ref is not None:
+                    urls.update(recorded_urls(self.store.object_get(event.payload_ref)))
+                for url in urls:
+                    if url not in results:
+                        results[url] = {
+                            "url": url, "events": 0, "sources": [],
+                            "first_seen": event.timestamp.isoformat(),
+                            "last_seen": event.timestamp.isoformat(),
+                        }
+                    item = results[url]
+                    item["events"] = int(str(item["events"])) + 1
+                    sources = item["sources"]
+                    assert isinstance(sources, list)
+                    if event.source.type not in sources:
+                        sources.append(event.source.type)
+                    at = event.timestamp.isoformat()
+                    item["first_seen"] = min(str(item["first_seen"]), at)
+                    item["last_seen"] = max(str(item["last_seen"]), at)
+                if len(results) > MAX_URLS:
+                    raise ValueError("URL scan exceeds 10000 distinct URLs; narrow the time window")
+        ordered_rows: list[dict[str, JsonValue]] = sorted(
+            results.values(), key=lambda item: str(item["last_seen"]), reverse=True
+        )
+        ordered: list[JsonValue] = [row for row in ordered_rows]
+        return {"urls": ordered, "events_scanned": len(rows)}
 
     def overrides(self) -> PricingOverrides:
         value = self.store.preferences("pricing-overrides")

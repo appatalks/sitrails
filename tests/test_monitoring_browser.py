@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,8 +12,64 @@ from test_monitoring import response
 
 from sitrails.app import create_app
 from sitrails.config import Settings
+from sitrails.models import Actor, Event, Source
 from sitrails.otel import CopilotOTelCollector
 from sitrails.storage import Store
+
+
+@pytest.mark.parametrize(
+    "viewport", [{"width": 1540, "height": 1000}, {"width": 390, "height": 844}]
+)
+def test_monitoring_tabs_and_recorded_urls(settings, request, viewport):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "Review https://example.test/a?x=1 and https://other.test/x"})
+    old = event.model_copy(update={
+        "event_id": uuid4(), "timestamp": datetime.now(UTC) - timedelta(days=2),
+    })
+    store.append(old, {"content": "https://old.example/path"})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=viewport)
+                failures = []
+                page.on("pageerror", lambda error: failures.append(str(error)))
+                page.goto(base)
+                if viewport["width"] < 760:
+                    page.locator("#section-select").select_option("monitoring")
+                else:
+                    page.locator("#nav-monitoring").click()
+                expect(page.locator("#monitor-panel-overview")).to_be_visible()
+                overview = page.locator("#monitor-tab-overview")
+                overview.focus()
+                overview.press("End")
+                expect(page.locator("#monitor-tab-urls")).to_be_focused()
+                expect(page.locator("#monitor-tab-urls")).to_have_attribute("aria-selected", "true")
+                expect(page.locator("#monitor-panel-overview")).to_be_hidden()
+                expect(page.locator("#monitor-urls")).to_contain_text("https://example.test/a?x=1")
+                expect(page.locator("#monitor-url-status")).to_contain_text("3 distinct URLs")
+                assert page.locator("#monitor-urls a").count() == 0
+                page.locator("#window-form").get_by_role("button", name="24h", exact=True).click()
+                expect(page.locator("#monitor-url-status")).to_contain_text("2 distinct URLs")
+                expect(page.locator("#monitor-urls")).not_to_contain_text("https://old.example/path")
+                page.locator("#monitor-tab-urls").press("ArrowLeft")
+                expect(page.locator("#monitor-panel-missing")).to_be_visible()
+                expect(page.locator("#monitor-panel-urls")).to_be_hidden()
+                page.locator("#monitor-tab-calls").click()
+                expect(page.locator("#monitor-panel-calls")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert not failures
+            finally:
+                browser.close()
 
 
 def test_monitoring_time_window_controls_are_shared_and_filter_usage(settings, request):

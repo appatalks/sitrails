@@ -319,6 +319,14 @@ payloads. OTLP responses and receipts are paired by reported trace/span
 identity without rewriting old evidence. Copilot API-equivalent cost estimates
 use bundled model rates, not account charges or subscription usage, and do not
 send recorded content to pricing providers.
+The Monitoring URLs tab scans available retained event metadata and payloads
+locally for URL-shaped values with any scheme, including temporary evidence, using the selected time
+window and source. It displays recorded values as retained, so paths and query
+parameters may be sensitive, especially when local redaction is off. URLs are
+not fetched or checked for validity, access, or execution, and text matching can
+produce ambiguous candidates. Uncaptured, truncated, deleted,
+or redacted content cannot be reconstructed. Scans exceeding 50,000 events or
+10,000 distinct URLs require a narrower window.
 Saved SDK shutdown `modelMetrics` can supply separate cumulative session/model
 token and request counters in metadata-only mode. Only allowlisted numeric
 usage is imported; raw `tokenDetails`, cache contents, and ambiguous

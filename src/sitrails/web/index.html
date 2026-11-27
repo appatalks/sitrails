@@ -241,26 +241,50 @@
       <div class="monitor-heading"><div><div class="eyebrow">MODEL ACTIVITY AND RESOURCE USE</div><h2>Usage monitoring</h2><p>Recorded usage, transparent coverage, estimated—not billed—costs.</p></div><button id="pricing-open" class="button secondary" type="button">Pricing &amp; overrides</button></div>
       <div class="monitor-controls"><label>Capture source<select id="monitor-source"><option value="">All sources</option></select></label><label>Trend buckets<select id="monitor-bucket"><option value="auto">Automatic</option><option value="hour">Hourly</option><option value="day">Daily</option><option value="week">Weekly</option><option value="month">Monthly</option></select></label><label>Chart measure<select id="monitor-measure"><option value="responses">Recorded responses</option><option value="tokens">Reported tokens</option><option value="cost">Estimated USD</option></select></label><button id="monitor-refresh" class="button secondary" type="button">Refresh</button></div>
       <div id="monitor-error" role="alert" hidden></div>
+      <div class="settings-tabs" id="monitor-tabs" role="tablist" aria-label="Monitoring sections">
+        <button id="monitor-tab-overview" type="button" role="tab" aria-selected="true" aria-controls="monitor-panel-overview" tabindex="0">Overview</button>
+        <button id="monitor-tab-calls" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel-calls" tabindex="-1">Per-call usage</button>
+        <button id="monitor-tab-turns" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel-turns" tabindex="-1">Turn usage</button>
+        <button id="monitor-tab-sessions" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel-sessions" tabindex="-1">Session usage</button>
+        <button id="monitor-tab-missing" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel-missing" tabindex="-1">Missing usage</button>
+        <button id="monitor-tab-urls" type="button" role="tab" aria-selected="false" aria-controls="monitor-panel-urls" tabindex="-1">URLs</button>
+      </div>
+      <div id="monitor-panel-overview" role="tabpanel" aria-labelledby="monitor-tab-overview" tabindex="0">
       <div class="monitor-metrics"><div><span>Recorded responses</span><strong id="monitor-responses">—</strong><small id="monitor-model-count"></small></div><div><span>Reported tokens</span><strong id="monitor-tokens">—</strong><small id="monitor-token-split"></small></div><div><span>Estimated cost · USD</span><strong id="monitor-cost">—</strong><small id="monitor-priced"></small></div><div><span>Token coverage</span><strong id="monitor-coverage">—</strong><small id="monitor-missing"></small></div></div>
       <p id="monitor-notice" class="monitor-notice"></p>
       <div class="monitor-charts"><figure class="chart-panel"><figcaption><h3 id="monitor-trend-title">Activity over time</h3><span id="monitor-bucket-label"></span></figcaption><div id="monitor-trend"></div></figure><figure class="chart-panel"><figcaption><h3>Model usage breakdown</h3><span id="monitor-mix-label"></span></figcaption><div class="donut-layout"><div id="monitor-donut"></div><div id="monitor-legend"></div></div></figure></div>
+      <p id="monitor-subscription" class="monitor-notice"></p>
+      </div>
+      <div id="monitor-panel-calls" role="tabpanel" aria-labelledby="monitor-tab-calls" tabindex="0" hidden>
       <section class="monitor-table-panel"><div class="monitor-table-heading"><h3>Reported per-call usage evidence</h3><span id="monitor-rate-date"></span></div><p class="monitor-notice monitor-scope">Values cover the reported subset, not every recorded response. Sources and coverage are shown for each model; a response is not proof of one inference call.</p><div class="monitor-table-scroll"><table id="monitor-models"><thead><tr><th>Model / provider / access</th><th>Responses</th><th>Input</th><th>Output</th><th>Total</th><th>Est. USD</th><th>Coverage / rate basis</th></tr></thead><tbody></tbody></table></div></section>
+      </div>
+      <div id="monitor-panel-turns" role="tabpanel" aria-labelledby="monitor-tab-turns" tabindex="0" hidden>
       <section class="monitor-table-panel" aria-label="Reported turn usage">
         <div class="monitor-table-heading"><h3>Reported turn usage · numeric metadata</h3><span id="monitor-turn-credits"></span></div>
         <p id="monitor-turn-scope" class="monitor-notice monitor-scope"></p>
         <div class="monitor-table-scroll"><table id="monitor-turn-models" class="numeric-usage-table"><thead><tr><th>Model</th><th>Turn receipts</th><th>Input</th><th>Output</th><th>Total</th><th>Scope / latest receipt</th></tr></thead><tbody></tbody></table></div>
       </section>
+      </div>
+      <div id="monitor-panel-sessions" role="tabpanel" aria-labelledby="monitor-tab-sessions" tabindex="0" hidden>
       <section class="monitor-table-panel" aria-label="Cumulative session usage">
         <div class="monitor-table-heading"><h3>Cumulative session usage</h3><span id="monitor-session-count"></span></div>
         <p id="monitor-session-scope" class="monitor-notice"></p>
         <div class="monitor-table-scroll"><table id="monitor-session-models"><thead><tr><th>Model / access</th><th>Sessions</th><th>Requests</th><th>Input</th><th>Output</th><th>Total</th><th>Scope / pricing</th></tr></thead><tbody></tbody></table></div>
       </section>
+      </div>
+      <div id="monitor-panel-missing" role="tabpanel" aria-labelledby="monitor-tab-missing" tabindex="0" hidden>
       <section class="monitor-table-panel" aria-label="Activity without token reports">
         <div class="monitor-table-heading"><h3>Activity without token reports</h3><span id="monitor-activity-count"></span></div>
         <p class="monitor-notice monitor-scope">These records are already included in recorded activity, not additional calls. Some models also have reported usage above. Missing counters are not zero or pending estimates.</p>
         <div class="monitor-table-scroll"><table id="monitor-activity-models"><thead><tr><th>Model / access</th><th>Records</th><th>Capture source</th><th>Why no usage?</th></tr></thead><tbody></tbody></table></div>
       </section>
-      <p id="monitor-subscription" class="monitor-notice"></p>
+      </div>
+      <div id="monitor-panel-urls" role="tabpanel" aria-labelledby="monitor-tab-urls" tabindex="0" hidden>
+        <p class="monitor-notice">URL-shaped values with any scheme found in retained event metadata and captured payloads, within the selected time window and source. Text matching is approximate; candidates may not be valid URLs. Missing, truncated, or unrecorded content cannot be searched. Values reflect local redaction and may contain sensitive paths or parameters. URLs are not opened or verified.</p>
+        <div id="monitor-url-error" role="alert" hidden></div>
+        <div id="monitor-url-status" class="monitor-notice" aria-live="polite"></div>
+        <div class="monitor-table-panel"><div class="monitor-table-scroll"><table id="monitor-urls"><thead><tr><th>Recorded URL</th><th>Events</th><th>Sources</th><th>Last seen</th></tr></thead><tbody></tbody></table></div></div>
+      </div>
     </section>
     <section id="agent-glass-section" aria-label="Agent Glass live model activity" hidden>
       <div class="glass-heading">

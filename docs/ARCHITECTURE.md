@@ -231,6 +231,11 @@ receipts preserve original events and allow old source records to join usage
 observations without rewriting canonical history. Cross-source observations are
 not heuristically merged into invoices.
 
+The separate URLs tab scans retained event envelopes and payload objects on
+demand, including temporary evidence, rather than adding an index or changing
+capture. It groups identical URL-shaped values with any scheme by event and source, without
+fetching them. Bounded scans fail explicitly when their limits are exceeded.
+
 Costs use Decimal arithmetic, an offline verified pricing snapshot, or validated
 local overrides persisted separately from recording preferences. Missing rates,
 incomplete breakdowns, invalid counters, and unsupported modes remain unpriced.

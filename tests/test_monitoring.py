@@ -50,6 +50,74 @@ def test_monitoring_includes_temporary_usage_until_restart(settings):
     assert reopened["summary"]["responses"] == 0
 
 
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_monitoring_urls_scan_recorded_evidence_and_respect_filters(settings, temporary, redaction):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": not temporary, "redaction_enabled": redaction})
+    stamp = datetime(2026, 10, 4, 12, tzinfo=UTC)
+    item = Event(
+        trail_id=uuid4(), timestamp=stamp, kind="user.message", subject="URL fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+        attributes={"link": "https://metadata.example/path"},
+    )
+    store.append(item, {
+        "content": (
+            "See (https://example.test/a?x=1). https://example.test/a?x=1 "
+            "file:///tmp/fixture.txt mailto:review@example.test custom:opaque-value"
+        ),
+        "nested": json.dumps({"value": "https://nested.example/path"}),
+        "exact": "https://punctuation.example/path!",
+        "password": "https://secret.example/private",
+    })
+    later = item.model_copy(update={"event_id": uuid4(), "timestamp": stamp + timedelta(hours=1)})
+    store.append(later, {"content": "https://example.test/a?x=1"})
+    monitor = Monitoring(store)
+    result = monitor.urls(MonitoringQuery())
+    by_url = {row["url"]: row for row in result["urls"]}
+    assert by_url["https://example.test/a?x=1"]["events"] == 2
+    assert by_url["https://metadata.example/path"]["events"] == 2
+    assert "https://nested.example/path" in by_url
+    assert "https://punctuation.example/path!" in by_url
+    assert "file:///tmp/fixture.txt" in by_url
+    assert "mailto:review@example.test" in by_url
+    assert "custom:opaque-value" in by_url
+    assert ("https://secret.example/private" in by_url) is not redaction
+    assert "https://example.test/a?x=1)." not in by_url
+    filtered = monitor.urls(MonitoringQuery(before=(stamp + timedelta(hours=1)).isoformat()))
+    match = next(row for row in filtered["urls"] if row["url"] == "https://example.test/a?x=1")
+    assert match["events"] == 1
+    assert monitor.urls(MonitoringQuery(source="other"))["urls"] == []
+    if temporary:
+        assert Monitoring(Store(settings.home)).urls(MonitoringQuery())["urls"] == []
+
+
+async def test_monitoring_urls_api_is_not_cached_and_validates_window(client):
+    http, app = client
+    response(app.state.store)
+    result = await http.get("/api/monitoring/urls")
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "no-store"
+    assert any(row["url"] == "https://api.openai.com/v1" for row in result.json()["urls"])
+    assert (await http.get("/api/monitoring/urls?after=bad")).status_code == 400
+
+
+def test_monitoring_url_scan_limits_are_explicit(settings, monkeypatch):
+    import sitrails.monitoring as monitoring_module
+
+    store = Store(settings.home)
+    response(store)
+    response(store)
+    monkeypatch.setattr(monitoring_module, "MAX_RECORDS", 1)
+    with pytest.raises(ValueError, match="exceeds 50000 events"):
+        Monitoring(store).urls(MonitoringQuery())
+    monkeypatch.setattr(monitoring_module, "MAX_RECORDS", 10)
+    monkeypatch.setattr(monitoring_module, "MAX_URLS", 1)
+    with pytest.raises(ValueError, match="exceeds 10000 distinct URLs"):
+        monitoring_module.recorded_urls("https://one.example/ https://two.example/")
+
+
 def test_verified_provider_costs_cached_input_and_missing_data(settings):
     store = Store(settings.home)
     response(

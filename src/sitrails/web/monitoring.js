@@ -25,8 +25,57 @@ function valueOf(row, measure) {
   return measure === "tokens" ? Number(row.total_tokens || 0) : measure === "cost" ? Number(row.estimated_cost_usd || 0) : row.responses;
 }
 export function createMonitoring({api, node, windowParams, formatTimestamp, showTrails}) {
-  let report = null, generation = 0, overrides = [], catalog = null;
+  let report = null, generation = 0, urlGeneration = 0, overrides = [], catalog = null;
+  const tabs = ["overview", "calls", "turns", "sessions", "missing", "urls"];
+  let selectedTab = "overview";
   function message(text) {$("monitor-error").textContent = text; $("monitor-error").hidden = !text;}
+  async function refreshUrls() {
+    const current = ++urlGeneration, table = $("monitor-urls").querySelector("tbody");
+    table.replaceChildren();
+    $("monitor-url-error").hidden = true;
+    $("monitor-url-status").textContent = "Scanning retained events…";
+    try {
+      const result = await api(`/api/monitoring/urls?${new URLSearchParams({...windowParams(), source: $("monitor-source").value})}`);
+      if (current !== urlGeneration) return;
+      $("monitor-url-status").textContent = `${number(result.urls.length)} distinct URLs in ${number(result.events_scanned)} scanned events. Event counts are not visits.`;
+      for (const row of result.urls) {
+        const tr = node("tr");
+        tr.append(node("td", row.url), node("td", number(row.events)), node("td", row.sources.map((source) => SOURCE_NAMES[source] || source).join(", ")), node("td", formatTimestamp(row.last_seen)));
+        table.append(tr);
+      }
+      if (!result.urls.length) {
+        const tr = node("tr"), td = node("td", "No URL candidates found in available recorded content.");
+        td.colSpan = 4; tr.append(td); table.append(tr);
+      }
+    } catch (error) {
+      if (current !== urlGeneration) return;
+      $("monitor-url-status").textContent = "";
+      $("monitor-url-error").textContent = error.message; $("monitor-url-error").hidden = false;
+    }
+  }
+  function selectTab(name) {
+    selectedTab = name;
+    for (const tab of tabs) {
+      const selected = tab === name;
+      $(`monitor-tab-${tab}`).setAttribute("aria-selected", String(selected));
+      $(`monitor-tab-${tab}`).tabIndex = selected ? 0 : -1;
+      $(`monitor-panel-${tab}`).hidden = !selected;
+    }
+    if (name === "urls") refreshUrls();
+    else ++urlGeneration;
+  }
+  for (const tab of tabs) $(`monitor-tab-${tab}`).addEventListener("click", () => selectTab(tab));
+  $("monitor-tabs").addEventListener("keydown", (event) => {
+    const index = tabs.findIndex((tab) => document.activeElement === $(`monitor-tab-${tab}`));
+    if (index < 0) return;
+    let next;
+    if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    else return;
+    event.preventDefault(); selectTab(tabs[next]); $(`monitor-tab-${tabs[next]}`).focus();
+  });
   function renderTrend() {
     const measure = $("monitor-measure").value, points = report.trend;
     const label = measure === "tokens" ? "Reported tokens" : measure === "cost" ? "Estimated USD" : "Recorded responses";
@@ -194,6 +243,7 @@ export function createMonitoring({api, node, windowParams, formatTimestamp, show
   }
   async function refresh() {
     const current = ++generation;
+    if (selectedTab === "urls") refreshUrls();
     try {
       const result = await api(`/api/monitoring?${new URLSearchParams({...windowParams(), source: $("monitor-source").value, bucket: $("monitor-bucket").value})}`);
       if (current !== generation) return;
