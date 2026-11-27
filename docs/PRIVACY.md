@@ -321,7 +321,8 @@ use bundled model rates, not account charges or subscription usage, and do not
 send recorded content to pricing providers.
 The Monitoring URLs tab scans available retained event metadata and payloads
 locally for URL-shaped values with any scheme, including temporary evidence, using the selected time
-window and source. It displays recorded values as retained, so paths and query
+window and source. Embedded `data:` URLs and common opaque hash identifiers
+are excluded. It displays recorded values as retained, so paths and query
 parameters may be sensitive, especially when local redaction is off. URLs are
 not fetched or checked for validity, access, or execution, and text matching can
 produce ambiguous candidates. Uncaptured, truncated, deleted,

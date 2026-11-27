@@ -22,6 +22,7 @@ logger = logging.getLogger("sitrails")
 MAX_RECORDS = 50000
 MAX_URLS = 10000
 URL_CANDIDATE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`\\]+""")
+HASH_LABELS = {"md5", "sha1", "sha256", "sha384", "sha512"}
 
 
 def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
@@ -45,6 +46,10 @@ def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
                         url = url[:-1]
             try:
                 parts = urlsplit(url)
+                if parts.scheme == "data" or (
+                    parts.scheme in HASH_LABELS and not parts.netloc
+                ):
+                    continue
                 if parts.scheme and (parts.netloc or parts.path):
                     found.add(url)
             except ValueError:

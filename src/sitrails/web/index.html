@@ -280,7 +280,7 @@
       </section>
       </div>
       <div id="monitor-panel-urls" role="tabpanel" aria-labelledby="monitor-tab-urls" tabindex="0" hidden>
-        <p class="monitor-notice">URL-shaped values with any scheme found in retained event metadata and captured payloads, within the selected time window and source. Text matching is approximate; candidates may not be valid URLs. Missing, truncated, or unrecorded content cannot be searched. Values reflect local redaction and may contain sensitive paths or parameters. URLs are not opened or verified.</p>
+        <p class="monitor-notice">URL-shaped values with any scheme found in retained event metadata and captured payloads, within the selected time window and source. Embedded data URLs and common hash digests are excluded. Text matching is approximate; candidates may not be valid URLs. Missing, truncated, or unrecorded content cannot be searched. Values reflect local redaction and may contain sensitive paths or parameters. URLs are not opened or verified.</p>
         <div id="monitor-url-error" role="alert" hidden></div>
         <div id="monitor-url-status" class="monitor-notice" aria-live="polite"></div>
         <div class="monitor-table-panel"><div class="monitor-table-scroll"><table id="monitor-urls"><thead><tr><th>Recorded URL</th><th>Events</th><th>Sources</th><th>Last seen</th></tr></thead><tbody></tbody></table></div></div>

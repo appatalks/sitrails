@@ -72,6 +72,124 @@ def test_monitoring_tabs_and_recorded_urls(settings, request, viewport):
                 browser.close()
 
 
+@pytest.mark.parametrize(
+    "viewport", [{"width": 1540, "height": 1000}, {"width": 390, "height": 844}]
+)
+def test_monitoring_url_refresh_preserves_results_and_coalesces_scans(settings, request, viewport):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "https://example.test/review"})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=viewport)
+                page.add_init_script("""(() => {
+                    const original = window.setInterval;
+                    window.setInterval = (callback, delay, ...args) => {
+                        if (delay === 5000) {
+                            window.refreshTick = () => callback(...args);
+                            return 2147483646;
+                        }
+                        return original(callback, delay, ...args);
+                    };
+                })()""")
+                page.goto(base)
+                if viewport["width"] < 760:
+                    page.locator("#section-select").select_option("monitoring")
+                else:
+                    page.locator("#nav-monitoring").click()
+                page.locator("#monitor-tab-urls").click()
+                table = page.locator("#monitor-urls")
+                expect(table).to_contain_text("https://example.test/review")
+                page.wait_for_load_state("networkidle")
+                held = []
+                page.route("**/api/monitoring/urls?*", lambda route: held.append(route))
+                with page.expect_request("**/api/monitoring/urls?*"):
+                    page.evaluate("() => window.refreshTick()")
+                expect(table).to_contain_text("https://example.test/review")
+                for _ in range(3):
+                    page.evaluate("() => window.refreshTick()")
+                assert len(held) == 1
+                held[0].continue_()
+                page.unroute("**/api/monitoring/urls?*")
+                expect(page.locator("#monitor-url-status")).to_contain_text("1 distinct URLs")
+                expect(table).to_contain_text("https://example.test/review")
+                page.route(
+                    "**/api/monitoring/urls?*",
+                    lambda route: route.fulfill(status=503, json={"detail": "Synthetic failure"}),
+                    times=1,
+                )
+                page.locator("#monitor-refresh").click()
+                expect(page.locator("#monitor-url-error")).to_have_text("Synthetic failure")
+                expect(page.locator("#monitor-url-status")).to_contain_text("out of date")
+                expect(table).to_contain_text("https://example.test/review")
+                page.locator("#monitor-refresh").click()
+                expect(page.locator("#monitor-url-error")).to_be_hidden()
+                expect(page.locator("#monitor-url-status")).to_contain_text("1 distinct URLs")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+def test_monitoring_url_refresh_ignores_outdated_window_response(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "https://recent.example/path"})
+    old = event.model_copy(update={
+        "event_id": uuid4(), "timestamp": datetime.now(UTC) - timedelta(days=2),
+    })
+    store.append(old, {"content": "https://old.example/path"})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                page.goto(base)
+                page.locator("#nav-monitoring").click()
+                page.locator("#monitor-tab-urls").click()
+                table = page.locator("#monitor-urls")
+                expect(table).to_contain_text("https://old.example/path")
+                page.wait_for_load_state("networkidle")
+                held = []
+
+                def hold_first(route):
+                    if held:
+                        route.continue_()
+                    else:
+                        held.append(route)
+
+                page.route("**/api/monitoring/urls?*", hold_first)
+                with page.expect_request("**/api/monitoring/urls?*"):
+                    page.locator("#monitor-refresh").click()
+                page.locator("#window-form").get_by_role("button", name="24h", exact=True).click()
+                expect(page.locator("#monitor-url-status")).to_contain_text("1 distinct URLs")
+                expect(table).not_to_contain_text("https://old.example/path")
+                with page.expect_response("**/api/monitoring/urls?*"):
+                    held[0].continue_()
+                page.unroute("**/api/monitoring/urls?*")
+                expect(table).to_contain_text("https://recent.example/path")
+                expect(table).not_to_contain_text("https://old.example/path")
+            finally:
+                browser.close()
+
+
 def test_monitoring_time_window_controls_are_shared_and_filter_usage(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

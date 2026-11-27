@@ -118,6 +118,28 @@ def test_monitoring_url_scan_limits_are_explicit(settings, monkeypatch):
         monitoring_module.recorded_urls("https://one.example/ https://two.example/")
 
 
+def test_recorded_urls_excludes_embedded_data_and_hashes():
+    from sitrails.monitoring import recorded_urls
+
+    digest = "a" * 64
+    content = (
+        f"sha256:{digest} data:image/png;base64,AAAA "
+        "https://example.test/a?sha256=abc custom:opaque-value sha256://example.test/path"
+    )
+    assert recorded_urls(content) == {
+        "https://example.test/a?sha256=abc",
+        "custom:opaque-value",
+        "sha256://example.test/path",
+    }
+    assert recorded_urls({
+        "nested": json.dumps({"image": "DATA:image/svg+xml;base64,AAAA", "url": "ftp://host/a"}),
+        "incomplete": "sha256:abc",
+        "query": "https://example.test/data:image/png;base64,AAAA",
+    }) == {
+        "ftp://host/a", "https://example.test/data:image/png;base64,AAAA",
+    }
+
+
 def test_verified_provider_costs_cached_input_and_missing_data(settings):
     store = Store(settings.home)
     response(
