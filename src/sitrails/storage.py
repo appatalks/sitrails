@@ -75,6 +75,9 @@ from sitrails.threats import (
     detect_context_secrets,
     detect_custom,
     ignored_rules,
+    is_pi_reported_error,
+    is_pi_reported_reasoning,
+    is_pi_tool_progress,
     rule_version,
     tool_arguments,
 )
@@ -1912,11 +1915,17 @@ class Store:
             event.source.type == "copilot_otel"
             and event.kind == "assistant.reasoning"
             and event.attributes.get("reasoning_visibility") == "provider_reported_opt_in"
+        ) or (
+            event.source.type == "pi_live"
+            and event.kind == "assistant.reasoning"
+            and event.attributes.get("reasoning_visibility") == "provider_reported_pi_opt_in"
         )
         target = self._evidence_target(event)
         rule_id = "secret-in-output" if target.kind in {
             "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
-        } else "secret-in-context"
+        } or is_pi_reported_reasoning(target) or is_pi_reported_error(target) or (
+            is_pi_tool_progress(target)
+        ) else "secret-in-context"
         with self.connection() as db:
             patterns = [entry.pattern for entry in self._alert_ignores(db)
                         if entry.applies_to(rule_id) and entry.pattern is not None]
@@ -1937,7 +1946,9 @@ class Store:
                 identify=clean.kind in {
                     "model.request", "user.message", "eva.turn.user", "capture.payload",
                     "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
-                },
+                    "session.context",
+                } or is_pi_reported_reasoning(clean) or is_pi_reported_error(clean)
+                or is_pi_tool_progress(clean),
                 on_secret=self._remember_secret if retain_secrets else None,
                 ignore_patterns=patterns,
                 include_originals=local and not self.redaction_enabled,
@@ -1968,7 +1979,10 @@ class Store:
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "capture.payload",
             "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
-        }:
+            "session.context",
+        } or is_pi_reported_reasoning(clean) or is_pi_reported_error(clean) or (
+            is_pi_tool_progress(clean)
+        ):
             with self.connection() as db:
                 experimental_enabled = _experimental_secret_detection_enabled(db)
             clean = clean.model_copy(update={"attributes": {
@@ -2038,8 +2052,8 @@ class Store:
         if clean.kind in {
             "model.request", "user.message", "eva.turn.user", "tool.declared",
             "tool.started", "tool.reported", "tool.completed", "model.response",
-            "assistant.message", "eva.turn.assistant",
-        }:
+            "assistant.message", "eva.turn.assistant", "session.context",
+        } or is_pi_reported_reasoning(clean) or is_pi_reported_error(clean):
             self._recent_inputs[clean.event_id] = clean.model_copy(update={
                 "redactions": {}, "attributes": {
                     key: value for key, value in clean.attributes.items()
@@ -2555,8 +2569,11 @@ class Store:
                     self._relationships(db, [edge])
             model = sanitize(batch.model).value
             stats_events = (
-                [event for event in clean if event.kind != "capture.payload"]
-                if incremental else [event for event, _ in batch.events]
+                [event for event in clean
+                 if event.kind != "capture.payload" and not is_pi_reported_error(event)]
+                if incremental else [
+                    event for event, _ in batch.events if not is_pi_reported_error(event)
+                ]
             )
             if incremental:
                 db.execute(
@@ -2880,6 +2897,9 @@ class Store:
     def filter_temporary_native_preview(self, batch: TrailImport) -> TrailImport:
         if self.audit_trails_enabled or self._temporary is None:
             return batch
+        return self.filter_recorded_preview(batch)
+
+    def filter_recorded_preview(self, batch: TrailImport) -> TrailImport:
         identities = [str(event.event_id) for event, _ in batch.events]
         visible: set[str] = set()
         with self.review_connection() as db:

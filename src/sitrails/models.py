@@ -138,7 +138,7 @@ class EventQuery(StrictModel):
 
 
 class HttpToolMapping(StrictModel):
-    source_type: Literal["openai_proxy", "copilot_session", "copilot_otel"]
+    source_type: Literal["openai_proxy", "copilot_session", "copilot_otel", "pi_session", "pi_live"]
     tool: str = Field(pattern=r"^[A-Za-z0-9_.:/-]{1,100}$")
 
 
@@ -153,6 +153,8 @@ class UserPreferences(StrictModel):
     retention_days: Literal[0, 1, 3, 7, 14, 30, 90] = 0
     capture_content: bool = Field(default=True, strict=True)
     copilot_enabled: bool = Field(default=True, strict=True)
+    pi_enabled: bool = Field(default=True, strict=True)
+    capture_pi_reasoning: bool = Field(default=False, strict=True)
     vscode_usage_enabled: bool = Field(default=False, strict=True)
     capture_copilot_reasoning: bool = Field(default=False, strict=True)
     eva_enabled: bool = Field(default=True, strict=True)
@@ -169,6 +171,8 @@ class UserPreferences(StrictModel):
     def reasoning_requires_content(self) -> UserPreferences:
         if self.capture_copilot_reasoning and not self.capture_content:
             raise ValueError("Visible Copilot reasoning capture requires payload capture")
+        if self.capture_pi_reasoning and not self.capture_content:
+            raise ValueError("Pi reasoning capture requires payload capture")
         if self.outbound_policy_enabled and not self.approved_request_origins:
             raise ValueError("Outbound policy requires at least one approved HTTP origin")
         mappings = [(item.source_type, item.tool) for item in self.http_tool_mappings]

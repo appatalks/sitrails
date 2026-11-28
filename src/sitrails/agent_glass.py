@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from pydantic import JsonValue
 
 from sitrails.models import Event, Status, TrailImport
+from sitrails.pi_stream import preview_text
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import first_line
 
@@ -19,6 +20,8 @@ MAX_SESSION_SNAPSHOT_SIGNATURES = 1024
 MAX_PREVIEW_ACTIVE_REQUESTS = 256
 MAX_SDK_TOOL_CONTEXT_COUNT = 256
 MAX_SDK_TOOL_CONTEXT_BYTES = 256 * 1024
+MAX_PI_PREVIEW_ENTRIES = 128
+MAX_PI_REASONING_BYTES = 256 * 1024
 
 
 def after_cursor(item: dict[str, JsonValue], cursor: int) -> bool:
@@ -90,6 +93,8 @@ class GlassSession:
     sdk_tool_context_truncated: bool = False
     sdk_active_requests: set[str] = field(default_factory=set)
     otel_active_requests: set[tuple[UUID, str]] = field(default_factory=set)
+    pi_active_messages: set[UUID] = field(default_factory=set)
+    pi_reasoning: dict[str, str] = field(default_factory=dict)
     preview_id: UUID = field(default_factory=uuid4)
 
 
@@ -99,10 +104,12 @@ class AgentGlass:
         capture_content: bool,
         max_session_bytes: int,
         capture_copilot_reasoning: bool = False,
+        capture_pi_reasoning: bool = False,
     ):
         self.capture_content = capture_content
         self.max_session_bytes = max_session_bytes
         self.capture_copilot_reasoning = capture_copilot_reasoning
+        self.capture_pi_reasoning = capture_pi_reasoning
         self.sessions: dict[UUID, GlassSession] = {}
         self.request_sessions: dict[UUID, UUID] = {}
         self.copilot_active: dict[UUID, set[str]] = {}
@@ -112,9 +119,13 @@ class AgentGlass:
         self.retired_active_session_count = 0
         self.retired_active_request_limit_count = 0
 
-    def configure(self, capture_content: bool, capture_copilot_reasoning: bool = False) -> None:
+    def configure(
+        self, capture_content: bool, capture_copilot_reasoning: bool = False,
+        capture_pi_reasoning: bool = False,
+    ) -> None:
         self.capture_content = capture_content
         self.capture_copilot_reasoning = capture_copilot_reasoning
+        self.capture_pi_reasoning = capture_pi_reasoning
 
     @staticmethod
     def _content(payload: JsonValue) -> str:
@@ -238,6 +249,203 @@ class AgentGlass:
         if self.capture_content and not streamed and payload is not None:
             content = sanitize(payload, omit_reasoning=False).value
         self._append(session, "complete", content)
+
+    def sync_pi_live(
+        self, trail_id: UUID, message_id: UUID, started_at: datetime, model: str, text: str,
+        *, running: bool, entry_id: str | None = None, thinking: str | None = None,
+        tools: list[dict[str, JsonValue]] | None = None, activity_id: UUID | None = None,
+        result_status: Status = "ok", error: str | None = None,
+    ) -> None:
+        if sum(len(value.encode("utf-8")) for value in (text, thinking or "", error or "")) > (
+            self.max_session_bytes
+        ):
+            raise ValueError("Pi live message exceeds the preview limit")
+        if started_at.tzinfo is None or started_at.utcoffset() is None:
+            raise ValueError("Pi live timestamp must include a timezone")
+        if not model or len(model) > 200:
+            raise ValueError("Invalid Pi live model")
+        if entry_id is not None and (not entry_id or len(entry_id) > 200):
+            raise ValueError("Invalid Pi saved entry identifier")
+        session_id = uuid5(trail_id, "sitrails:agent-glass:pi")
+        session = self.sessions.get(session_id)
+        clean_model = sanitize(model).value
+        assert isinstance(clean_model, str)
+        if session is None:
+            session = GlassSession(
+                session_id=session_id, trail_id=trail_id, agent="Pi", model=clean_model,
+                path="Pi live extension", started_at=started_at.astimezone(UTC).isoformat(),
+                group_key=f"pi:{trail_id}", status="ok",
+            )
+            self.sessions[session_id] = session
+        previous = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
+        previous_model = session.model
+        active_id = activity_id or message_id
+        if running:
+            if (
+                active_id not in session.pi_active_messages
+                and len(session.pi_active_messages) >= MAX_PREVIEW_ACTIVE_REQUESTS
+            ):
+                raise ValueError("Pi live preview exceeds the active-message limit")
+            session.pi_active_messages.add(active_id)
+        else:
+            session.pi_active_messages.discard(active_id)
+        session.model = clean_model
+        session.path = "Pi live extension"
+        session.active_requests = len(session.pi_active_messages)
+        session.status = "active" if session.active_requests else result_status
+        session.last_activity = datetime.now(UTC)
+        live_key = f"pi-live:{message_id}"
+        request_id = (
+            "pi:" + hashlib.sha256(entry_id.encode()).hexdigest()
+            if entry_id is not None else live_key
+        )
+        snapshot: dict[str, JsonValue] = {
+            "request_id": request_id, "status": "active" if running else result_status,
+        }
+        if entry_id is not None:
+            snapshot["replaces_request_id"] = live_key
+        if self.capture_content:
+            complete = entry_id is not None or not running
+            snapshot["response"] = preview_text(text, complete=complete)
+            if error is not None:
+                snapshot["error"] = preview_text(error, complete=True)
+            if thinking is not None and self.capture_pi_reasoning:
+                clean_thinking = preview_text(thinking, complete=complete)
+                snapshot["reasoning"] = clean_thinking
+                if entry_id is not None:
+                    session.pi_reasoning.pop(request_id, None)
+                    session.pi_reasoning[request_id] = clean_thinking
+                    budget = min(self.max_session_bytes, MAX_PI_REASONING_BYTES)
+                    while (
+                        len(session.pi_reasoning) > MAX_PI_PREVIEW_ENTRIES
+                        or sum(
+                            len(value.encode("utf-8")) for value in session.pi_reasoning.values()
+                        ) > budget
+                    ):
+                        session.pi_reasoning.pop(next(iter(session.pi_reasoning)))
+                        session.truncated = True
+        if tools:
+            tool_values: list[JsonValue] = [tool for tool in tools]
+            snapshot["tools"] = sanitize(tool_values).value
+        snapshot_key = (trail_id, live_key)
+        if snapshot_key not in session.snapshot_signatures:
+            live_keys = [
+                key for key in session.snapshot_signatures if key[1].startswith("pi-live:")
+            ]
+            if len(live_keys) >= MAX_PI_PREVIEW_ENTRIES:
+                session.snapshot_signatures.pop(live_keys[0])
+                session.truncated = True
+        if self._admit_snapshot(session, snapshot_key):
+            signature = snapshot_signature(snapshot)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
+                self._append(session, "pi_snapshot", snapshot)
+                session.snapshot_signatures[snapshot_key] = signature
+        self._publish_metadata_change(session, previous, previous_seq)
+        if session.updated_seq == previous_seq and session.model != previous_model:
+            self.cursor += 1
+            session.updated_seq = self.cursor
+        self._trim_sessions()
+
+    def interrupt_pi_live(self, trail_id: UUID, activity_id: UUID) -> None:
+        session_id = uuid5(trail_id, "sitrails:agent-glass:pi")
+        session = self.sessions.get(session_id)
+        if session is None or activity_id not in session.pi_active_messages:
+            return
+        previous = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
+        session.pi_active_messages.discard(activity_id)
+        session.active_requests = len(session.pi_active_messages)
+        session.status = "active" if session.active_requests else "error"
+        session.truncated = True
+        self._publish_metadata_change(session, previous, previous_seq)
+
+    def sync_pi(self, batch: TrailImport) -> None:
+        if not batch.events:
+            return
+        snapshots: dict[str, dict[str, JsonValue]] = {}
+        for event, payload in batch.events:
+            original = event.attributes.get("original_event_id")
+            if not isinstance(original, str):
+                continue
+            key = hashlib.sha256(original.encode()).hexdigest()
+            snapshot = snapshots.setdefault(key, {
+                "request_id": f"pi:{key}", "status": event.status,
+            })
+            if event.kind == "session.context" and self.capture_content:
+                context = sanitize(payload).value
+                snapshot["context"] = json.dumps(context, ensure_ascii=True)
+            elif event.kind == "user.message" and self.capture_content:
+                snapshot["input"] = self._content(payload)
+            elif event.kind == "assistant.message":
+                snapshot["status"] = event.status
+                if self.capture_content:
+                    snapshot["response"] = self._content(payload)
+            elif event.kind == "assistant.error":
+                snapshot["status"] = event.status
+                if self.capture_content:
+                    snapshot["error"] = self._content(payload)
+            elif event.kind in {"tool.declared", "tool.completed"}:
+                tools = snapshot.setdefault("tools", [])
+                assert isinstance(tools, list)
+                tool: dict[str, JsonValue] = {
+                    "name": event.actor.name,
+                    "call_id": event.attributes.get("tool_call_id"),
+                    "status": (
+                        "requested" if event.kind == "tool.declared"
+                        else "reported error" if event.status == "error" else "reported result"
+                    ),
+                    "timestamp": event.timestamp.isoformat(),
+                    "timestamp_precision": (
+                        "model_response" if event.kind == "tool.declared" else "session_log"
+                    ),
+                }
+                if self.capture_content and isinstance(payload, dict):
+                    if event.kind == "tool.declared":
+                        tool["arguments"] = payload.get("arguments")
+                    else:
+                        tool["result"] = payload.get("content")
+                tools.append(tool)
+        if not snapshots:
+            return
+        selected = list(snapshots)[-MAX_PI_PREVIEW_ENTRIES:]
+        session_id = uuid5(batch.trail_id, "sitrails:agent-glass:pi")
+        session = self.sessions.get(session_id)
+        clean_model = sanitize(batch.model).value
+        assert isinstance(clean_model, str)
+        if session is None:
+            session = GlassSession(
+                session_id=session_id, trail_id=batch.trail_id, agent="Pi",
+                model=clean_model, path="Pi saved session", started_at=batch.started_at.isoformat(),
+                group_key=f"pi:{batch.trail_id}", status="ok",
+            )
+            self.sessions[session_id] = session
+        previous_metadata = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
+        previous_model = session.model
+        session.model = clean_model
+        session.last_activity = datetime.now(UTC)
+        session.truncated |= batch.truncated or len(snapshots) > MAX_PI_PREVIEW_ENTRIES
+        retained = {(batch.trail_id, key) for key in selected}
+        session.snapshot_signatures = {
+            key: value for key, value in session.snapshot_signatures.items()
+            if key in retained or key[1].startswith("pi-live:")
+        }
+        for key in selected:
+            reasoning = session.pi_reasoning.get(f"pi:{key}")
+            if reasoning is not None and self.capture_pi_reasoning and self.capture_content:
+                snapshots[key]["reasoning"] = reasoning
+            clean = sanitize(snapshots[key]).value
+            snapshot_key = (batch.trail_id, key)
+            signature = snapshot_signature(clean)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
+                self._append(session, "pi_snapshot", clean)
+                session.snapshot_signatures[snapshot_key] = signature
+        self._publish_metadata_change(session, previous_metadata, previous_seq)
+        if session.updated_seq == previous_seq and session.model != previous_model:
+            self.cursor += 1
+            session.updated_seq = self.cursor
+        self._trim_sessions()
 
     def sync_copilot(self, batch: TrailImport) -> None:
         if not batch.events:
@@ -883,6 +1091,7 @@ class AgentGlass:
             "cursor": self.cursor,
             "capture_content": self.capture_content,
             "capture_copilot_reasoning": self.capture_copilot_reasoning,
+            "capture_pi_reasoning": self.capture_pi_reasoning,
             "retired_session_count": self.retired_session_count,
             "retired_active_session_count": self.retired_active_session_count,
             "retired_active_request_limit_count": self.retired_active_request_limit_count,
@@ -1005,7 +1214,7 @@ class AgentGlass:
             candidate = ""
             if kind == "request":
                 candidate = self._user_input(payload)
-            elif kind == "copilot_snapshot" and isinstance(payload, dict):
+            elif kind in {"copilot_snapshot", "pi_snapshot"} and isinstance(payload, dict):
                 candidate = self._content(payload.get("user_input", payload.get("input")))
             if candidate:
                 session.title = self._short_title(candidate)

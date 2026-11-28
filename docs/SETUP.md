@@ -55,6 +55,7 @@ settings. Never request credentials or raw transcripts in an agent chat.
 | --- | --- | --- |
 | VS Code / Copilot, Stable or Insiders | [VS Code setup and verification](VSCODE_SETUP.md) | Saved sessions, extension-host OTEL, and native Agent Host OTEL are separate sources. |
 | Copilot CLI / SDK session files | [Read-only session collector](ADAPTERS.md#read-only-vs-code--copilot-collector) | Verify the persisted format is supported; not every CLI or SDK version is guaranteed. |
+| Pi coding agent | Automatic saved-session discovery; run `sitrails install-pi-extension` and reload Pi for live events | Recently active saved files include earlier history. Live events are best-effort and reported, not independent execution observations. See [Pi adapter](ADAPTERS.md#pi-live-extension). |
 | EVA conversations and memory lineage | [Supported adapters](ADAPTERS.md) | Capture depends on supported local EVA evidence and source access. |
 | LM Studio model diagnostics | [Supported adapters](ADAPTERS.md) | Diagnostics do not guarantee complete conversation or tool capture. |
 | Another harness with compatible OpenTelemetry export | [OTLP receiver contract](ADAPTERS.md) | Check export protocol and schema compatibility, then verify receipt; exporter availability alone is insufficient. |

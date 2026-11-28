@@ -20,7 +20,7 @@ with evidence you can inspect.
 - Review alerts for recognized secrets, sensitive files, and risky command patterns.
 - Explore reported tokens, activity trends, and estimated costs where available.
 
-Sitrails works with **VS Code / Copilot**, **EVA**, **LM Studio**, and an optional
+Sitrails works with **VS Code / Copilot**, **Pi**, **EVA**, **LM Studio**, and an optional
 **OpenAI-compatible proxy**. [Capture coverage varies](docs/BENEFITS_AND_GAPS.md).
 Alerts are investigative signals, not proof of malicious activity or execution;
 Sitrails does not block actions.
@@ -46,6 +46,11 @@ Start with the [setup guide for your AI tools](docs/SETUP.md) to choose one or
 multiple integrations on Windows, macOS, or Linux. The
 [VS Code guide](docs/VSCODE_SETUP.md) covers Copilot-specific setup; the
 [technical guide](docs/TECHNICAL_GUIDE.md) covers advanced configuration.
+
+For live Pi activity, run `sitrails install-pi-extension` once, then reload or
+restart Pi. The extension sends reported events to the local recorder; saved
+session discovery still works without it. See the [Pi adapter](docs/ADAPTERS.md#read-only-pi-collector)
+for privacy, limits, and coverage.
 
 ### Let your agent set it up
 

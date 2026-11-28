@@ -19,6 +19,69 @@ listing. Stream normalization handles SSE framing, choices, deltas, fragmented
 tool calls, usage, error frames, and completion markers. Unknown/malformed
 stream forms are forwarded but their body capture is omitted.
 
+## Read-only Pi collector
+
+Automatic discovery checks `~/.pi/agent/sessions` for recently active JSONL
+session files. It polls every two seconds and imports the complete eligible
+file, including older entries; untouched files older than five minutes at
+startup are skipped. **Observe Pi sessions and live events** controls both
+saved and live capture. Automatic discovery must also be enabled at startup.
+
+Session versions 2 and 3 supply user and assistant text, system-context
+sections, tool declarations and results, reported model, and supported usage
+counters. Non-text media and unsupported entry types are omitted; unsupported
+entries are counted in status. Source parent links are recorded only when both
+supported entries are present. Saved entries are not token-by-token streams and
+do not independently prove execution.
+
+Each changed file is reread as a bounded snapshot: 64 MiB per file, 100,000
+JSONL records and 10,000 normalized events. Incomplete final lines wait for
+completion, and malformed, oversized or unsupported files degrade collector
+status. Saved source files are read-only.
+
+### Pi live extension
+
+Run `sitrails install-pi-extension` once to install the extension in Pi's
+global agent directory; Pi must reload or restart to activate it. The command
+respects `PI_CODING_AGENT_DIR` or accepts `--agent-dir`, and refuses to overwrite
+a different existing file. Pi's `--no-extensions` disables automatic loading.
+If Sitrails uses a nondefault data directory, set `SITRAILS_HOME` in Pi's
+environment to that same directory.
+
+The extension sends Pi-reported live message snapshots and tool start, progress,
+and completion reports to an authenticated loopback endpoint. It reads a
+private `pi-live.json` connection file created while the recorder runs. The
+file contains a per-run token; do not share it. The extension does not route
+model requests or block tools. It warns in Pi if delivery fails, and the
+recorder reports observed sequence gaps and missing heartbeats. Live and saved
+tool reports can represent the same activity; their counts do not prove
+distinct executions. In-memory sessions are supported by the extension even
+though they have no discoverable session file.
+
+Completed messages are correlated only using the exact saved entry returned by
+Pi; Sitrails does not match by timestamp. If that entry cannot be identified,
+the extension reports a gap rather than guessing. Agent Glass uses sanitized
+snapshots; an unfinished trailing token is held back until a boundary to reduce
+fragmented-secret leakage. Redaction remains best-effort. The extension limits
+each frame to 2 MiB and its pending queue to 128 frames and 8 MiB; the recorder
+also enforces its configured body limit. Queue overflow, disconnection,
+unsupported message types, and a Pi process crash can leave capture incomplete.
+Heartbeats are sent every five seconds and a missing live stream is reported
+after 30 seconds. Limits and errors do not establish complete capture.
+After a reconnect with missed events, a purge, retention resumption, or enabling
+content or Pi thinking capture, an in-progress message begun before the new
+recording boundary is withheld; capture resumes with a new eligible message.
+This avoids restoring earlier partial content.
+
+Provider-reported Pi thinking is excluded by default. **Settings > Recording >
+Capture Pi provider-reported thinking** is a separate opt-in requiring payload
+capture. It may include text hidden in Pi's UI and is not proof of complete or
+visible model reasoning. Pi's non-text media and unreported internal reasoning
+remain excluded. Supported usage counters are reported separately; Pi cache
+read/write counts are included in normalized input totals, and invalid reports
+remain invalid rather than being guessed. Provider-reported costs and usage
+from unsupported entry types are not captured.
+
 ## Read-only VS Code / Copilot collector
 
 Verified on 2026-10-04 against local structural metadata and public sources:

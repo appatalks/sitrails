@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -44,6 +45,8 @@ from sitrails.models import (
 from sitrails.monitoring import Monitoring
 from sitrails.otel import CopilotOTelCollector, OTelFormatError
 from sitrails.otel_metrics import CopilotOTelMetricsCollector
+from sitrails.pi import PiCollector
+from sitrails.pi_stream import PiLiveReceiver, publish_connection, remove_connection
 from sitrails.proxy import Recorder
 from sitrails.redaction import parse_json, pattern_signature, sanitize, validate_ignore_pattern
 from sitrails.s3_credentials import KeyringUnavailable, S3Credentials, S3CredentialStore
@@ -132,6 +135,7 @@ def create_app(
     defaults = UserPreferences(
         capture_content=settings.capture_content,
         copilot_enabled=settings.copilot_auto_discover or settings.copilot_sessions is not None,
+        pi_enabled=settings.copilot_auto_discover,
         eva_enabled=settings.eva_enabled,
         lmstudio_enabled=settings.lmstudio_enabled,
     )
@@ -143,6 +147,8 @@ def create_app(
         "experimental_secret_detection_enabled": True,
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
+        "pi_enabled": settings.copilot_auto_discover,
+        "capture_pi_reasoning": settings.copilot_auto_discover and settings.capture_content,
         "vscode_usage_enabled": settings.copilot_auto_discover,
         "capture_copilot_reasoning": defaults.copilot_enabled and settings.capture_content,
         "eva_enabled": settings.eva_enabled,
@@ -170,6 +176,7 @@ def create_app(
         preferences.capture_content,
         settings.max_body_bytes,
         preferences.capture_copilot_reasoning,
+        preferences.capture_pi_reasoning,
     )
     recorder = Recorder(
         replace(settings, capture_content=preferences.capture_content),
@@ -195,6 +202,16 @@ def create_app(
             on_session_update=agent_glass.sync_copilot,
             capture_reasoning=preferences.capture_copilot_reasoning,
         )
+    pi = (
+        PiCollector(
+            store, preferences.capture_content, settings.max_body_bytes,
+            on_session_update=agent_glass.sync_pi,
+        )
+        if preferences.pi_enabled else None
+    )
+    pi_live = PiLiveReceiver(pi, agent_glass, settings.max_body_bytes) if pi else None
+    pi_token = secrets.token_hex(32)
+    pi_connection_published = False
     collector_lock = anyio.Lock()
     control_lock = anyio.Lock()
     eva = (
@@ -238,6 +255,7 @@ def create_app(
     retention_checked = -RETENTION_INTERVAL_SECONDS
     retention_catchup = False
     scan_running = False
+    pi_live_waiters = 0
     stop = asyncio.Event()
 
     async def expire_retention() -> None:
@@ -259,6 +277,14 @@ def create_app(
             return
         if collector is not None:
             await anyio.to_thread.run_sync(collector.scan)
+        if stop.is_set():
+            return
+        if pi is not None:
+            await anyio.to_thread.run_sync(pi.scan)
+        if stop.is_set():
+            return
+        if pi_live is not None and not pi_live_waiters:
+            await anyio.to_thread.run_sync(pi_live.expire)
         if stop.is_set():
             return
         if vscode_usage is not None:
@@ -302,6 +328,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        nonlocal pi_connection_published
         store.acquire()
         watcher: asyncio.Task[None] | None = None
         s3_watcher: asyncio.Task[None] | None = None
@@ -309,6 +336,12 @@ def create_app(
             if store.pending_purge() is not None and not startup.purge_recovery_blocked:
                 raise RuntimeError("Pending local purge requires a managed recorder restart")
             if not startup.purge_recovery_blocked:
+                if pi_live is not None:
+                    await anyio.to_thread.run_sync(
+                        publish_connection, settings.home, settings.port, pi_token,
+                        preferences.capture_content, preferences.capture_pi_reasoning,
+                    )
+                    pi_connection_published = True
                 startup.stage = "recovering"
                 await anyio.to_thread.run_sync(store.recover)
                 startup.stage = "catching_up"
@@ -342,7 +375,13 @@ def create_app(
                                 vscode_usage.close()
                             await client.aclose()
                             try:
-                                store.close_temporary()
+                                try:
+                                    if pi_connection_published:
+                                        await anyio.to_thread.run_sync(
+                                            remove_connection, settings.home, pi_token,
+                                        )
+                                finally:
+                                    store.close_temporary()
                             finally:
                                 store.release()
 
@@ -358,6 +397,8 @@ def create_app(
     app.state.recorder = recorder
     app.state.agent_glass = agent_glass
     app.state.collector = collector
+    app.state.pi = pi
+    app.state.pi_live = pi_live
     app.state.eva = eva
     app.state.lmstudio = lmstudio
     app.state.vscode_usage = vscode_usage
@@ -390,6 +431,8 @@ def create_app(
             or startup.stage == "degraded"
             or (settings.proxy_enabled and recorder.degraded)
             or (collector is not None and collector.state.status == "degraded")
+            or (pi is not None and pi.status == "degraded")
+            or (pi_live is not None and pi_live.coverage_gaps > 0)
             or (eva is not None and eva.status == "degraded")
             or (lmstudio is not None and lmstudio.status == "degraded")
             or (vscode_usage is not None and vscode_usage.status == "degraded")
@@ -399,6 +442,10 @@ def create_app(
             observing.extend(["Model requests and responses", "Tool-call declarations"])
         if collector is not None:
             observing.append("Copilot persisted messages and tool reports (read-only)")
+        if pi is not None:
+            observing.append("Pi persisted messages and tool reports (read-only)")
+        if pi_live is not None and pi_live.accepted:
+            observing.append("Pi live extension events (session-reported)")
         if vscode_usage is not None:
             observing.append("VS Code numeric turn usage and reported Copilot credits (read-only)")
         if eva is not None and eva.status == "watching":
@@ -412,6 +459,7 @@ def create_app(
         enabled = (
             settings.proxy_enabled
             or collector is not None
+            or pi is not None
             or eva is not None
             or lmstudio is not None
             or otel is not None
@@ -422,7 +470,8 @@ def create_app(
             "recording": enabled and not degraded,
             "paused": not enabled,
             "degraded": degraded,
-            "coverage_gaps": collector.coverage_gaps if collector else 0,
+            "coverage_gaps": (collector.coverage_gaps if collector else 0)
+            + (pi_live.coverage_gaps if pi_live else 0),
             "proxy_enabled": settings.proxy_enabled,
             "audit_trails_enabled": store.audit_trails_enabled,
             "temporary_retention": await anyio.to_thread.run_sync(
@@ -432,6 +481,8 @@ def create_app(
             "s3_forwarding": await anyio.to_thread.run_sync(s3.disclosure)
             if s3 else {"enabled": False},
             "copilot": collector.disclosure() if collector else {"enabled": False},
+            "pi": pi.disclosure() if pi else {"enabled": False},
+            "pi_live": pi_live.disclosure() if pi_live else {"enabled": False},
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
             "vscode_usage": vscode_usage.disclosure() if vscode_usage else {"enabled": False},
@@ -452,6 +503,7 @@ def create_app(
             "upstream": settings.upstream,
             "capture_content": preferences.capture_content,
             "capture_copilot_reasoning": preferences.capture_copilot_reasoning,
+            "capture_pi_reasoning": preferences.capture_pi_reasoning,
             "max_body_bytes": settings.max_body_bytes,
             "otel_max_body_bytes": settings.otel_max_body_bytes,
             "otel_enabled": settings.otel_enabled,
@@ -886,7 +938,8 @@ def create_app(
 
     @app.put("/api/settings")
     async def update_settings(request: Request) -> dict[str, JsonValue]:
-        nonlocal preferences, collector, eva, lmstudio, vscode_usage
+        nonlocal preferences, collector, pi, pi_live, pi_connection_published
+        nonlocal eva, lmstudio, vscode_usage
         if startup.restarting:
             raise HTTPException(409, "Restart is in progress; retry after reconnecting")
         body = bytearray()
@@ -900,6 +953,7 @@ def create_app(
                 submitted = {
                     **{field: getattr(preferences, field) for field in (
                         "outbound_policy_enabled", "approved_request_origins", "http_tool_mappings",
+                        "pi_enabled", "capture_pi_reasoning",
                     )},
                     **submitted,
                 }
@@ -972,12 +1026,51 @@ def create_app(
                 ) from None
             recorder.configuration_transition = recording_change
             try:
-                await anyio.to_thread.run_sync(
-                    partial(
-                        store.save_preferences,
-                        desired.model_dump(mode="json"),
-                    )
+                previous_connection = pi_connection_published
+                connection_changed = recording_change and (
+                    desired.pi_enabled != preferences.pi_enabled
+                    or desired.capture_content != preferences.capture_content
+                    or desired.capture_pi_reasoning != preferences.capture_pi_reasoning
                 )
+                if connection_changed:
+                    try:
+                        if desired.pi_enabled:
+                            await anyio.to_thread.run_sync(
+                                publish_connection, settings.home, settings.port, pi_token,
+                                desired.capture_content, desired.capture_pi_reasoning,
+                            )
+                        elif previous_connection:
+                            await anyio.to_thread.run_sync(
+                                remove_connection, settings.home, pi_token,
+                            )
+                    except (OSError, ValueError):
+                        raise HTTPException(
+                            409, "Pi connection could not be updated; settings were not saved"
+                        ) from None
+                try:
+                    await anyio.to_thread.run_sync(
+                        partial(store.save_preferences, desired.model_dump(mode="json"))
+                    )
+                except (OSError, ValueError, sqlite3.Error):
+                    if connection_changed:
+                        try:
+                            if previous_connection:
+                                await anyio.to_thread.run_sync(
+                                    publish_connection, settings.home, settings.port, pi_token,
+                                    preferences.capture_content, preferences.capture_pi_reasoning,
+                                )
+                            elif desired.pi_enabled:
+                                await anyio.to_thread.run_sync(
+                                    remove_connection, settings.home, pi_token,
+                                )
+                        except (OSError, ValueError):
+                            startup.stage = "degraded"
+                            logging.getLogger("sitrails").error(
+                                "Pi connection rollback failed; restart the recorder"
+                            )
+                    raise
+                if connection_changed:
+                    pi_connection_published = desired.pi_enabled
                 if recording_change:
                     if lmstudio is not None:
                         await lmstudio.close()
@@ -986,6 +1079,21 @@ def create_app(
                     if vscode_usage is not None:
                         vscode_usage.close()
                     collector = new_collector
+                    pi = (
+                        PiCollector(
+                            store, desired.capture_content, settings.max_body_bytes,
+                            on_session_update=agent_glass.sync_pi,
+                        )
+                        if desired.pi_enabled else None
+                    )
+                    if pi is None:
+                        if pi_live is not None:
+                            pi_live.close()
+                        pi_live = None
+                    elif pi_live is None:
+                        pi_live = PiLiveReceiver(pi, agent_glass, settings.max_body_bytes)
+                    else:
+                        pi_live.configure(pi, desired.capture_pi_reasoning)
                     vscode_usage = (
                         VSCodeUsageCollector(store) if desired.vscode_usage_enabled else None
                     )
@@ -1014,6 +1122,7 @@ def create_app(
                     agent_glass.configure(
                         desired.capture_content,
                         desired.capture_copilot_reasoning,
+                        desired.capture_pi_reasoning,
                     )
                     if otel is not None and otel_metrics is not None:
                         otel.configure(
@@ -1021,6 +1130,8 @@ def create_app(
                             desired.capture_copilot_reasoning,
                         )
                     app.state.collector = collector
+                    app.state.pi = pi
+                    app.state.pi_live = pi_live
                     app.state.eva = eva
                     app.state.lmstudio = lmstudio
                     app.state.vscode_usage = vscode_usage
@@ -1177,6 +1288,45 @@ def create_app(
     if settings.proxy_enabled:
         for path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
             app.add_api_route(path, recorder.proxy, methods=["POST"])
+
+    @app.post("/api/pi/live")
+    async def pi_live_event(request: Request) -> dict[str, JsonValue]:
+        nonlocal pi_live_waiters
+        token = request.headers.get("x-sitrails-pi-token", "")
+        if not token.isascii() or not secrets.compare_digest(token, pi_token):
+            raise HTTPException(401, "Invalid Pi live connection")
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != (
+            "application/json"
+        ):
+            raise HTTPException(415, "Pi live events require JSON")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > settings.max_body_bytes:
+                if pi_live is not None:
+                    pi_live.gap("Pi live event exceeds the configured body limit")
+                raise HTTPException(413, "Pi live event exceeds the configured body limit")
+            body.extend(chunk)
+        try:
+            value = parse_json(bytes(body))
+        except (ValueError, UnicodeError, RecursionError):
+            logging.getLogger("sitrails").warning("Rejected malformed Pi live JSON")
+            raise HTTPException(400, "Invalid Pi live JSON") from None
+        pi_live_waiters += 1
+        try:
+            async with collector_lock:
+                if pi_live is None or startup.restarting or startup.shutting_down:
+                    raise HTTPException(409, "Pi live capture is unavailable")
+                try:
+                    await anyio.to_thread.run_sync(pi_live.ingest, value)
+                except CaptureFormatError as exc:
+                    pi_live.gap(str(exc))
+                    raise HTTPException(400, str(exc)) from None
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    pi_live.gap(f"Pi live recording failed ({type(exc).__name__})")
+                    raise HTTPException(503, "Pi live recording failed; check storage") from None
+        finally:
+            pi_live_waiters -= 1
+        return {"accepted": True}
 
     if otel is not None and otel_metrics is not None:
 

@@ -81,6 +81,7 @@
         <optgroup label="Capture source">
           <option value="source:copilot_otel">Copilot Chat telemetry</option>
           <option value="source:copilot_session">Saved Copilot sessions</option>
+          <option value="source:pi_session">Saved Pi sessions</option>
           <option value="source:eva_sqlite">EVA conversations and memory</option>
           <option value="source:lmstudio_diagnostics">LM Studio diagnostics</option>
           <option value="source:openai_proxy">Proxied model traffic</option>
@@ -293,7 +294,7 @@
         <div><span id="glass-count" class="mini-label">0 live · 0 streams</span><button id="glass-clear" class="button secondary" type="button">Clear completed</button></div>
       </div>
       <div id="glass-error" role="alert" hidden></div>
-      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through Sitrails or enable VS Code Copilot Chat's OTLP exporter. Streams are grouped by VS Code window; persisted session-file updates appear as VS Code saves them.</p></div>
+      <div id="glass-empty" class="empty-state"><div class="empty-icon">◉</div><h2>Waiting for an agent.</h2><p>Route an OpenAI-compatible client through Sitrails or enable a supported session collector. Copilot and Pi saved-session updates appear as their files change; Pi process activity is not independently observed.</p></div>
       <div id="glass-pagination" class="glass-pagination" hidden>
         <button id="glass-previous" class="button secondary" type="button">Previous</button>
         <span id="glass-page-label" aria-live="polite"></span>
@@ -339,6 +340,10 @@
         <label><input id="setting-experimental-secret-detection" type="checkbox" aria-describedby="experimental-secret-detection-description"> Experimental generic secret detection (opt-in)</label>
         <p id="experimental-secret-detection-description">Recognized credential formats still alert when this is off. Generic heuristic assignment, field, and authorization signals are experimental and require opt-in. Turning this off hides historical experimental-only alerts without deleting evidence or review status; missing history cannot be reconstructed. Local redaction and outbound S3 sanitization are unchanged. Detection is local and heuristic, not credential validation or complete coverage.</p>
         <label><input id="setting-copilot" type="checkbox"> Observe Copilot sessions</label>
+        <label><input id="setting-pi" type="checkbox"> Observe Pi sessions and live events</label>
+        <p>Reads recently active saved sessions and accepts events from the separately installed Pi extension. Tool reports are not independent execution verification.</p>
+        <label><input id="setting-pi-reasoning" type="checkbox"> Capture Pi provider-reported thinking (opt-in)</label>
+        <p>May include thinking hidden in Pi. Captured text is sensitive; hidden internal model reasoning is not inferred.</p>
         <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>
         <p>Reads only token totals, Copilot credit units, and correlation IDs from the host's usage tables. No transcript, file, terminal, or credential tables are read; this works with body capture off.</p>
         <label><input id="setting-copilot-reasoning" type="checkbox"> Capture visible Copilot reasoning (opt-in)</label>
@@ -349,7 +354,7 @@
         <label class="settings-policy-field">Approved HTTP origins, one per line (up to 20)<textarea id="setting-approved-origins" rows="3" placeholder="https://approved.example:443" spellcheck="false"></textarea></label>
         <p>Exact scheme, hostname/IP and port only; no paths, credentials or wildcards. Requires at least one approved origin when enabled. Applies across supported recorded sources, not actual network traffic. File-only uploads, redirects and unsupported syntax remain outside this policy rule.</p>
         <label class="settings-policy-field">Explicit HTTP tool mappings (JSON array, up to 10)<textarea id="setting-http-tools" rows="3" spellcheck="false" aria-describedby="setting-http-tools-help"></textarea></label>
-        <p id="setting-http-tools-help">Optional exact source/tool identities using the fixed top-level url/method/body schema, for example [{"source_type":"copilot_otel","tool":"http_request"}]. Supported sources: openai_proxy, copilot_session, copilot_otel. No arbitrary object paths or automatic tool discovery. The namespace/mount review rule is separately opt-in under Alerts &gt; Rules.</p>
+        <p id="setting-http-tools-help">Optional exact source/tool identities using the fixed top-level url/method/body schema, for example [{"source_type":"copilot_otel","tool":"http_request"}]. Supported sources: openai_proxy, copilot_session, copilot_otel, pi_session, pi_live. No arbitrary object paths or automatic tool discovery. The namespace/mount review rule is separately opt-in under Alerts &gt; Rules.</p>
         <p>Disabling recording does not delete existing evidence. Recording preferences apply immediately; service configuration applies after restart.</p>
         <p id="settings-fixed"></p>
       </fieldset>

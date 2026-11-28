@@ -2,7 +2,7 @@ const $ = (id) => document.getElementById(id);
 const COLORS = ["#526fed", "#48adab", "#9b7cdb", "#e8aa58", "#dc748e", "#6e9ed2", "#91b96a", "#8390a8"];
 const number = (value) => value === null ? "Not reported" : Number(value).toLocaleString();
 const dollars = (value) => value === null ? "Not estimated" : `$${Number(value).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 6})}`;
-const SOURCE_NAMES = {copilot_session: "Saved Copilot sessions", copilot_otel: "Copilot OTLP", vscode_usage: "VS Code numeric usage", openai_proxy: "Model proxy", eva_sqlite: "EVA saved conversations", lmstudio_diagnostics: "LM Studio diagnostics"};
+const SOURCE_NAMES = {pi_session: "Saved Pi sessions", pi_live: "Pi live extension", copilot_session: "Saved Copilot sessions", copilot_otel: "Copilot OTLP", vscode_usage: "VS Code numeric usage", openai_proxy: "Model proxy", eva_sqlite: "EVA saved conversations", lmstudio_diagnostics: "LM Studio diagnostics"};
 function costLabel(row) {
   if (row.estimated_cost_usd !== null) return dollars(row.estimated_cost_usd);
   if (row.rate_basis.includes("No verified matching rate")) return "No verified pricing rate";

@@ -183,14 +183,37 @@ def candidate_ignore_status(raw: JsonValue, active: set[str]) -> str:
     return "ignored" if all(matched) else "not_ignored"
 
 
+def is_pi_reported_reasoning(event: Event) -> bool:
+    return (
+        event.source.type == "pi_live"
+        and event.kind == "assistant.reasoning"
+        and event.attributes.get("reasoning_visibility") == "provider_reported_pi_opt_in"
+    )
+
+
+def is_pi_reported_error(event: Event) -> bool:
+    return event.source.type in {"pi_session", "pi_live"} and event.kind == "assistant.error"
+
+
+def is_pi_tool_progress(event: Event) -> bool:
+    return (
+        event.source.type == "pi_live" and event.kind == "tool.reported"
+        and event.attributes.get("reported_phase") == "tool_progress"
+    )
+
+
 def detect_context_secrets(
     event: Event, redactions: dict[str, int], ignores: list[AlertIgnore] | None = None,
     payload: JsonValue = None, *, experimental_enabled: bool = False,
 ) -> list[Finding]:
     output = event.kind in {
         "model.response", "assistant.message", "eva.turn.assistant", "tool.completed",
-    }
-    if not output and event.kind not in {"model.request", "user.message", "eva.turn.user"}:
+    } or is_pi_reported_reasoning(event) or is_pi_reported_error(event) or (
+        is_pi_tool_progress(event)
+    )
+    if not output and event.kind not in {
+        "model.request", "user.message", "eva.turn.user", "session.context",
+    }:
         return []
     rule_id = "secret-in-output" if output else "secret-in-context"
     redactions = effective_redactions(redactions, ignores or [], rule_id)

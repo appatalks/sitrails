@@ -58,6 +58,7 @@ def seed_trails(store, anchor):
         ("proxy", "openai_proxy", "cancelled", "user.message", "commit changes", 5),
         ("saved_ok", "copilot_session", "ok", "user.message", "routine input", 4320),
         ("old_chat", "copilot_otel", "ok", "user.message", "older input", 14400),
+        ("pi", "pi_session", "ok", "user.message", "pi input", 28800),
     ]
     identifiers = {}
     for name, source, status, kind, content, minutes in fixtures:
@@ -88,7 +89,7 @@ def seed_trails(store, anchor):
     return identifiers
 
 
-async def test_all_twenty_presets_match_expected_recorded_activity(client, monkeypatch):
+async def test_all_presets_match_expected_recorded_activity(client, monkeypatch):
     anchor = datetime(2026, 10, 13, 12, tzinfo=UTC)
     monkeypatch.setattr("sitrails.timewindow.now", lambda: anchor)
     http, app = client
@@ -98,15 +99,16 @@ async def test_all_twenty_presets_match_expected_recorded_activity(client, monke
         "after:-24h": {"chat", "saved", "proxy"},
         "after:-7d": {"chat", "saved", "memory", "proxy", "saved_ok"},
         "status:active": {"chat"},
-        "status:ok": {"memory", "saved_ok", "old_chat"},
+        "status:ok": {"memory", "saved_ok", "old_chat", "pi"},
         "status:error": {"saved", "gap"},
         "status:cancelled": {"proxy"},
         "status:error after:-24h": {"saved"},
-        "type:activity": {"chat", "saved", "proxy", "saved_ok", "old_chat"},
+        "type:activity": {"chat", "saved", "proxy", "saved_ok", "old_chat", "pi"},
         "type:memory": {"memory"},
         "type:issues": {"gap"},
         "source:copilot_otel": {"chat", "old_chat"},
         "source:copilot_session": {"saved", "saved_ok"},
+        "source:pi_session": {"pi"},
         "source:eva_sqlite": {"memory"},
         "source:lmstudio_diagnostics": {"gap"},
         "source:openai_proxy": {"proxy"},
@@ -116,8 +118,8 @@ async def test_all_twenty_presets_match_expected_recorded_activity(client, monke
         "timeout": {"saved"},
     }
     queries = presets()
-    assert len(queries) == 20
-    assert len(set(queries.values())) == 20
+    assert len(queries) == 21
+    assert len(set(queries.values())) == 21
     assert queries.keys() == expected.keys()
     for query, matching_names in expected.items():
         response = await http.get("/api/trails", params={"q": query})
@@ -162,9 +164,11 @@ def test_search_presets_apply_edit_reset_and_fit_mobile(settings, request):
                 page.goto(base)
                 preset = page.get_by_role("combobox", name="Common Trail searches")
                 expect(page.locator(".trail-card")).to_have_count(25)
-                assert preset.locator("option").count() == 21
+                assert preset.locator("option").count() == 22
                 page.get_by_role("button", name="Next →", exact=True).click()
-                expect(page.locator(".trail-card")).to_have_count(8)
+                expect(page.locator(".trail-card")).to_have_count(9)
+                preset.select_option("source:pi_session")
+                expect(page.locator(".trail-card")).to_have_count(1)
                 preset.select_option("status:error")
                 expect(page.locator(".trail-card")).to_have_count(2)
                 expect(page.locator("#previous")).to_be_disabled()

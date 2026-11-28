@@ -45,6 +45,8 @@ def model_of(event: Event) -> str:
 
 
 def access_of(event: Event) -> str:
+    if event.source.type in {"pi_session", "pi_live"}:
+        return "Pi"
     if event.source.type == "vscode_usage":
         return "VS Code Agent Host"
     if event.source.type == "copilot_session":

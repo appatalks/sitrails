@@ -197,7 +197,8 @@ findings use available memory-only payloads subject to capture and redaction set
 
 The built-in **Secret pattern in model context** rule creates a **High** or **Medium** severity
 finding in **Sensitive access** when recognized credential formats were redacted
-from a recorded model request, user message, or EVA user input. This includes
+from a recorded model request, user message, EVA user input, or Pi system-context
+event. This includes
 system instructions, conversation history, and other content supplied in a
 captured model request, including supported structured credential fields.
 
@@ -333,7 +334,8 @@ upgrading alone does not sanitize historical data.
 
 The built-in **Secret pattern in recorded output** rule creates a **High** or **Medium** severity
 finding when recognized credential formats were redacted from a model response,
-assistant message, EVA assistant turn, or reported tool completion. A tool
+assistant message, EVA assistant turn, reported tool completion, Pi live tool
+progress, Pi response error, or opt-in provider-reported Pi thinking. A tool
 completion can include echoed input as well as results; the finding identifies
 the recorded event, not a verified origin or destination of the secret.
 
@@ -441,8 +443,8 @@ of up to 10 owner-selected identities, for example:
 [{"source_type": "copilot_otel", "tool": "http_request"}]
 ```
 
-Supported source types are `openai_proxy`, `copilot_session` (native and SDK)
-and `copilot_otel`. Tool names match exactly and case-sensitively; they contain
+Supported source types are `openai_proxy`, `copilot_session` (native and SDK),
+`copilot_otel`, `pi_session`, and `pi_live`. Tool names match exactly and case-sensitively; they contain
 1-100 ASCII letters, digits or `_.:/-`. There is no automatic tool discovery,
 wildcard mapping, arbitrary nested path, script or template evaluation.
 The owner must verify the actual tool's schema before mapping it.

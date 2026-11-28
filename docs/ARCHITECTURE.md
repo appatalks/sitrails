@@ -6,7 +6,7 @@ Sitrails is one loopback ASGI service, a CLI, and a same-origin static web UI.
 FastAPI supplies validated boundaries; HTTPX streams to a fixed upstream.
 Python's SQLite driver provides transactions and WAL. There is no telemetry,
 broker, cloud account, frontend bundler, or external database.
-Passive-only mode runs the UI and read-only Copilot collector without putting
+Passive-only mode runs the UI and read-only session collectors without putting
 Sitrails in the model request path. The proxy remains an optional capture surface.
 Default startup is passive, with automatic supported-store discovery. A
 configured upstream or explicit proxy flag enables the model proxy.
@@ -40,6 +40,8 @@ not just its suffix.
 - `copilot`: native session reconstruction and SDK event normalization.
 - `capture`: shared normalization, bounded payloads, and sanitized identities.
 - `collector`: explicit source scope, polling, read-only I/O, health and import coordination.
+- `pi`: bounded read-only Pi saved-session discovery and normalization.
+- `pi_stream`: authenticated Pi live-event receiver and bounded preview handling.
 - `eva`: query-only ordinary SQLite evidence and explicit cross-Trail memory origins.
 - `lmstudio`: bounded model diagnostic subscription and uncaptured endpoint discovery.
 - `monitoring`: metadata-only usage aggregation, identity deduplication, dated pricing,
@@ -149,6 +151,17 @@ Discovery repeats during polling, so new workspaces/sessions are picked up
 without restarting. The explicit-directory override preserves deliberate
 history import and nonstandard installations. Nothing discovers arbitrary
 network traffic, processes, unsupported agents, or provider credentials.
+Pi discovery uses the same five-minute startup cutoff on
+`~/.pi/agent/sessions` and includes the complete eligible session file, including
+earlier entries. It polls saved files rather than intercepting streaming output,
+and does not independently verify tool execution. Pi session versions 2 and 3
+are supported. Files are read as bounded snapshots (64 MiB and 10,000 normalized
+events); unsupported entries are counted, partial writes wait, and errors are
+shown in status. Non-text media are not captured. The optional Pi extension
+delivers reported live events to a loopback endpoint authenticated with a
+per-run token in a private local file. It uses exact saved-entry identities for
+deduplication and reports observed gaps. Provider-reported Pi thinking requires
+an explicit opt-in and may not have been visible in Pi.
 Root enumeration reuses directory-entry type metadata while retaining entry
 limits and symlink checks. Archive eligibility shares one scan-scoped SQLite
 connection rather than reopening the database per file; checkpoint decisions

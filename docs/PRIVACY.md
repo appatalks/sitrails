@@ -25,6 +25,22 @@ other applications' traffic, or credentials in HTTP headers. No telemetry.
 With Copilot collection, persisted messages and
 session-reported tool arguments/results are also eligible for capture. Shell/MCP
 tools may appear in those reports, but are not independently observed.
+Automatic Pi discovery also reads recently active saved session files under
+`~/.pi/agent/sessions`, including earlier messages in those files. Disable
+**Settings > Recording > Observe Pi sessions and live events** to stop it.
+Captured Pi system-context sections can include instructions and tool
+definitions. The separately installed Pi extension sends reported live
+messages and tool activity over loopback using a per-run token stored in the
+private recorder directory. Its bounded queue is in Pi's process memory, not a
+separate durable transcript. Live and saved tool reports are not independent
+execution observations. Discovery and the live receiver are unavailable when
+automatic session discovery is disabled at startup.
+
+Pi provider-reported thinking is excluded by default. Its separate opt-in may
+capture sensitive thinking text that Pi itself hides; it does not infer hidden
+internal model reasoning. Non-text Pi media remain excluded. The extension
+warns on delivery failures, and status or capture-gap evidence reports gaps
+observed by the recorder. Neither proves complete capture.
 
 The wire copy is unchanged. With local redaction enabled (the default), the
 persisted evidence copy is sanitized **before** JSON serialization, SHA-256

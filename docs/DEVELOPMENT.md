@@ -76,3 +76,7 @@ Automatic discovery tests use isolated fake user stores. They check that
 untouched archives are not parsed, multiple supported sources are found, new
 sessions appear without restarting, source discovery errors are visible, and
 default startup requires neither a source path nor a model endpoint.
+Pi live tests use a synthetic extension harness and temporary loopback servers.
+When the Pi CLI is installed, an isolated CLI test uses a fake local model
+provider and fake user directories; it never loads the user's Pi configuration
+or forwards to a real model.

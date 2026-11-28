@@ -132,6 +132,10 @@ def main() -> None:
     commands.add_parser(
         "copilot-paths", help="List candidate session directories, without importing"
     )
+    pi_extension = commands.add_parser(
+        "install-pi-extension", help="Install the Pi live-capture extension for this user"
+    )
+    pi_extension.add_argument("--agent-dir", type=Path, help="Pi agent directory")
     commands.add_parser("status", help="Show recording state")
     commands.add_parser("open", help="Open the local GUI")
     desktop = commands.add_parser(
@@ -202,6 +206,15 @@ def main() -> None:
             return
         if args.command == "version":
             print(f"Sitrails {__version__}")
+            return
+        if args.command == "install-pi-extension":
+            from sitrails.pi_stream import install_extension
+
+            agent_dir = args.agent_dir or Path(
+                os.getenv("PI_CODING_AGENT_DIR", str(Path.home() / ".pi/agent"))
+            )
+            print(f"Installed Pi extension at {install_extension(agent_dir.expanduser())}")
+            print("Pi must reload or restart to activate the extension.")
             return
         if args.command == "update":
             update(check_only=args.check)

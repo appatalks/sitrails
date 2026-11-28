@@ -32,6 +32,8 @@ independently verify tool execution, or block threats.
 | Surface | How it is enabled | What it provides | Main boundary |
 | --- | --- | --- | --- |
 | Saved Copilot sessions | Default local discovery, unless restricted | Supported native and SDK messages and reported tool activity | Only persisted evidence; not the complete effective model input |
+| Saved Pi sessions | Default local discovery, unless restricted | Supported saved messages, context, usage, and reported tool activity | Saved snapshots are not token-by-token or independent execution observation |
+| Pi live extension | One-time extension installation and Pi reload | Live text, reported tool activity, and opt-in provider-reported thinking | Bounded, best-effort delivery; not independent execution observation |
 | Copilot Chat OTLP | Receiver on by default; configure the editor exporter separately | Exported traces, usage, and optionally content | Extension-host and native Agent Host exporters are separate |
 | VS Code numeric usage | Explicit Settings opt-in | Allowlisted turn/model token totals and reported credits | Metadata only; not a transcript or per-call invoice |
 | EVA | Default ordinary-store discovery, unless disabled | Ordinary conversations, memory snapshots, explicit origin links | No protected vault or proof of retrieval influence |

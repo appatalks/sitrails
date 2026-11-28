@@ -125,19 +125,30 @@ export function createAgentGlass({api, node}) {
         }
       } else if (item.kind === "stream" || item.kind === "complete") {
         consumePayload(currentTurn(target), payload, item.timestamp);
-      } else if (item.kind === "copilot_snapshot" && payload && typeof payload === "object") {
+      } else if (["copilot_snapshot", "pi_snapshot"].includes(item.kind) && payload && typeof payload === "object") {
         if (typeof payload.request_id !== "string") continue;
         const snapshot = turn();
         snapshot.request_id = payload.request_id.length <= 512 ? payload.request_id : null;
         if (snapshot.request_id === null) target.truncated = true;
+        snapshot.context = typeof payload.context === "string" ? [payload.context] : [];
         snapshot.input = typeof payload.input === "string" ? [payload.input] : [];
         snapshot.response = text(payload.response);
         snapshot.reasoning = text(payload.reasoning);
         snapshot.tools = Array.isArray(payload.tools) ? payload.tools : [];
         if (typeof payload.error === "string") snapshot.errors.push(payload.error);
         if (Array.isArray(payload.errors)) snapshot.errors.push(...payload.errors.map(text).filter(Boolean));
-        const index = snapshot.request_id === null ? -1 :
+        let index = snapshot.request_id === null ? -1 :
           target.turns.findIndex((item) => item.request_id === snapshot.request_id);
+        if (typeof payload.replaces_request_id === "string") {
+          const previous = target.turns.findIndex((item) => item.request_id === payload.replaces_request_id);
+          if (previous !== -1 && previous !== index) {
+            if (index === -1) index = previous;
+            else {
+              target.turns.splice(previous, 1);
+              index = target.turns.findIndex((item) => item.request_id === snapshot.request_id);
+            }
+          }
+        }
         if (index === -1) target.turns.push(snapshot);
         else target.turns[index] = snapshot;
       }
@@ -252,6 +263,8 @@ export function createAgentGlass({api, node}) {
         session_snapshot: "session snapshot; execution time unavailable",
         turn_completion: "turn completion; execution time unavailable",
         model_response: "model response; execution not confirmed",
+        session_log: "session log; execution not independently verified",
+        live_receipt: "extension receipt; execution not independently verified",
       }[tool.timestamp_precision];
       lines.push(`Reported: ${tool.timestamp}${precision ? ` (${precision})` : ""}`);
     }
@@ -356,6 +369,11 @@ export function createAgentGlass({api, node}) {
       header.append(identity, controls);
       const stream = renderTranscript(session);
       pane.append(header);
+      if (session.path === "Pi saved session") {
+        pane.append(node("p", "Saved Pi records; process activity and execution are not independently observed.", "glass-waiting"));
+      } else if (session.path === "Pi live extension") {
+        pane.append(node("p", "Pi-reported live activity; tool execution is not independently verified.", "glass-waiting"));
+      }
       if (session.detached || session.snapshot_limit_reached === true ||
           session.transcript.truncated || session.viewer_truncated || session.truncated) {
         const notices = node("div", undefined, "glass-waiting");
@@ -526,9 +544,10 @@ export function createAgentGlass({api, node}) {
         needsSync = false;
       }
       document.getElementById("glass-policy").textContent = result.capture_content
-        ? `Sanitized proxy streams and persisted Copilot updates are visible. Reported reasoning capture is ${result.capture_copilot_reasoning ? "enabled for supported native, SDK, and explicitly typed OpenTelemetry parts" : "off"}; OpenTelemetry labels do not prove editor visibility, and hidden internal reasoning is never inferred.`
+        ? `Sanitized proxy streams and supported Copilot and Pi updates are visible. Reported Copilot reasoning capture is ${result.capture_copilot_reasoning ? "enabled for supported native, SDK, and explicitly typed OpenTelemetry parts" : "off"}; OpenTelemetry labels do not prove editor visibility, and hidden internal reasoning is never inferred.`
         : "Metadata-only mode is active. Enable payload capture in Settings to view live content.";
       document.getElementById("glass-policy").textContent +=
+        ` Pi provider-reported thinking is ${result.capture_pi_reasoning ? "enabled and may not be visible in Pi" : "off"}.` +
         ` Browser preview retains up to ${COMPLETED_LIMIT} completed, ${ACTIVE_LIMIT} live and ${UNAVAILABLE_LIMIT} unavailable streams, with up to ${TURN_LIMIT} turns and 256 KiB of serialized UTF-8 turn data per preview. Oldest live previews are retired when full; counts describe previews, not total activity. Fields are limited to ${FIELD_LIMIT} code units and tools to ${TOOL_LIMIT}; long output and reasoning show their latest text. Server snapshots and logs may also be truncated; server restarts can leave previews incomplete or duplicated. Trail records are separate.`;
       if (changed) render();
       if (!clearError) document.getElementById("glass-error").hidden = true;
