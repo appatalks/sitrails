@@ -231,11 +231,12 @@ receipts preserve original events and allow old source records to join usage
 observations without rewriting canonical history. Cross-source observations are
 not heuristically merged into invoices.
 
-The separate URLs tab scans retained event envelopes and payload objects on
-demand, including temporary evidence, rather than adding an index or changing
-capture. It groups hierarchical URL candidates and selected opaque URL forms
-by event and source, excluding local file references and embedded `data:` URLs,
-without fetching them. Bounded scans fail explicitly when their limits are exceeded.
+The URLs tab reads a capture-time index of retained event envelopes and payloads,
+including temporary evidence. Existing events are not backfilled. Indexed rows
+are deleted with their events; incomplete per-event indexing is reported.
+The view groups hierarchical URL candidates and selected opaque URL forms by
+event and source, excluding local file references and embedded `data:` URLs,
+without fetching them. Distinct URLs are paginated.
 
 Costs use Decimal arithmetic, an offline verified pricing snapshot, or validated
 local overrides persisted separately from recording preferences. Missing rates,

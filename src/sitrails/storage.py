@@ -42,6 +42,7 @@ from sitrails.models import (
     UserPreferences,
     now,
 )
+from sitrails.recorded_urls import MAX_URLS, UrlIndexLimit, recorded_urls
 from sitrails.redaction import (
     parse_json,
     pattern_signature,
@@ -79,7 +80,7 @@ from sitrails.threats import (
 )
 from sitrails.timewindow import time_bound, time_window
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 logger = logging.getLogger("sitrails")
 TRAIL_TYPE = """CASE
  WHEN EXISTS(SELECT 1 FROM events k WHERE k.trail_id=t.trail_id AND k.kind='eva.memory.snapshot')
@@ -674,6 +675,14 @@ class Store:
                     "SELECT * FROM main.threat_alerts UNION ALL "
                     "SELECT * FROM temporary_evidence.threat_alerts WHERE alert_id NOT IN "
                     "(SELECT alert_id FROM main.threat_alerts);"
+                    "CREATE TEMP VIEW url_index_events AS "
+                    "SELECT * FROM main.url_index_events UNION ALL "
+                    "SELECT i.* FROM temporary_evidence.url_index_events i "
+                    "WHERE NOT EXISTS (SELECT 1 FROM main.events e WHERE e.event_id=i.event_id);"
+                    "CREATE TEMP VIEW url_observations AS "
+                    "SELECT * FROM main.url_observations UNION ALL "
+                    "SELECT u.* FROM temporary_evidence.url_observations u "
+                    "WHERE NOT EXISTS (SELECT 1 FROM main.events e WHERE e.event_id=u.event_id);"
                     "CREATE TEMP VIEW threat_suppressions AS "
                     "SELECT * FROM main.threat_suppressions UNION "
                     "SELECT * FROM temporary_evidence.threat_suppressions;"
@@ -2062,6 +2071,27 @@ class Store:
                 search,
             ),
         )
+        try:
+            urls = recorded_urls(event.model_dump(mode="json"))
+            if event.payload_ref:
+                urls.update(recorded_urls(payload))
+            if len(urls) > MAX_URLS:
+                raise UrlIndexLimit("URL index exceeds the per-event candidate limit")
+        except UrlIndexLimit as exc:
+            logger.warning("URL indexing incomplete for an event: %s", exc)
+            db.execute(
+                "INSERT INTO url_index_events VALUES (?,?,?,1)",
+                (str(event.event_id), event.timestamp.isoformat(), event.source.type),
+            )
+        else:
+            db.execute(
+                "INSERT INTO url_index_events VALUES (?,?,?,0)",
+                (str(event.event_id), event.timestamp.isoformat(), event.source.type),
+            )
+            db.executemany(
+                "INSERT INTO url_observations(event_id,url) VALUES (?,?)",
+                [(str(event.event_id), url) for url in urls],
+            )
         self._update_title(db, event, payload)
 
     def _trail(self, db: sqlite3.Connection, event: Event) -> None:

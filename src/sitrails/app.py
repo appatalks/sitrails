@@ -36,6 +36,7 @@ from sitrails.models import (
     AlertRuleBundle,
     EventQuery,
     MonitoringQuery,
+    MonitoringUrlQuery,
     PricingOverrides,
     TrailQuery,
     UserPreferences,
@@ -852,7 +853,7 @@ def create_app(
             ) from None
 
     @app.get("/api/monitoring/urls")
-    async def monitoring_urls(options: Annotated[MonitoringQuery, Depends()]) -> Response:
+    async def monitoring_urls(options: Annotated[MonitoringUrlQuery, Depends()]) -> Response:
         try:
             result = await anyio.to_thread.run_sync(partial(monitoring.urls, options))
         except ValueError as exc:

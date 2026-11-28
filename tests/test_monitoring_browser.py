@@ -195,6 +195,93 @@ def test_monitoring_url_refresh_ignores_outdated_window_response(settings, reque
                 browser.close()
 
 
+@pytest.mark.parametrize(
+    "viewport", [{"width": 1540, "height": 1000}, {"width": 390, "height": 844}]
+)
+def test_monitoring_url_index_pagination(settings, request, viewport):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": " ".join(
+        f"https://example.test/{index:03d}" for index in range(105)
+    )})
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport=viewport)
+                page.goto(base)
+                if viewport["width"] < 760:
+                    page.locator("#section-select").select_option("monitoring")
+                else:
+                    page.locator("#nav-monitoring").click()
+                page.locator("#monitor-tab-urls").click()
+                table = page.locator("#monitor-urls")
+                expect(table.locator("tbody tr")).to_have_count(100)
+                expect(page.locator("#monitor-url-previous")).to_be_disabled()
+                page.locator("#monitor-url-next").click()
+                expect(table.locator("tbody tr")).to_have_count(5)
+                expect(table).to_contain_text("https://example.test/104")
+                expect(page.locator("#monitor-url-next")).to_be_disabled()
+                page.locator("#monitor-url-previous").click()
+                expect(table.locator("tbody tr")).to_have_count(100)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+def test_monitoring_url_index_reports_incomplete_events_and_separate_usage_error(
+    settings, request, monkeypatch,
+):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    import sitrails.recorded_urls as url_module
+
+    store = Store(settings.home)
+    monkeypatch.setattr(url_module, "MAX_URLS", 1)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "https://one.example/ https://two.example/"})
+    store.append(
+        event.model_copy(update={"event_id": uuid4()}), {"content": "https://valid.example/"}
+    )
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                page.route(
+                    "**/api/monitoring?*",
+                    lambda route: route.fulfill(status=413, json={
+                        "detail": "Monitoring scan exceeds 50000 records",
+                    }),
+                )
+                page.goto(base)
+                page.locator("#nav-monitoring").click()
+                page.locator("#monitor-tab-urls").click()
+                expect(page.locator("#monitor-error")).to_have_text(
+                    "Usage report: Monitoring scan exceeds 50000 records"
+                )
+                expect(page.locator("#monitor-urls")).to_contain_text("https://valid.example/")
+                expect(page.locator("#monitor-url-status")).to_contain_text(
+                    "1 event could not be fully indexed"
+                )
+            finally:
+                browser.close()
+
+
 def test_monitoring_time_window_controls_are_shared_and_filter_usage(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

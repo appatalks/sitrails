@@ -280,9 +280,10 @@
       </section>
       </div>
       <div id="monitor-panel-urls" role="tabpanel" aria-labelledby="monitor-tab-urls" tabindex="0" hidden>
-        <p class="monitor-notice">URL candidates from retained event metadata and captured payloads, within the selected time window and source. Custom schemes must use ://; recognized opaque forms include mailto, tel, sms, sip, sips, geo, and magnet. Local file references and embedded data URLs are excluded. Text matching is approximate; candidates may not be valid URLs. Missing, truncated, or unrecorded content cannot be searched. Values reflect local redaction and may contain sensitive paths or parameters. URLs are not opened or verified.</p>
+        <p class="monitor-notice">URL candidates are indexed from newly recorded event metadata and payloads; events recorded before the index was installed are not included. Time window and source filters apply. Custom schemes must use ://; recognized opaque forms include mailto, tel, sms, sip, sips, geo, and magnet. Local file references and embedded data URLs are excluded. Matching is approximate. Missing, truncated, or unrecorded content cannot be searched. Values reflect local redaction and may contain sensitive paths or parameters. URLs are not opened or verified.</p>
         <div id="monitor-url-error" role="alert" hidden></div>
         <div id="monitor-url-status" class="monitor-notice" aria-live="polite"></div>
+        <div class="glass-pagination"><button id="monitor-url-previous" class="button secondary" type="button" disabled>Previous</button><button id="monitor-url-next" class="button secondary" type="button" disabled>Next</button></div>
         <div class="monitor-table-panel"><div class="monitor-table-scroll"><table id="monitor-urls"><thead><tr><th>Recorded URL</th><th>Events</th><th>Sources</th><th>Last seen</th></tr></thead><tbody></tbody></table></div></div>
       </div>
     </section>

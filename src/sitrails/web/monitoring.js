@@ -25,7 +25,7 @@ function valueOf(row, measure) {
   return measure === "tokens" ? Number(row.total_tokens || 0) : measure === "cost" ? Number(row.estimated_cost_usd || 0) : row.responses;
 }
 export function createMonitoring({api, node, windowParams, formatTimestamp, showTrails}) {
-  let report = null, generation = 0, urlGeneration = 0, urlPending = null, displayedUrlKey = null, overrides = [], catalog = null;
+  let report = null, generation = 0, urlGeneration = 0, urlPending = null, displayedUrlKey = null, urlFilterKey = null, urlOffset = 0, urlPageSize = 100, overrides = [], catalog = null;
   const tabs = ["overview", "calls", "turns", "sessions", "missing", "urls"];
   let selectedTab = "overview";
   function message(text) {$("monitor-error").textContent = text; $("monitor-error").hidden = !text;}
@@ -39,13 +39,17 @@ export function createMonitoring({api, node, windowParams, formatTimestamp, show
       $("monitor-url-error").textContent = error.message; $("monitor-url-error").hidden = false;
       return Promise.resolve();
     }
+    const filterKey = params.toString();
+    if (filterKey !== urlFilterKey) {urlFilterKey = filterKey; urlOffset = 0;}
+    params.set("offset", String(urlOffset));
     const key = params.toString();
     if (urlPending && urlPending.key === key && urlPending.generation === urlGeneration) return urlPending.promise;
     const current = ++urlGeneration, table = $("monitor-urls").querySelector("tbody");
     const keepResults = displayedUrlKey === key;
     if (!keepResults) {table.replaceChildren(); displayedUrlKey = null;}
     $("monitor-url-error").hidden = true;
-    $("monitor-url-status").textContent = keepResults ? "Refreshing retained events; previous results remain visible…" : "Scanning retained events…";
+    $("monitor-url-status").textContent = keepResults ? "Refreshing the URL index; previous results remain visible…" : "Loading the URL index…";
+    $("monitor-url-previous").disabled = true; $("monitor-url-next").disabled = true;
     const promise = (async () => {
       try {
         const result = await api(`/api/monitoring/urls?${params}`);
@@ -60,8 +64,10 @@ export function createMonitoring({api, node, windowParams, formatTimestamp, show
           const tr = node("tr"), td = node("td", "No URL candidates found in available recorded content.");
           td.colSpan = 4; tr.append(td); rows.append(tr);
         }
-        table.replaceChildren(rows); displayedUrlKey = key;
-        $("monitor-url-status").textContent = `${number(result.urls.length)} distinct URLs in ${number(result.events_scanned)} scanned events. Event counts are not visits.`;
+        table.replaceChildren(rows); displayedUrlKey = key; urlPageSize = result.page_size;
+        $("monitor-url-status").textContent = `${number(result.urls.length)} distinct URLs on this page · ${number(result.events_indexed)} indexed events${result.incomplete_events ? ` · ${number(result.incomplete_events)} event${result.incomplete_events === 1 ? "" : "s"} could not be fully indexed` : ""}. Event counts are not visits.`;
+        $("monitor-url-previous").disabled = result.offset === 0;
+        $("monitor-url-next").disabled = !result.has_more;
       } catch (error) {
         if (current !== urlGeneration) return;
         $("monitor-url-status").textContent = keepResults ? "Previous results may be out of date." : "";
@@ -85,6 +91,8 @@ export function createMonitoring({api, node, windowParams, formatTimestamp, show
     else ++urlGeneration;
   }
   for (const tab of tabs) $(`monitor-tab-${tab}`).addEventListener("click", () => selectTab(tab));
+  $("monitor-url-previous").addEventListener("click", () => {urlOffset = Math.max(0, urlOffset - urlPageSize); refreshUrls();});
+  $("monitor-url-next").addEventListener("click", () => {urlOffset += urlPageSize; refreshUrls();});
   $("monitor-tabs").addEventListener("keydown", (event) => {
     const index = tabs.findIndex((tab) => document.activeElement === $(`monitor-tab-${tab}`));
     if (index < 0) return;
@@ -268,7 +276,7 @@ export function createMonitoring({api, node, windowParams, formatTimestamp, show
       const result = await api(`/api/monitoring?${new URLSearchParams({...windowParams(), source: $("monitor-source").value, bucket: $("monitor-bucket").value})}`);
       if (current !== generation) return;
       report = result; message(""); render();
-    } catch (error) {if (current === generation) message(error.message);}
+    } catch (error) {if (current === generation) message(`Usage report: ${error.message}`);}
   }
   function renderOverrides() {
     const list = $("price-overrides"); list.replaceChildren();

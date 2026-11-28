@@ -7,7 +7,15 @@ from uuid import uuid4
 
 import pytest
 
-from sitrails.models import Actor, Event, MonitoringQuery, PriceOverride, PricingOverrides, Source
+from sitrails.models import (
+    Actor,
+    Event,
+    MonitoringQuery,
+    MonitoringUrlQuery,
+    PriceOverride,
+    PricingOverrides,
+    Source,
+)
 from sitrails.monitoring import Monitoring, estimate, model_of, provider_of, usage_for
 from sitrails.storage import Store
 
@@ -74,7 +82,7 @@ def test_monitoring_urls_scan_recorded_evidence_and_respect_filters(settings, te
     later = item.model_copy(update={"event_id": uuid4(), "timestamp": stamp + timedelta(hours=1)})
     store.append(later, {"content": "https://example.test/a?x=1"})
     monitor = Monitoring(store)
-    result = monitor.urls(MonitoringQuery())
+    result = monitor.urls(MonitoringUrlQuery())
     by_url = {row["url"]: row for row in result["urls"]}
     assert by_url["https://example.test/a?x=1"]["events"] == 2
     assert by_url["https://metadata.example/path"]["events"] == 2
@@ -85,12 +93,12 @@ def test_monitoring_urls_scan_recorded_evidence_and_respect_filters(settings, te
     assert "custom://host/opaque-value" in by_url
     assert ("https://secret.example/private" in by_url) is not redaction
     assert "https://example.test/a?x=1)." not in by_url
-    filtered = monitor.urls(MonitoringQuery(before=(stamp + timedelta(hours=1)).isoformat()))
+    filtered = monitor.urls(MonitoringUrlQuery(before=(stamp + timedelta(hours=1)).isoformat()))
     match = next(row for row in filtered["urls"] if row["url"] == "https://example.test/a?x=1")
     assert match["events"] == 1
-    assert monitor.urls(MonitoringQuery(source="other"))["urls"] == []
+    assert monitor.urls(MonitoringUrlQuery(source="other"))["urls"] == []
     if temporary:
-        assert Monitoring(Store(settings.home)).urls(MonitoringQuery())["urls"] == []
+        assert Monitoring(Store(settings.home)).urls(MonitoringUrlQuery())["urls"] == []
 
 
 async def test_monitoring_urls_api_is_not_cached_and_validates_window(client):
@@ -101,25 +109,155 @@ async def test_monitoring_urls_api_is_not_cached_and_validates_window(client):
     assert result.headers["cache-control"] == "no-store"
     assert any(row["url"] == "https://api.openai.com/v1" for row in result.json()["urls"])
     assert (await http.get("/api/monitoring/urls?after=bad")).status_code == 400
+    assert (await http.get("/api/monitoring/urls?offset=-1")).status_code == 422
 
 
-def test_monitoring_url_scan_limits_are_explicit(settings, monkeypatch):
-    import sitrails.monitoring as monitoring_module
+def test_monitoring_url_index_limits_are_explicit(settings, monkeypatch):
+    import sitrails.recorded_urls as url_module
 
     store = Store(settings.home)
-    response(store)
-    response(store)
-    monkeypatch.setattr(monitoring_module, "MAX_RECORDS", 1)
-    with pytest.raises(ValueError, match="exceeds 50000 events"):
-        Monitoring(store).urls(MonitoringQuery())
-    monkeypatch.setattr(monitoring_module, "MAX_RECORDS", 10)
-    monkeypatch.setattr(monitoring_module, "MAX_URLS", 1)
-    with pytest.raises(ValueError, match="exceeds 10000 distinct URLs"):
-        monitoring_module.recorded_urls("https://one.example/ https://two.example/")
+    monkeypatch.setattr(url_module, "MAX_URLS", 1)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "https://one.example/ https://two.example/"})
+    result = Monitoring(store).urls(MonitoringUrlQuery())
+    assert result["urls"] == []
+    assert result["events_indexed"] == 1
+    assert result["incomplete_events"] == 1
+
+
+def test_monitoring_url_index_handles_more_than_fifty_thousand_events(settings):
+    store = Store(settings.home)
+    item = response(store, endpoint="local")
+    with store.connection() as db:
+        rows = [
+            (
+                f"synthetic-{index}", str(item.trail_id), item.timestamp.isoformat(),
+                item.kind, item.status, item.model_dump_json(), "",
+            )
+            for index in range(50000)
+        ]
+        db.executemany(
+            "INSERT INTO events(event_id,trail_id,timestamp,kind,status,envelope,search_text) "
+            "VALUES (?,?,?,?,?,?,?)", rows,
+        )
+        db.executemany(
+            "INSERT INTO url_index_events VALUES (?,?,?,0)",
+            [(row[0], row[2], "fixture") for row in rows],
+        )
+        db.execute(
+            "INSERT INTO url_observations VALUES (?,?)",
+            ("synthetic-49999", "https://late.example/path"),
+        )
+    result = Monitoring(store).urls(MonitoringUrlQuery())
+    assert result["events_indexed"] == 50001
+    assert result["incomplete_events"] == 0
+    assert [row["url"] for row in result["urls"]] == ["https://late.example/path"]
+
+
+def test_monitoring_url_index_paginates_and_cascades(settings):
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    urls = [f"https://example.test/{index:03d}" for index in range(105)]
+    store.append(event, {"content": " ".join(urls)})
+    monitor = Monitoring(store)
+    first = monitor.urls(MonitoringUrlQuery())
+    second = monitor.urls(MonitoringUrlQuery(offset=100))
+    assert first["has_more"] is True and second["has_more"] is False
+    assert [row["url"] for row in first["urls"] + second["urls"]] == urls
+    with store.connection() as db:
+        db.execute("UPDATE trails SET title_event_id=NULL WHERE trail_id=?", (str(event.trail_id),))
+        db.execute("DELETE FROM events WHERE event_id=?", (str(event.event_id),))
+        assert db.execute("SELECT count(*) FROM url_observations").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM url_index_events").fetchone()[0] == 0
+    assert monitor.urls(MonitoringUrlQuery())["urls"] == []
+
+
+def test_monitoring_url_index_upgrade_does_not_backfill(settings):
+    store = Store(settings.home)
+    old = response(store, endpoint="https://old.example/v1")
+    with store.connection() as db:
+        db.execute("DROP TABLE url_observations")
+        db.execute("DROP TABLE url_index_events")
+        db.execute("PRAGMA user_version=5")
+    upgraded = Store(settings.home)
+    result = Monitoring(upgraded).urls(MonitoringUrlQuery())
+    assert result["events_indexed"] == 0
+    assert result["urls"] == []
+    assert upgraded.event(old.event_id)["event_id"] == str(old.event_id)
+    response(upgraded, endpoint="https://new.example/v1")
+    result = Monitoring(upgraded).urls(MonitoringUrlQuery())
+    assert [row["url"] for row in result["urls"]] == ["https://new.example/v1"]
+
+
+def test_monitoring_url_index_combines_saved_and_temporary_evidence(settings):
+    store = Store(settings.home)
+    response(store, endpoint="https://shared.example/v1", source="openai_proxy")
+    store.save_preferences({"audit_trails_enabled": False})
+    response(store, endpoint="https://shared.example/v1", source="copilot_session")
+    result = Monitoring(store).urls(MonitoringUrlQuery())
+    assert result["events_indexed"] == 2
+    row = next(item for item in result["urls"] if item["url"] == "https://shared.example/v1")
+    assert row["events"] == 2
+    assert set(row["sources"]) == {"openai_proxy", "copilot_session"}
+    filtered = Monitoring(store).urls(MonitoringUrlQuery(source="copilot_session"))
+    assert filtered["events_indexed"] == 1
+    assert filtered["urls"][0]["events"] == 1
+    reopened = Monitoring(Store(settings.home)).urls(MonitoringUrlQuery())
+    assert reopened["events_indexed"] == 1
+    assert reopened["urls"][0]["events"] == 1
+
+
+def test_monitoring_url_index_long_candidate_does_not_block_capture(settings):
+    store = Store(settings.home)
+    event = Event(
+        trail_id=uuid4(), kind="user.message", subject="Fixture",
+        source=Source(type="fixture", name="Fixture", instance="local"),
+        actor=Actor(type="human", name="Fixture"),
+    )
+    store.append(event, {"content": "https://example.test/" + "a" * 8192})
+    result = Monitoring(store).urls(MonitoringUrlQuery())
+    assert result["events_indexed"] == 1
+    assert result["incomplete_events"] == 1
+    assert result["urls"] == []
+    assert store.event(event.event_id)["event_id"] == str(event.event_id)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_monitoring_url_index_follows_retention(settings, temporary):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": not temporary, "retention_days": 1})
+    response(
+        store, endpoint="https://expired.example/v1",
+        stamp=datetime.now(UTC) - timedelta(days=3),
+    )
+    monitor = Monitoring(store)
+    assert monitor.urls(MonitoringUrlQuery())["urls"]
+    store.expire_evidence()
+    result = monitor.urls(MonitoringUrlQuery())
+    assert result["urls"] == []
+    assert result["events_indexed"] == 0
+
+
+def test_monitoring_url_index_is_deleted_by_purge(settings):
+    store = Store(settings.home)
+    response(store, endpoint="https://purge.example/v1")
+    assert Monitoring(store).urls(MonitoringUrlQuery())["urls"]
+    store.purge_evidence()
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM url_observations").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM url_index_events").fetchone()[0] == 0
 
 
 def test_recorded_urls_excludes_embedded_data_and_hashes():
-    from sitrails.monitoring import recorded_urls
+    from sitrails.recorded_urls import recorded_urls
 
     digest = "a" * 64
     content = (
@@ -141,7 +279,7 @@ def test_recorded_urls_excludes_embedded_data_and_hashes():
 
 
 def test_recorded_urls_rejects_non_url_labels_and_local_files():
-    from sitrails.monitoring import recorded_urls
+    from sitrails.recorded_urls import recorded_urls
 
     text = (
         f"{'a' * 32}:{'b' * 32} {'c' * 32}:{'d' * 32} "

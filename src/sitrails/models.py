@@ -379,6 +379,10 @@ class MonitoringQuery(StrictModel):
     bucket: Literal["auto", "hour", "day", "week", "month"] = "auto"
 
 
+class MonitoringUrlQuery(MonitoringQuery):
+    offset: int = Field(default=0, ge=0, le=1000000000)
+
+
 class PriceOverride(StrictModel):
     provider: Literal["*", "openai", "anthropic", "google", "copilot", "local", "unknown"]
     model: str = Field(min_length=1, max_length=200)

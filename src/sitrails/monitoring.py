@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -13,62 +12,14 @@ from urllib.parse import urlsplit
 
 from pydantic import JsonValue
 
-from sitrails.models import Event, MonitoringQuery, PricingOverrides, now
+from sitrails.models import Event, MonitoringQuery, MonitoringUrlQuery, PricingOverrides, now
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import Store
 from sitrails.timewindow import time_window
 
 logger = logging.getLogger("sitrails")
 MAX_RECORDS = 50000
-MAX_URLS = 10000
-URL_CANDIDATE = re.compile(
-    r"""(?<![A-Za-z0-9+.-])(?:[A-Za-z][A-Za-z0-9+.-]*://|"""
-    r"""(?:mailto|tel|sms|sip|sips|geo|magnet|data|file):)[^\s<>"'`\\]+""",
-    re.IGNORECASE,
-)
-NETWORK_SCHEMES = {"http", "https", "ftp", "ftps", "ssh", "ws", "wss"}
-
-
-def recorded_urls(value: JsonValue, depth: int = 0) -> set[str]:
-    if depth > 32:
-        raise ValueError("URL scan exceeds the supported nesting depth")
-    found: set[str] = set()
-    if isinstance(value, dict):
-        for key, child in value.items():
-            found.update(recorded_urls(key, depth + 1))
-            found.update(recorded_urls(child, depth + 1))
-    elif isinstance(value, list):
-        for child in value:
-            found.update(recorded_urls(child, depth + 1))
-    elif isinstance(value, str):
-        for match in URL_CANDIDATE.finditer(value):
-            url = match.group()
-            if value.strip() != url:
-                url = url.rstrip(".,;:!?")
-                for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
-                    while url.endswith(closing) and url.count(closing) > url.count(opening):
-                        url = url[:-1]
-            try:
-                parts = urlsplit(url)
-                if parts.scheme in {"data", "file"}:
-                    continue
-                if parts.scheme in NETWORK_SCHEMES and not parts.hostname:
-                    continue
-                if parts.scheme and (parts.netloc or parts.path or parts.query):
-                    found.add(url)
-            except ValueError:
-                continue
-        if value.lstrip().startswith(("{", "[", '"')) and len(value) <= 65536:
-            try:
-                nested = parse_json(value)
-            except (ValueError, RecursionError):
-                pass
-            else:
-                if nested != value:
-                    found.update(recorded_urls(nested, depth + 1))
-    if len(found) > MAX_URLS:
-        raise ValueError("URL scan exceeds 10000 distinct URLs; narrow the time window")
-    return found
+URL_PAGE_SIZE = 100
 
 
 def counter(value: JsonValue) -> int | None:
@@ -419,50 +370,39 @@ class Monitoring:
     def __init__(self, store: Store):
         self.store = store
 
-    def urls(self, options: MonitoringQuery) -> dict[str, JsonValue]:
+    def urls(self, options: MonitoringUrlQuery) -> dict[str, JsonValue]:
         start, end = time_window(options.after, options.before)
-        conditions = ["(? IS NULL OR timestamp >= ?)", "(? IS NULL OR timestamp < ?)"]
+        conditions = ["(? IS NULL OR i.timestamp >= ?)", "(? IS NULL OR i.timestamp < ?)"]
         params: list[str | int | None] = [start, start, end, end]
         if options.source:
-            conditions.append("json_extract(envelope, '$.source.type') = ?")
+            conditions.append("i.source = ?")
             params.append(options.source)
-        params.append(MAX_RECORDS + 1)
-        results: dict[str, dict[str, JsonValue]] = {}
+        where = " AND ".join(conditions)
         with self.store.review_connection() as db:
+            coverage = db.execute(
+                "SELECT count(*) AS indexed,coalesce(sum(i.incomplete),0) AS incomplete "
+                "FROM url_index_events i WHERE " + where, params,
+            ).fetchone()
             rows = db.execute(
-                "SELECT envelope FROM events WHERE " + " AND ".join(conditions)
-                + " ORDER BY seq LIMIT ?", params,
+                "SELECT u.url,count(*) AS events,min(i.timestamp) AS first_seen,"
+                "max(i.timestamp) AS last_seen,json_group_array(DISTINCT i.source) AS sources "
+                "FROM url_observations u JOIN url_index_events i ON i.event_id=u.event_id "
+                "WHERE " + where + " GROUP BY u.url ORDER BY u.url LIMIT ? OFFSET ?",
+                [*params, URL_PAGE_SIZE + 1, options.offset],
             ).fetchall()
-            if len(rows) > MAX_RECORDS:
-                raise ValueError("URL scan exceeds 50000 events; narrow the time window")
-            for row in rows:
-                event = Event.model_validate_json(row["envelope"])
-                urls = recorded_urls(event.model_dump(mode="json"))
-                if event.payload_ref is not None:
-                    urls.update(recorded_urls(self.store.object_get(event.payload_ref)))
-                for url in urls:
-                    if url not in results:
-                        results[url] = {
-                            "url": url, "events": 0, "sources": [],
-                            "first_seen": event.timestamp.isoformat(),
-                            "last_seen": event.timestamp.isoformat(),
-                        }
-                    item = results[url]
-                    item["events"] = int(str(item["events"])) + 1
-                    sources = item["sources"]
-                    assert isinstance(sources, list)
-                    if event.source.type not in sources:
-                        sources.append(event.source.type)
-                    at = event.timestamp.isoformat()
-                    item["first_seen"] = min(str(item["first_seen"]), at)
-                    item["last_seen"] = max(str(item["last_seen"]), at)
-                if len(results) > MAX_URLS:
-                    raise ValueError("URL scan exceeds 10000 distinct URLs; narrow the time window")
-        ordered_rows: list[dict[str, JsonValue]] = sorted(
-            results.values(), key=lambda item: str(item["last_seen"]), reverse=True
-        )
-        ordered: list[JsonValue] = [row for row in ordered_rows]
-        return {"urls": ordered, "events_scanned": len(rows)}
+        urls: list[JsonValue] = [
+            {
+                "url": row["url"], "events": row["events"],
+                "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+                "sources": parse_json(row["sources"]),
+            }
+            for row in rows[:URL_PAGE_SIZE]
+        ]
+        return {
+            "urls": urls, "events_indexed": coverage["indexed"],
+            "incomplete_events": coverage["incomplete"], "offset": options.offset,
+            "has_more": len(rows) > URL_PAGE_SIZE, "page_size": URL_PAGE_SIZE,
+        }
 
     def overrides(self) -> PricingOverrides:
         value = self.store.preferences("pricing-overrides")

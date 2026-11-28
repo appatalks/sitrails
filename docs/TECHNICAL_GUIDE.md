@@ -761,9 +761,14 @@ files before loading them; the planned replacement tails complete SDK records
 with durable cursors and bounded batches.
 
 Charts render locally with accessible SVG, with no external chart service.
-Monitoring scans at most 50,000 candidate metadata records and exposes its limits
+Usage monitoring scans at most 50,000 candidate metadata records and exposes its limits
 instead of silently truncating totals. `/api/monitoring` accepts `after`, `before`,
 `source`, `model`, and `bucket`; `/api/pricing` reads/writes local rate overrides.
+The separate URLs tab reads a paginated, capture-time index of new events rather
+than scanning history. Its `/api/monitoring/urls` endpoint accepts the same time
+and source filters and an `offset`. Existing events are not backfilled, and the
+view reports events that exceeded per-event indexing limits. This index uses
+schema 6, which older releases may not open.
 Model rows distinguish the reported or structured model provider from the access
 channel (for example, a local LM Studio model reached through Copilot ACP).
 Unreported underlying providers remain unknown rather than being inferred from

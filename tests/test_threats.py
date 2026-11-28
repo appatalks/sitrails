@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from sitrails.models import Actor, AlertQuery, AlertRuleBundle, Event, Source
-from sitrails.storage import Store
+from sitrails.storage import SCHEMA_VERSION, Store
 from sitrails.threats import (
     BUILTIN_RULES,
     detect,
@@ -333,7 +333,7 @@ def test_offline_alert_reset_preserves_empty_rules_and_schema(tmp_path, fail, pe
         assert db.execute("SELECT count(*) FROM threat_suppressions").fetchone()[0] == int(fail)
 
 
-@pytest.mark.parametrize("version", [4, 6])
+@pytest.mark.parametrize("version", [4, SCHEMA_VERSION + 1])
 def test_offline_alert_reset_rejects_unsupported_schema_without_changes(tmp_path, version):
     store = Store(tmp_path / "data")
     store.append(tool_event("user.message"), {"content": "ghp_syntheticOfflineSchema123456789"})
