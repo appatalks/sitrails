@@ -313,32 +313,32 @@ export default function sitrailsPiLive(pi) {
     }));
     pendingEntries.add(pending);
     void pending.then(() => pendingEntries.delete(pending));
-    for (const [eventName, kind] of [
-      ["tool_execution_start", "tool_start"],
-      ["tool_execution_update", "tool_progress"],
-      ["tool_execution_end", "tool_end"],
-    ]) {
-      pi.on(eventName, async (event, ctx) => {
-        if (!current) current = {id: randomUUID(), text: "", thinking: "", entryId: null, run,
-          startedAt: new Date().toISOString()};
-        const frame = base(ctx, current.id, kind, current.text, current.run.running);
-        if (!frame) return;
-        frame.tool_call_id = event.toolCallId;
-        frame.tool_name = event.toolName;
-        if (event.parentToolCallId) frame.tool_parent_id = event.parentToolCallId;
-        if (event.args && typeof event.args === "object") frame.tool_arguments = event.args;
-        const result = kind === "tool_progress" ? event.partialResult : event.result;
-        if (result?.content) frame.tool_result = messageText(result.content);
-        if (kind === "tool_end") frame.tool_error = event.isError === true;
-        if (kind === "tool_end" && Number.isFinite(event.durationMs) && event.durationMs >= 0) {
-          frame.tool_duration_ms = event.durationMs;
-        }
-        if (current.entryId) frame.entry_id = current.entryId;
-        if (captureReasoning && current.thinking) frame.thinking = current.thinking;
-        enqueue(ctx, frame);
-      });
-    }
   });
+  for (const [eventName, kind] of [
+    ["tool_execution_start", "tool_start"],
+    ["tool_execution_update", "tool_progress"],
+    ["tool_execution_end", "tool_end"],
+  ]) {
+    pi.on(eventName, async (event, ctx) => {
+      if (!current) current = {id: randomUUID(), text: "", thinking: "", entryId: null, run,
+        startedAt: new Date().toISOString()};
+      const frame = base(ctx, current.id, kind, current.text, current.run.running);
+      if (!frame) return;
+      frame.tool_call_id = event.toolCallId;
+      frame.tool_name = event.toolName;
+      if (event.parentToolCallId) frame.tool_parent_id = event.parentToolCallId;
+      if (event.args && typeof event.args === "object") frame.tool_arguments = event.args;
+      const result = kind === "tool_progress" ? event.partialResult : event.result;
+      if (result?.content) frame.tool_result = messageText(result.content);
+      if (kind === "tool_end") frame.tool_error = event.isError === true;
+      if (kind === "tool_end" && Number.isFinite(event.durationMs) && event.durationMs >= 0) {
+        frame.tool_duration_ms = event.durationMs;
+      }
+      if (current.entryId) frame.entry_id = current.entryId;
+      if (captureReasoning && current.thinking) frame.thinking = current.thinking;
+      enqueue(ctx, frame);
+    });
+  }
   pi.on("agent_end", async (_event, ctx) => {
     run.running = false;
     if (heartbeat) clearInterval(heartbeat);

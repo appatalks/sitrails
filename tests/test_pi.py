@@ -837,6 +837,30 @@ def test_pi_extension_emits_exact_saved_entries_with_opt_in_reasoning(tmp_path, 
     assert ("synthetic private thinking" in result.stdout) == reasoning
 
 
+@pytest.mark.parametrize("extra_messages", [0, 70])
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_pi_extension_registers_tool_handlers_once_before_any_message(tmp_path, extra_messages):
+    connection = {"version": 1, "port": 8000, "token": "a" * 64,
+                  "capture_content": True, "capture_pi_reasoning": False}
+    (tmp_path / "pi-live.json").write_text(json.dumps(connection))
+    result = subprocess.run(
+        ["node", "tests/pi_live_harness.mjs"],
+        env={**node_environment(tmp_path), "TEST_EARLY_TOOL": "1",
+             "TEST_EXTRA_MESSAGES": str(extra_messages)},
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert result.stderr == ""
+    frames = json.loads(result.stdout)
+    tools = [frame for frame in frames if frame["type"].startswith("tool_")]
+    assert [(frame["type"], frame["tool_call_id"]) for frame in tools] == [
+        ("tool_start", "early-call"), ("tool_end", "early-call"),
+        ("tool_start", "call-1"), ("tool_progress", "call-1"), ("tool_end", "call-1"),
+    ]
+    assert len(frames) == 10 + extra_messages
+    assert [frame["sequence"] for frame in frames] == list(range(1, len(frames) + 1))
+    assert frames[-1]["type"] == "end"
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_pi_extension_user_entry_matches_saved_identity(settings, tmp_path):
     connection = {"version": 1, "port": 8000, "token": "a" * 64,

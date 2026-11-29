@@ -55,7 +55,9 @@ file contains a per-run token; do not share it. The extension does not route
 model requests or block tools. It warns in Pi if delivery fails, and the
 recorder reports observed sequence gaps and missing heartbeats. Live and saved
 tool reports can represent the same activity; their counts do not prove
-distinct executions. In-memory sessions are supported by the extension even
+distinct executions. The extension registers tool-event handlers once per
+load; completing more messages does not multiply live tool reports.
+In-memory sessions are supported by the extension even
 though they have no discoverable session file.
 
 Completed messages are correlated only using the exact saved entry returned by
