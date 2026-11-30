@@ -26,7 +26,7 @@ from sitrails import __version__
 from sitrails.agent_glass import AgentGlass
 from sitrails.autostart import LoginSettings, LoginStartup
 from sitrails.capture import CaptureFormatError
-from sitrails.collector import AutomaticCopilotCollector, CopilotCollector
+from sitrails.collector import IDLE_POLL_SECONDS, AutomaticCopilotCollector, CopilotCollector
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
 from sitrails.lmstudio import LMStudioCollector
@@ -254,9 +254,12 @@ def create_app(
     vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
     retention_checked = -RETENTION_INTERVAL_SECONDS
     retention_catchup = False
+    threat_catchup = False
     scan_running = False
     pi_live_waiters = 0
     stop = asyncio.Event()
+    wake = asyncio.Event()
+    live_wake = asyncio.Event()
 
     async def expire_retention() -> None:
         nonlocal retention_checked, retention_catchup
@@ -265,6 +268,7 @@ def create_app(
         retention_catchup = counts["events"] >= MAX_EXPIRED_METRICS_PER_PASS
 
     async def scan_steps() -> None:
+        nonlocal threat_catchup
         if stop.is_set():
             return
         current = asyncio.get_running_loop().time()
@@ -299,7 +303,7 @@ def create_app(
             await lmstudio.tick()
         if stop.is_set():
             return
-        await anyio.to_thread.run_sync(store.scan_threats)
+        threat_catchup = await anyio.to_thread.run_sync(store.scan_threats)
 
     async def scan() -> None:
         nonlocal scan_running
@@ -312,6 +316,7 @@ def create_app(
 
     async def watch(stop: asyncio.Event) -> None:
         while not stop.is_set():
+            wake.clear()
             try:
                 await scan()
                 if not stop.is_set():
@@ -321,8 +326,40 @@ def create_app(
                 logging.getLogger("sitrails").error(
                     "Collector scan failed (%s)", type(exc).__name__,
                 )
+            fast = (
+                retention_catchup or threat_catchup
+                or (collector is not None and collector.state.backlog_files > 0)
+            )
             try:
-                await asyncio.wait_for(stop.wait(), timeout=HOUSEKEEPING_INTERVAL_SECONDS)
+                await asyncio.wait_for(
+                    wake.wait(),
+                    timeout=HOUSEKEEPING_INTERVAL_SECONDS if fast else IDLE_POLL_SECONDS,
+                )
+            except TimeoutError:
+                pass
+
+    async def watch_pi_live() -> None:
+        while not stop.is_set():
+            live_wake.clear()
+            active = pi_live is not None and bool(pi_live.active_streams)
+            if active:
+                try:
+                    async with collector_lock:
+                        if pi_live is not None and not pi_live_waiters:
+                            await anyio.to_thread.run_sync(pi_live.expire)
+                except Exception as exc:
+                    startup.stage = "degraded"
+                    logging.getLogger("sitrails").error(
+                        "Pi live timeout check failed (%s)", type(exc).__name__,
+                    )
+            if stop.is_set():
+                break
+            active = pi_live is not None and bool(pi_live.active_streams)
+            try:
+                await asyncio.wait_for(
+                    live_wake.wait(),
+                    timeout=HOUSEKEEPING_INTERVAL_SECONDS if active else None,
+                )
             except TimeoutError:
                 pass
 
@@ -331,6 +368,7 @@ def create_app(
         nonlocal pi_connection_published
         store.acquire()
         watcher: asyncio.Task[None] | None = None
+        live_watcher: asyncio.Task[None] | None = None
         s3_watcher: asyncio.Task[None] | None = None
         try:
             if store.pending_purge() is not None and not startup.purge_recovery_blocked:
@@ -346,6 +384,7 @@ def create_app(
                 await anyio.to_thread.run_sync(store.recover)
                 startup.stage = "catching_up"
                 watcher = asyncio.create_task(watch(stop))
+                live_watcher = asyncio.create_task(watch_pi_live())
                 if s3 is not None:
                     s3_watcher = asyncio.create_task(s3.watch(stop))
             else:
@@ -353,9 +392,13 @@ def create_app(
             yield
         finally:
             stop.set()
+            wake.set()
+            live_wake.set()
             try:
                 if watcher is not None:
                     await watcher
+                if live_watcher is not None:
+                    await live_watcher
             finally:
                 try:
                     if s3_watcher is not None:
@@ -702,6 +745,8 @@ def create_app(
             startup.purge_operation_id = operation_id
             recorder.configuration_transition = True
             stop.set()
+            wake.set()
+            live_wake.set()
             assert startup.restart is not None
             startup.restart()
             return JSONResponse(
@@ -1137,6 +1182,8 @@ def create_app(
                     app.state.vscode_usage = vscode_usage
                 preferences = desired
                 await expire_retention()
+                if retention_catchup or recording_change:
+                    wake.set()
             finally:
                 recorder.configuration_transition = False
         return settings_response()
@@ -1317,7 +1364,10 @@ def create_app(
                 if pi_live is None or startup.restarting or startup.shutting_down:
                     raise HTTPException(409, "Pi live capture is unavailable")
                 try:
+                    was_active = bool(pi_live.active_streams)
                     await anyio.to_thread.run_sync(pi_live.ingest, value)
+                    if not was_active and pi_live.active_streams:
+                        live_wake.set()
                 except CaptureFormatError as exc:
                     pi_live.gap(str(exc))
                     raise HTTPException(400, str(exc)) from None
@@ -1391,6 +1441,8 @@ def create_app(
         if collector is None:
             raise HTTPException(409, "Copilot collector is not configured")
         await scan()
+        if retention_catchup or threat_catchup or collector.state.backlog_files:
+            wake.set()
         return collector.disclosure()
 
     @app.get("/v1/models")

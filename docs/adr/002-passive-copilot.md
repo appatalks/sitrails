@@ -1,6 +1,7 @@
 # ADR 002: Passive Copilot capture is opt-in and source-reported
 
 Status: accepted; source-selection default superseded by [ADR 003](003-automatic-discovery.md).
+The polling cadence is superseded by the current [architecture](../ARCHITECTURE.md).
 Date: 2026-10-04.
 
 ## Context

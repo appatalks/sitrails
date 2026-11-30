@@ -23,6 +23,7 @@ from sitrails.storage import Store
 
 logger = logging.getLogger("sitrails")
 RECENT_SECONDS = 300
+IDLE_POLL_SECONDS = 60.0
 MAX_DISCOVERY_ENTRIES = 10000
 
 
@@ -318,7 +319,7 @@ class CopilotCollector:
                     f"{self.coverage_gaps} native capture gaps recorded; see recorded capture gaps"
                 ] if self.coverage_gaps else [],
                 "last_scan": self.last_scan,
-                "poll_seconds": 2,
+                "poll_seconds": IDLE_POLL_SECONDS,
             }
         ).value
         assert isinstance(value, dict)
@@ -441,7 +442,7 @@ class AutomaticCopilotCollector:
                     f"{self.coverage_gaps} native capture gaps recorded; see recorded capture gaps"
                 ] if self.coverage_gaps else [],
                 "last_scan": self.last_scan,
-                "poll_seconds": 2,
+                "poll_seconds": IDLE_POLL_SECONDS,
                 "recent_seconds": RECENT_SECONDS,
             }
         ).value

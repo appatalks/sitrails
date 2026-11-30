@@ -196,7 +196,9 @@ saved within five minutes before startup or changed afterward, including
 new sessions and workspaces created while it runs. Untouched older archives
 are not imported. When a session is picked up, its existing history is included.
 
-Locations and saved changes are polled every two seconds. This is not real-time
+Locations and saved changes are polled every 60 seconds while idle, plus scan
+time; known backlogs are processed on a two-second cadence. Newly saved evidence
+and its alerts may therefore be delayed until the next scan. This is not real-time
 network capture or process interception: evidence appears only when Copilot saves
 it. The UI displays discovery locations, automatically watched sources, scan
 health, and omitted event types. With no recent activity, it shows

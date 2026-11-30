@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -17,8 +19,9 @@ from fastapi import Request
 
 from sitrails.agent_glass import AgentGlass
 from sitrails.app import create_app
+from sitrails.capture import identified
 from sitrails.models import AlertQuery
-from sitrails.pi import PiCollector, normalize
+from sitrails.pi import PiCollector, normalize, read_session
 from sitrails.pi_stream import PiLiveReceiver, install_extension, preview_text
 from sitrails.storage import Store
 
@@ -861,6 +864,25 @@ def test_pi_extension_registers_tool_handlers_once_before_any_message(tmp_path, 
     assert frames[-1]["type"] == "end"
 
 
+@pytest.mark.parametrize("queue_mode", ["count", "bytes", "frame"])
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_pi_extension_queue_and_frame_boundaries(tmp_path, queue_mode):
+    connection = {"version": 1, "port": 8000, "token": "a" * 64,
+                  "capture_content": True, "capture_pi_reasoning": False}
+    (tmp_path / "pi-live.json").write_text(json.dumps(connection))
+    result = subprocess.run(
+        ["node", "tests/pi_live_harness.mjs"],
+        env={**node_environment(tmp_path), "TEST_QUEUE_MODE": queue_mode},
+        capture_output=True, text=True, check=True, timeout=60,
+    )
+    outcome = json.loads(result.stdout)
+    assert outcome["beforeOverflow"] == 0
+    assert outcome["warnings"] == [
+        "Sitrails Pi live capture queue is full; live events may be missing."
+    ]
+    assert result.stderr == ""
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_pi_extension_user_entry_matches_saved_identity(settings, tmp_path):
     connection = {"version": 1, "port": 8000, "token": "a" * 64,
@@ -1200,6 +1222,160 @@ def test_pi_discovers_appends_and_preserves_privacy(settings, pi_source, retain)
     assert reopened.imported_events == 0
 
 
+@pytest.mark.parametrize("capture_content", [True, False])
+@pytest.mark.parametrize("retain", [True, False])
+@pytest.mark.parametrize("redact", [True, False])
+def test_pi_append_reuses_prior_normalization_without_changing_evidence(
+    settings, pi_source, monkeypatch, capture_content, retain, redact,
+):
+    root, path = pi_source
+    secret = "sk-" + "SyntheticCredential1234567890"
+    path.write_text(path.read_text().replace("Inspect the project", "Synthetic " + secret))
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain, "redaction_enabled": redact})
+    identify = Mock(wraps=identified)
+    monkeypatch.setattr("sitrails.pi.identified", identify)
+    collector = PiCollector(store, capture_content, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.imported_events == 3
+    identify.reset_mock()
+    write_records(path, [
+        {"type": "message", "id": "result-1", "parentId": "assistant-1",
+         "timestamp": "2026-01-01T00:00:03Z",
+         "message": {"role": "toolResult", "toolCallId": "call-1", "toolName": "bash",
+                     "content": [{"type": "text", "text": "synthetic result"}],
+                     "isError": False}},
+    ])
+    collector.scan()
+    assert collector.status == "watching"
+    assert identify.call_count == 1
+    assert collector.imported_events == 4
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    complete, _ = normalize(path, records, capture_content, settings.max_body_bytes)
+    exported = store.export(complete.trail_id)
+    assert {event["event_id"] for event in exported["events"]} == {
+        str(event.event_id) for event, _ in complete.events
+    }
+    assert {edge["relationship_id"] for edge in exported["relationships"]} == {
+        str(edge.relationship_id) for edge in complete.relationships
+    }
+    assert (secret in json.dumps(exported)) == (capture_content and not redact)
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_pi_rewrite_before_append_invalidates_normalization_cache(
+    settings, pi_source, monkeypatch, retain,
+):
+    root, path = pi_source
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    collector = PiCollector(store, True, settings.max_body_bytes, root=root)
+    collector.scan()
+    original = path.read_bytes()
+    rewritten = original.replace(b"Inspect the project", b"Inspect the library")
+    assert len(rewritten) == len(original) and rewritten != original
+    path.write_bytes(rewritten)
+    write_records(path, [
+        {"type": "message", "id": "next-user", "timestamp": "2026-01-01T00:00:05Z",
+         "message": {"role": "user", "content": "Synthetic later request"}},
+    ])
+    identify = Mock(wraps=identified)
+    monkeypatch.setattr("sitrails.pi.identified", identify)
+    collector.scan()
+    assert identify.call_count == 4
+    assert collector.status == "watching"
+    trail = store.trails()["items"][0]
+    assert trail["event_count"] == 5
+    assert "Inspect the library" in json.dumps(store.export(trail["trail_id"]))
+
+
+def test_pi_cached_prefix_waits_for_complete_record_and_rejects_duplicate(
+    settings, pi_source, monkeypatch,
+):
+    root, path = pi_source
+    store = Store(settings.home)
+    collector = PiCollector(store, True, settings.max_body_bytes, root=root)
+    collector.scan()
+    identify = Mock(wraps=identified)
+    monkeypatch.setattr("sitrails.pi.identified", identify)
+    partial = json.dumps({
+        "type": "message", "id": "next-user", "timestamp": "2026-01-01T00:00:05Z",
+        "message": {"role": "user", "content": "Synthetic later request"},
+    }).encode()
+    with path.open("ab") as handle:
+        handle.write(partial[:20])
+    collector.scan()
+    assert collector.status == "waiting_for_write"
+    assert identify.call_count == 0
+    with path.open("ab") as handle:
+        handle.write(partial[20:] + b"\n")
+    collector.scan()
+    assert collector.status == "watching"
+    assert identify.call_count == 1
+    write_records(path, [
+        {"type": "message", "id": "user-1", "timestamp": "2026-01-01T00:00:06Z",
+         "message": {"role": "user", "content": "Synthetic duplicate"}},
+    ])
+    collector.scan()
+    assert collector.status == "degraded"
+    assert collector.errors == ["Duplicate Pi session entry ID"]
+    assert collector.imported_events == 4
+
+
+def test_pi_cached_oversized_payload_remains_omitted(settings, pi_source):
+    root, path = pi_source
+    store = Store(settings.home)
+    collector = PiCollector(store, True, 20, root=root)
+    collector.scan()
+    write_records(path, [
+        {"type": "message", "id": "next-user", "timestamp": "2026-01-01T00:00:05Z",
+         "message": {"role": "user", "content": "Small"}},
+    ])
+    collector.scan()
+    batch, _ = normalize(
+        path, [json.loads(line) for line in path.read_text().splitlines()], True, 20,
+    )
+    expected = {
+        str(event.event_id): event.attributes.get("capture") for event, _ in batch.events
+    }
+    recorded = store.export(batch.trail_id)["events"]
+    assert {event["event_id"]: event["attributes"].get("capture") for event in recorded} == expected
+    assert any(value == "oversized" for value in expected.values())
+    assert "Inspect the project" not in json.dumps(recorded)
+
+
+def test_pi_normalization_cache_is_bounded_and_contains_no_raw_payload(
+    settings, pi_source, monkeypatch,
+):
+    root, path = pi_source
+    secret = "synthetic-private-payload-1234567890"
+    write_records(path, [
+        {"type": "message", "id": "secret-user", "timestamp": "2026-01-01T00:00:05Z",
+         "message": {"role": "user", "content": secret}},
+    ])
+    monkeypatch.setattr("sitrails.pi.MAX_CACHED_EVENTS", 4)
+    collector = PiCollector(Store(settings.home), True, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector._cached_events == 4
+    assert secret not in repr(collector._cache)
+    write_records(path, [
+        {"type": "message", "id": "next-user", "timestamp": "2026-01-01T00:00:06Z",
+         "message": {"role": "user", "content": "Synthetic later request"}},
+    ])
+    collector.scan()
+    assert collector.status == "watching"
+    assert collector._cached_events == 0
+    identify = Mock(wraps=identified)
+    monkeypatch.setattr("sitrails.pi.identified", identify)
+    write_records(path, [
+        {"type": "message", "id": "last-user", "timestamp": "2026-01-01T00:00:07Z",
+         "message": {"role": "user", "content": "Synthetic last request"}},
+    ])
+    collector.scan()
+    assert identify.call_count == 6
+    assert collector.status == "watching"
+
+
 def test_pi_partial_metadata_and_unsupported_version(settings, pi_source):
     root, path = pi_source
     store = Store(settings.home)
@@ -1216,6 +1392,141 @@ def test_pi_partial_metadata_and_unsupported_version(settings, pi_source):
     collector.scan()
     assert collector.status == "degraded"
     assert collector.errors
+
+
+@pytest.mark.parametrize("capture_content", [True, False])
+def test_pi_saturated_checkpoint_backs_off_without_replaying_history(
+    settings, pi_source, monkeypatch, capture_content,
+):
+    root, path = pi_source
+    original = path.read_bytes()
+    clock = [0.0]
+    monkeypatch.setattr("sitrails.pi.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("sitrails.storage.MAX_TEMP_SOURCE_REVISIONS", 5)
+    read = Mock(wraps=read_session)
+    monkeypatch.setattr("sitrails.pi.read_session", read)
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": False})
+    collector = PiCollector(store, capture_content, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.imported_events == 3
+    with store.connection() as db:
+        checkpoint = db.execute(
+            "SELECT source,checkpoint FROM source_cursors "
+            "WHERE source LIKE 'temporary-source-revisions:%'",
+        ).fetchone()
+    write_records(path, [
+        {"type": "message", "id": "later-user", "timestamp": "2026-01-01T00:00:05Z",
+         "message": {"role": "user", "content": "Synthetic later request"}},
+    ])
+    collector.scan()
+    assert read.call_count == 2
+    expected_error = ["Temporary source revision checkpoint exceeds its limit"]
+    assert collector.errors == expected_error
+    for due in [5, 15, 35, 75, 155, 315, 615, 915]:
+        attempts = read.call_count
+        for step in range(10):
+            clock[0] = due - 1 + step / 10
+            collector.scan()
+        assert read.call_count == attempts
+        assert collector.status == "degraded"
+        assert collector.disclosure()["errors"] == expected_error
+        clock[0] = due
+        collector.scan()
+        assert read.call_count == attempts + 1
+    assert collector.imported_events == 3
+    assert store.source_checkpoint(checkpoint["source"]) == json.loads(checkpoint["checkpoint"])
+    assert store.trails()["items"][0]["event_count"] == 3
+    write_records(path, [
+        {"type": "message", "id": "newest-user", "timestamp": "2026-01-01T00:00:06Z",
+         "message": {"role": "user", "content": "Synthetic newest request"}},
+    ])
+    attempts = read.call_count
+    collector.scan()
+    assert read.call_count == attempts + 1
+    assert collector.errors == expected_error
+    healthy = path.with_name("healthy.jsonl")
+    healthy.write_bytes(original)
+    attempts = read.call_count
+    collector.scan()
+    assert read.call_count == attempts + 1
+    assert collector.imported_events == 6
+    assert collector.status == "degraded"
+    path.unlink()
+    collector.scan()
+    assert collector.status == "watching"
+    assert collector.errors == []
+    path.write_bytes(original)
+    collector.scan()
+    assert read.call_count == attempts + 2
+    assert collector.status == "watching"
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_pi_transient_import_failure_recovers_and_resets_backoff(
+    settings, pi_source, monkeypatch, retain,
+):
+    root, path = pi_source
+    clock = [0.0]
+    monkeypatch.setattr("sitrails.pi.time.monotonic", lambda: clock[0])
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    persist = Mock(
+        wraps=store.import_session, side_effect=sqlite3.OperationalError("synthetic busy"),
+    )
+    monkeypatch.setattr(store, "import_session", persist)
+    collector = PiCollector(store, True, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.status == "degraded"
+    assert store.trails()["total"] == 0
+    persist.side_effect = None
+    clock[0] = 4.99
+    collector.scan()
+    assert persist.call_count == 1
+    clock[0] = 5
+    collector.scan()
+    assert persist.call_count == 2
+    assert collector.status == "watching"
+    assert collector.errors == []
+    assert collector.imported_events == 3
+    collector.scan()
+    assert persist.call_count == 2
+    persist.side_effect = sqlite3.OperationalError("synthetic busy")
+    write_records(path, [
+        {"type": "message", "id": "later-user", "timestamp": "2026-01-01T00:00:05Z",
+         "message": {"role": "user", "content": "Synthetic later request"}},
+    ])
+    collector.scan()
+    assert persist.call_count == 3
+    persist.side_effect = None
+    clock[0] = 10
+    collector.scan()
+    assert persist.call_count == 4
+    assert collector.imported_events == 4
+    assert collector.errors == []
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_pi_repaired_snapshot_bypasses_backoff(settings, pi_source, monkeypatch, replace):
+    root, path = pi_source
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b'"version": 3', b'"version": 9'))
+    failed_info = path.stat()
+    monkeypatch.setattr("sitrails.pi.time.monotonic", lambda: 0.0)
+    collector = PiCollector(Store(settings.home), True, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.status == "degraded"
+    repaired = path.with_suffix(".replacement") if replace else path
+    repaired.write_bytes(original)
+    if replace:
+        os.utime(repaired, ns=(failed_info.st_atime_ns, failed_info.st_mtime_ns))
+        repaired.replace(path)
+    else:
+        os.utime(path, ns=(failed_info.st_atime_ns, failed_info.st_mtime_ns + 10**9))
+    collector.scan()
+    assert collector.status == "watching"
+    assert collector.errors == []
+    assert collector.imported_events == 3
 
 
 def test_pi_skips_untouched_archives_and_discovers_later_files(settings, pi_source):
@@ -1608,6 +1919,56 @@ async def test_pi_live_endpoint_authentication_and_capture(settings, pi_source, 
     assert not connection_path.exists()
 
 
+async def test_pi_live_timeout_does_not_trigger_idle_collector_scans(
+    settings, pi_source, monkeypatch,
+):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    monkeypatch.setattr("sitrails.pi.Path.home", lambda: root.parents[2])
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.5)
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr("sitrails.pi_stream.LIVE_TIMEOUT_SECONDS", 0.06)
+    app = create_app(replace(settings, copilot_auto_discover=True))
+    calls = []
+
+    def scan():
+        calls.append(time.monotonic())
+        return False
+
+    monkeypatch.setattr(app.state.store, "scan_threats", scan)
+    async with app.router.lifespan_context(app):
+        deadline = asyncio.get_running_loop().time() + 2
+        while not calls:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.03)
+        assert len(calls) == 1
+        connection = json.loads((settings.home / "pi-live.json").read_text())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            frame = {
+                "version": 1, "type": "snapshot", "stream_id": str(uuid4()), "sequence": 1,
+                "session_id": header["id"], "session_path": str(path),
+                "session_started_at": header["timestamp"], "message_id": str(uuid4()),
+                "model": "fixture-model", "text": "Synthetic live ", "running": True,
+            }
+            response = await client.post(
+                "/api/pi/live", json=frame,
+                headers={"x-sitrails-pi-token": connection["token"]},
+            )
+            assert response.status_code == 200
+            deadline = asyncio.get_running_loop().time() + 0.35
+            while not app.state.pi_live.coverage_gaps:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.005)
+            assert len(calls) == 1
+            assert app.state.pi_live.last_error == (
+                "Pi live stream stopped without a completion event"
+            )
+            assert not app.state.pi_live.active_streams
+
+
 @pytest.mark.asyncio
 async def test_pi_live_endpoint_enforces_origin_media_type_and_body_limit(
     settings, pi_source, monkeypatch,
@@ -1813,6 +2174,7 @@ def test_pi_agent_glass_browser_updates(settings, pi_source, monkeypatch, reques
 
     root, path = pi_source
     monkeypatch.setattr("sitrails.pi.Path.home", lambda: root.parents[2])
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.1)
     Store(settings.home).save_preferences({"audit_trails_enabled": retain})
     with serve(lambda port: create_app(replace(
         settings, port=port, copilot_auto_discover=True, proxy_enabled=False,
@@ -1886,5 +2248,57 @@ def test_pi_live_preview_reconciles_with_saved_entry_in_browser(
                 expect(pane).not_to_contain_text("Live output")
                 expect(page.locator("#glass-count")).to_contain_text("0 live")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_agent_glass_polling_adapts_to_activity_and_visibility(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from network import serve
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        trail_id, message_id = uuid4(), uuid4()
+        started = datetime.now(UTC)
+        glass = app.state.agent_glass
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                requests = []
+                page.on("request", lambda request: requests.append(request.url)
+                        if "/api/agent-glass?since=" in request.url else None)
+                page.goto(base + "/#agent-glass")
+                expect(page.locator("#glass-count")).to_contain_text("0 live")
+                page.wait_for_timeout(100)
+                count = len(requests)
+                page.wait_for_timeout(1200)
+                assert len(requests) - count <= 1
+                glass.sync_pi_live(
+                    trail_id, message_id, started, "fixture", "Synthetic live ", running=True,
+                )
+                expect(page.locator("#glass-count")).to_contain_text("1 live", timeout=5000)
+                count = len(requests)
+                page.wait_for_timeout(1000)
+                assert len(requests) - count >= 2
+                page.evaluate("""() => {
+                    Object.defineProperty(document, 'hidden', {configurable: true, value: true});
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }""")
+                page.wait_for_timeout(100)
+                count = len(requests)
+                glass.sync_pi_live(
+                    trail_id, message_id, started, "fixture", "Synthetic complete", running=False,
+                )
+                page.wait_for_timeout(1000)
+                assert len(requests) == count
+                page.evaluate("""() => {
+                    Object.defineProperty(document, 'hidden', {configurable: true, value: false});
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }""")
+                expect(page.locator("#glass-count")).to_contain_text("0 live", timeout=1500)
+                expect(page.locator(".glass-pane")).to_contain_text("Synthetic complete")
             finally:
                 browser.close()

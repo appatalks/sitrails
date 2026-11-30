@@ -1,6 +1,7 @@
 # ADR 003: Automatic supported-store discovery is the default
 
 Status: accepted. Date: 2026-10-04.
+The polling cadence is superseded by the current [architecture](../ARCHITECTURE.md).
 
 ## Context
 

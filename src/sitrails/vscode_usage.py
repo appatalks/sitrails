@@ -10,7 +10,12 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from pydantic import JsonValue
 
 from sitrails.capture import CaptureFormatError, relation, string_value
-from sitrails.collector import MAX_DISCOVERY_ENTRIES, RECENT_SECONDS, discovery_roots
+from sitrails.collector import (
+    IDLE_POLL_SECONDS,
+    MAX_DISCOVERY_ENTRIES,
+    RECENT_SECONDS,
+    discovery_roots,
+)
 from sitrails.models import Actor, Event, Evidence, Source, TrailImport, now
 from sitrails.redaction import sanitize
 from sitrails.storage import Store, canonical
@@ -494,5 +499,5 @@ class VSCodeUsageCollector:
                 "no transcript, file, terminal or credential tables"
             ),
             "recent_seconds": RECENT_SECONDS,
-            "poll_seconds": 2,
+            "poll_seconds": IDLE_POLL_SECONDS,
         }

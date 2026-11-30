@@ -8,6 +8,8 @@ export function createAgentGlass({api, node}) {
   const FIELD_LIMIT = 8192;
   const TOOL_LIMIT = 16384;
   const SYNC_INTERVAL = 10000;
+  const ACTIVE_POLL_MS = 300;
+  const IDLE_POLL_MS = 2000;
   const sessions = new Map();
   const scrollStates = new Map();
   const encoder = new TextEncoder();
@@ -556,11 +558,13 @@ export function createAgentGlass({api, node}) {
       document.getElementById("glass-error").textContent = error.message;
       document.getElementById("glass-error").hidden = false;
     }
-    if (running && currentGeneration === generation) timer = setTimeout(poll, 300);
+    if (running && currentGeneration === generation) {
+      timer = setTimeout(poll, [...sessions.values()].some(isLive) ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+    }
   }
 
   function start() {
-    if (running || document.getElementById("glass-clear").disabled) return;
+    if (running || document.hidden || document.getElementById("glass-clear").disabled) return;
     running = true;
     needsSync = true;
     poll();
@@ -572,6 +576,11 @@ export function createAgentGlass({api, node}) {
     if (timer) clearTimeout(timer);
     timer = null;
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stop();
+    else if (document.body.dataset.section === "agent-glass") start();
+  });
 
   document.getElementById("glass-clear").addEventListener("click", async () => {
     const button = document.getElementById("glass-clear");

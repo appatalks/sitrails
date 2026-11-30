@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
 from test_copilot import sdk_records, write_log
 
@@ -214,6 +215,82 @@ async def test_retention_exact_batch_stops_after_empty_followup(settings, monkey
         await asyncio.sleep(0.1)
         assert [count for count, _ in calls] == [MAX_EXPIRED_METRICS_PER_PASS, 0]
         assert calls[1][1] - calls[0][1] >= 0.02
+
+
+async def test_idle_polling_slows_after_threat_backlog_drains(settings, monkeypatch):
+    from sitrails.app import create_app
+
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.3)
+    app = create_app(settings)
+    calls = []
+
+    def scan():
+        calls.append(time.monotonic())
+        return len(calls) < 3
+
+    monkeypatch.setattr(app.state.store, "scan_threats", scan)
+    async with app.router.lifespan_context(app):
+        deadline = asyncio.get_running_loop().time() + 2
+        while len(calls) < 3:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        assert calls[1] - calls[0] >= 0.02
+        assert calls[2] - calls[1] >= 0.02
+        await asyncio.sleep(0.1)
+        assert len(calls) == 3
+        while len(calls) < 4:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        assert calls[3] - calls[2] >= 0.3
+
+
+async def test_manual_scan_wakes_watcher_for_copilot_backlog(settings, tmp_path, monkeypatch):
+    from sitrails.app import create_app
+
+    source = tmp_path / "chatSessions"
+    source.mkdir()
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.5)
+    app = create_app(replace(settings, copilot_sessions=source))
+    collector = app.state.collector
+    calls = []
+
+    def scan(**_kwargs):
+        calls.append(time.monotonic())
+        collector.state.backlog_files = 1 if len(calls) == 2 else 0
+
+    monkeypatch.setattr(collector, "scan", scan)
+    monkeypatch.setattr(app.state.store, "scan_threats", lambda: False)
+    async with app.router.lifespan_context(app):
+        deadline = asyncio.get_running_loop().time() + 2
+        while not calls:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.03)
+        assert len(calls) == 1
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            response = await client.post("/api/collectors/copilot/scan")
+            assert response.status_code == 200
+            assert response.json()["backlog_files"] == 1
+            deadline = asyncio.get_running_loop().time() + 0.3
+            while len(calls) < 3:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.005)
+            assert collector.state.backlog_files == 0
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_threat_scan_reports_full_batches_for_fast_catchup(settings, retain):
+    store = Store(settings.home)
+    store.save_preferences({"audit_trails_enabled": retain})
+    for _ in range(3):
+        store.append(evidence())
+    assert store.scan_threats(limit=2) is True
+    assert store.scan_threats(limit=2) is False
+    assert store.scan_threats(limit=2) is False
 
 
 async def test_retention_settings_apply_immediately_and_survive_restart(client):

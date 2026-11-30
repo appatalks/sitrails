@@ -1127,6 +1127,7 @@ def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_p
 
     directory = tmp_path / "workspace/chatSessions"
     monkeypatch.setattr("sitrails.native_tail.MAX_SCALAR_BYTES", 512)
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.1)
     directory.mkdir(parents=True)
     source = directory / f"{uuid4()}.jsonl"
     original = [{"kind": 0, "v": native_document()}]
@@ -1192,7 +1193,7 @@ def test_passive_gui_disclosure_and_incremental_polling(settings, request, tmp_p
                 browser.close()
 
 
-def test_passive_gui_refreshes_fully_loaded_large_trails(settings, request, tmp_path):
+def test_passive_gui_refreshes_fully_loaded_large_trails(settings, request, tmp_path, monkeypatch):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     import json
@@ -1202,6 +1203,7 @@ def test_passive_gui_refreshes_fully_loaded_large_trails(settings, request, tmp_
     from test_copilot import native_document, native_request, write_log
 
     directory = tmp_path / "workspace/chatSessions"
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.1)
     directory.mkdir(parents=True)
     source = directory / f"{uuid4()}.jsonl"
     requests = []
@@ -1275,6 +1277,8 @@ def test_automatic_discovery_gui_finds_new_activity(settings, request, tmp_path,
     old = time.time() - 600
     os.utime(archive / "events.jsonl", (old, old))
     monkeypatch.setattr("sitrails.collector.discovery_roots", lambda: [root])
+    monkeypatch.setattr("sitrails.pi.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.1)
     with serve(
         lambda port: create_app(
             replace(

@@ -22,7 +22,7 @@ stream forms are forwarded but their body capture is omitted.
 ## Read-only Pi collector
 
 Automatic discovery checks `~/.pi/agent/sessions` for recently active JSONL
-session files. It polls every two seconds and imports the complete eligible
+session files. It polls every 60 seconds while idle and imports the complete eligible
 file, including older entries; untouched files older than five minutes at
 startup are skipped. **Observe Pi sessions and live events** controls both
 saved and live capture. Automatic discovery must also be enabled at startup.
@@ -38,6 +38,20 @@ Each changed file is reread as a bounded snapshot: 64 MiB per file, 100,000
 JSONL records and 10,000 normalized events. Incomplete final lines wait for
 completion, and malformed, oversized or unsupported files degrade collector
 status. Saved source files are read-only.
+
+Unchanged successful snapshots are not reread or normalized. Failed snapshots
+retry no sooner than 5 seconds after failure, doubling the minimum delay after
+each failure up to 5 minutes; the next poll can be later. Changes to file identity,
+modification time or size bypass the delay on the next poll. Health remains
+degraded during backoff; healthy and newly discovered files continue importing.
+Successful imports reset the delay. Retry state is metadata-only and in memory;
+it does not clear replay checkpoints or repair exhausted revision limits.
+On an append, the collector still reads, parses, validates and imports the full
+snapshot, but reuses previously calculated sanitized event identities and
+payload-limit decisions when a keyed check confirms its entire earlier complete
+prefix is unchanged. Rewrites fall back to full normalization. This in-memory
+cache holds no raw payloads, is limited to 20,000 event identities across Pi
+files, and is discarded on restart or cache eviction.
 
 ### Pi live extension
 
@@ -65,8 +79,10 @@ Pi; Sitrails does not match by timestamp. If that entry cannot be identified,
 the extension reports a gap rather than guessing. Agent Glass uses sanitized
 snapshots; an unfinished trailing token is held back until a boundary to reduce
 fragmented-secret leakage. Redaction remains best-effort. The extension limits
-each frame to 2 MiB and its pending queue to 128 frames and 8 MiB; the recorder
-also enforces its configured body limit. Queue overflow, disconnection,
+each frame to 2 MiB and its pending queue to 6,000 frames and 256 MiB; whichever
+queue limit is reached first applies. These limits are per Pi process and count
+serialized frame bytes, not total process memory. The recorder also enforces its
+configured body limit. Queue overflow, disconnection,
 unsupported message types, and a Pi process crash can leave capture incomplete.
 Heartbeats are sent every five seconds and a missing live stream is reported
 after 30 seconds. Limits and errors do not establish complete capture.
@@ -100,7 +116,8 @@ Verified on 2026-10-04 against local structural metadata and public sources:
 
 By default, discover standard VS Code/Insiders `User/workspaceStorage` and
 `~/.copilot/session-state` stores using filesystem metadata. Recheck for new
-sessions/workspaces every two seconds. Only files saved within five minutes
+sessions/workspaces every 60 seconds while idle. Known collection and threat-scan
+backlogs use the two-second housekeeping cadence. Only files saved within five minutes
 before startup or changed later are collected; older untouched archives remain
 unread. First capture of an eligible session includes its saved history.
 The modification-time rule identifies recently saved evidence, not proof a

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -16,6 +17,7 @@ from sitrails.app import create_app
 from sitrails.collector import AutomaticCopilotCollector, CopilotCollector, discover_directories
 from sitrails.config import Settings
 from sitrails.storage import Store
+from sitrails.vscode_usage import VSCodeUsageCollector
 
 
 @pytest.fixture
@@ -157,6 +159,33 @@ def test_shared_checkpoint_connection_failure_is_masked_and_recovers(
     collector.scan()
     assert collector.state.status == "watching"
     assert collector.store.trails()["total"] == 1
+
+
+async def test_idle_polling_discovers_new_session_without_manual_scan(
+    settings, discovery_home, monkeypatch,
+):
+    from network import wait_for_catch_up
+
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.3)
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    app = create_app(replace(settings, copilot_auto_discover=True, proxy_enabled=False))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000"
+        ) as client:
+            await wait_for_catch_up(client)
+            assert app.state.store.trails()["total"] == 0
+            sdk_directory(discovery_home, "new-sdk")
+            await asyncio.sleep(0.08)
+            assert app.state.store.trails()["total"] == 0
+            deadline = asyncio.get_running_loop().time() + 2
+            while app.state.store.trails()["total"] == 0:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            status = (await client.get("/api/status")).json()
+            assert status["copilot"]["poll_seconds"] == 60
+            assert status["pi"]["poll_seconds"] == 60
+            assert VSCodeUsageCollector(app.state.store, []).disclosure()["poll_seconds"] == 60
 
 
 async def test_native_coverage_gaps_do_not_mark_automatic_recording_failed(

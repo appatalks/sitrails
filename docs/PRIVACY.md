@@ -31,8 +31,9 @@ Automatic Pi discovery also reads recently active saved session files under
 Captured Pi system-context sections can include instructions and tool
 definitions. The separately installed Pi extension sends reported live
 messages and tool activity over loopback using a per-run token stored in the
-private recorder directory. Its bounded queue is in Pi's process memory, not a
-separate durable transcript. Live and saved tool reports are not independent
+private recorder directory. Its bounded queue can hold up to 256 MiB of
+serialized frames in each Pi process's memory, not a separate durable transcript;
+actual memory use can be higher. Live and saved tool reports are not independent
 execution observations. Discovery and the live receiver are unavailable when
 automatic session discovery is disabled at startup.
 
@@ -111,6 +112,10 @@ state, live Agent Glass buffers, and transient parsing or request allocations us
 additional memory and may cause short-lived peaks. Native Copilot working state
 has a separate 64 MiB per-tailer bound. Eviction removes items from Trail review,
 but independent source working state and live previews can outlive an eviction.
+The Pi collector also keeps up to 20,000 sanitized event identities and
+payload-limit decisions in memory, together with keyed fingerprints of complete
+source prefixes. The per-collector key and these fingerprints are not persisted;
+raw source payloads are not retained in this cache.
 
 The in-memory backend creates no named temporary evidence files, but the OS may
 swap memory or write crash dumps; stopping the recorder is not secure erasure.
@@ -222,7 +227,10 @@ evicted, oversized, and previously redacted values cannot be revealed. Upstream
 sources may already have sanitized a value before Sitrails receives it.
 
 Agent Glass is a separate bounded, in-memory live view. Proxy traffic appears
-while it is forwarded. VS Code Copilot Chat appears only as the sanitized
+while it is forwarded. When the view is open, it checks for updates every two
+seconds while no stream is active and every 300 milliseconds during an active
+stream; it pauses while the browser tab is hidden and resynchronizes when
+visible. VS Code Copilot Chat appears only as the sanitized
 in-progress snapshots found in its persisted session file; these are
 session-reported updates, not raw provider requests, and may lag behind the
 editor. Those Copilot events are also imported into durable Trails under the

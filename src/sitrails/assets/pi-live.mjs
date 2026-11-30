@@ -5,8 +5,8 @@ import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const MAX_QUEUE = 128;
-const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+const MAX_QUEUE = 6000;
+const MAX_QUEUE_BYTES = 256 * 1024 * 1024;
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 
 function messageText(content) {

@@ -21,12 +21,49 @@ const sessionManager = {getHeader: () => header,
   }};
 const ctx = {sessionManager, model: {id: "synthetic-model"}, hasUI: false};
 const frames = [];
+const warnings = [];
+const queueMode = process.env.TEST_QUEUE_MODE;
+let fetchStarted;
+const started = new Promise((resolve) => { fetchStarted = resolve; });
+if (queueMode) {
+  ctx.hasUI = true;
+  ctx.ui = {notify: (message) => warnings.push(message)};
+}
 globalThis.fetch = async (_url, options) => {
   frames.push(JSON.parse(options.body));
+  if (queueMode) {
+    fetchStarted();
+    return new Promise(() => {});
+  }
   return {ok: true};
 };
 extension(pi);
 await emit("agent_start", {}, ctx);
+if (queueMode) {
+  await started;
+  const template = frames[0];
+  let sequence = template.sequence;
+  const snapshot = async (size) => {
+    sequence += 1;
+    const overhead = Buffer.byteLength(JSON.stringify({...template, sequence, text: ""}));
+    const text = "x".repeat(size - overhead);
+    await emit("message_update", {message: {content: text}, assistantMessageEvent: {
+      type: "text_delta", delta: text,
+    }}, ctx);
+  };
+  if (queueMode === "count") {
+    for (let index = 0; index < 6000; index += 1) await snapshot(512);
+  } else if (queueMode === "bytes") {
+    for (let index = 0; index < 256; index += 1) await snapshot(1024 * 1024);
+  } else if (queueMode === "frame") {
+    await snapshot(2 * 1024 * 1024);
+  } else {
+    throw new Error("Unknown queue test mode");
+  }
+  const beforeOverflow = warnings.length;
+  await snapshot(queueMode === "frame" ? 2 * 1024 * 1024 + 1 : 512);
+  process.stdout.write(JSON.stringify({beforeOverflow, warnings}));
+} else {
 if (process.env.TEST_EARLY_TOOL === "1") {
   await emit("tool_execution_start", {toolCallId: "early-call", toolName: "bash",
     args: {command: "echo synthetic"}}, ctx);
@@ -69,3 +106,4 @@ await emit("tool_execution_end", {toolCallId: "call-1", toolName: "bash",
 await emit("agent_end", {}, ctx);
 await emit("session_shutdown", {}, ctx);
 process.stdout.write(JSON.stringify(frames));
+}

@@ -1381,16 +1381,17 @@ class Store:
             ]
             return {"entry": entry, "candidates": []}
 
-    def scan_threats(self, limit: int = 200) -> None:
+    def scan_threats(self, limit: int = 200) -> bool:
         with self._temporary_policy_lock:
-            self._scan_threats_locked(limit)
+            return self._scan_threats_locked(limit)
 
-    def _scan_threats_locked(self, limit: int) -> None:
+    def _scan_threats_locked(self, limit: int) -> bool:
+        temporary_backlog = False
         if self._temporary is not None:
             self._sync_temporary_policy()
-            self._temporary.scan_threats(limit)
+            temporary_backlog = self._temporary.scan_threats(limit)
         if not self.audit_trails_enabled:
-            return
+            return temporary_backlog
         with self.connection() as db:
             state = db.execute(
                 "SELECT EXISTS(SELECT 1 FROM events WHERE seq>threat_scan.last_seq),"
@@ -1402,7 +1403,7 @@ class Store:
                 not state[0] and state[1] == BEHAVIOR_SEQUENCE_SCAN_VERSION
                 and state[2] == SECRET_CONTEXT_SCAN_VERSION
             ):
-                return
+                return temporary_backlog
             db.execute("BEGIN IMMEDIATE")
             sequence_version = db.execute(
                 "SELECT value FROM preferences WHERE key='behavior-sequence-scan-version'"
@@ -1549,6 +1550,7 @@ class Store:
                     "WHERE id=1",
                     (rows[-1]["seq"], len(rows), tool_count, evaluated, unavailable),
                 )
+            return temporary_backlog or len(rows) == limit
 
     def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
         reference = event.payload_ref
@@ -4185,10 +4187,11 @@ class TemporaryStore(Store):
                 _temporary_import_context.relationships = []
             self._enforce_limit()
 
-    def scan_threats(self, limit: int = 200) -> None:
+    def scan_threats(self, limit: int = 200) -> bool:
         with self._budget_lock:
-            super().scan_threats(limit)
+            backlog = super().scan_threats(limit)
             self._enforce_limit()
+            return backlog
 
 
 def search_query(query: str) -> tuple[list[str], list[str]]:

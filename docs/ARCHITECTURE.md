@@ -166,8 +166,12 @@ Root enumeration reuses directory-entry type metadata while retaining entry
 limits and symlink checks. Archive eligibility shares one scan-scoped SQLite
 connection rather than reopening the database per file; checkpoint decisions
 remain fresh on every scan, including checkpoints added for unchanged archives.
-Empty discovery scans do not open a checkpoint connection. The polling cadence
-and five-minute startup cutoff are unchanged.
+Empty discovery scans do not open a checkpoint connection. Idle scans run every
+60 seconds, plus scan time. Known Copilot, threat-scan and retention backlogs,
+use the two-second housekeeping cadence. Active Pi live streams use a separate
+two-second timeout check without triggering full source scans; reported events
+arrive independently of saved-session polling. The five-minute startup cutoff
+is unchanged.
 
 Polling runs in a worker thread, serialized with manual rescans. Per-file errors
 do not discard healthy files; health is visibly degraded until repaired.

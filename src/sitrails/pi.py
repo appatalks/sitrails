@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hmac
 import logging
 import os
+import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from typing import Literal
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import JsonValue
 
@@ -20,6 +25,7 @@ from sitrails.capture import (
     string_value,
     timestamp,
 )
+from sitrails.collector import IDLE_POLL_SECONDS
 from sitrails.copilot import MAX_EVENTS, MAX_FILES, log_entries, read_session
 from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status, TrailImport, now
 from sitrails.redaction import sanitize
@@ -28,6 +34,26 @@ from sitrails.storage import Store
 logger = logging.getLogger("sitrails")
 RECENT_SECONDS = 300
 MAX_DISCOVERY_ENTRIES = 10000
+RETRY_INITIAL_SECONDS = 5.0
+RETRY_MAX_SECONDS = 300.0
+MAX_CACHED_EVENTS = 20000
+
+CachedEvent = tuple[UUID, Literal["metadata_only", "oversized"] | None]
+
+
+@dataclass(frozen=True)
+class _ScanRetry:
+    signature: tuple[int, int, int, int] | None
+    delay: float
+    retry_at: float
+
+
+@dataclass(frozen=True)
+class _SnapshotCache:
+    prefix_size: int
+    prefix_mac: bytes
+    policy: tuple[bool, int]
+    events: tuple[CachedEvent, ...]
 
 
 def _text(value: JsonValue) -> JsonValue:
@@ -43,7 +69,9 @@ def _text(value: JsonValue) -> JsonValue:
 
 
 def normalize(path: Path, records: list[dict[str, JsonValue]], capture_content: bool,
-              max_body_bytes: int, *, ephemeral: bool = False) -> tuple[TrailImport, int]:
+              max_body_bytes: int, *, ephemeral: bool = False,
+              _cached: tuple[CachedEvent, ...] = (),
+              _generated: list[CachedEvent] | None = None) -> tuple[TrailImport, int]:
     header = records[0]
     if header.get("type") != "session" or type(header.get("version")) is not int \
             or header["version"] not in {2, 3}:
@@ -73,8 +101,26 @@ def normalize(path: Path, records: list[dict[str, JsonValue]], capture_content: 
             subject=subject, evidence=Evidence(type="reported"), status=status,
             attributes={"agent": "Pi", "timestamp_source": "session_log", **attributes},
         )
-        event, payload = bounded_payload(event, payload, capture_content, max_body_bytes)
-        event = identified(event, payload, key)
+        if len(events) < len(_cached):
+            event_id, capture = _cached[len(events)]
+            if capture is not None:
+                event = event.model_copy(update={
+                    "attributes": {**event.attributes, "capture": capture},
+                })
+                payload = None
+            event = event.model_copy(update={"event_id": event_id})
+        else:
+            event, payload = bounded_payload(event, payload, capture_content, max_body_bytes)
+            event = identified(event, payload, key)
+        if _generated is not None:
+            capture_value = event.attributes.get("capture")
+            if capture_value == "metadata_only":
+                capture = "metadata_only"
+            elif capture_value == "oversized":
+                capture = "oversized"
+            else:
+                capture = None
+            _generated.append((event.event_id, capture))
         events.append((event, payload))
         if len(events) > MAX_EVENTS:
             raise CaptureFormatError("Pi session exceeds the 10000-event limit")
@@ -245,6 +291,23 @@ class PiCollector:
         self._omitted: dict[Path, int] = {}
         self._partials: set[Path] = set()
         self._failures: dict[Path, str] = {}
+        self._retries: dict[Path, _ScanRetry] = {}
+        self._cache_key = secrets.token_bytes(32)
+        self._cache: OrderedDict[Path, _SnapshotCache] = OrderedDict()
+        self._cached_events = 0
+
+    def _forget_cache(self, path: Path) -> None:
+        old = self._cache.pop(path, None)
+        if old is not None:
+            self._cached_events -= len(old.events)
+
+    def _remember_cache(self, path: Path, value: _SnapshotCache) -> None:
+        self._forget_cache(path)
+        while self._cache and self._cached_events + len(value.events) > MAX_CACHED_EVENTS:
+            self._forget_cache(next(iter(self._cache)))
+        if len(value.events) <= MAX_CACHED_EVENTS:
+            self._cache[path] = value
+            self._cached_events += len(value.events)
 
     def import_reported_entry(
         self, path: Path, header: dict[str, JsonValue], entry: dict[str, JsonValue],
@@ -302,7 +365,10 @@ class PiCollector:
             eligible = []
             for path in paths:
                 info = path.stat(follow_symlinks=False)
-                if info.st_mtime >= self.since or path in self._signatures:
+                if (
+                    info.st_mtime >= self.since or path in self._signatures
+                    or path in self._failures
+                ):
                     eligible.append(path)
             self.files = len(eligible)
             for vanished in (set(self._signatures) | set(self._failures)) - set(eligible):
@@ -310,19 +376,45 @@ class PiCollector:
                 self._omitted.pop(vanished, None)
                 self._partials.discard(vanished)
                 self._failures.pop(vanished, None)
+                self._retries.pop(vanished, None)
+                self._forget_cache(vanished)
             for path in eligible:
+                signature = None
+                retry = self._retries.get(path)
                 try:
                     info = path.stat(follow_symlinks=False)
                     signature = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
-                    if self._signatures.get(path) == signature:
+                    if (
+                        self._signatures.get(path) == signature and path not in self._failures
+                    ) or (
+                        retry is not None and retry.signature == signature
+                        and time.monotonic() < retry.retry_at
+                    ):
                         continue
                     raw = read_session(path)
                     after = path.stat(follow_symlinks=False)
                     if signature != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size):
                         raise CaptureFormatError("Pi session changed while reading; retrying")
                     records, partial = log_entries(raw)
+                    cached = self._cache.get(path)
+                    previous: tuple[CachedEvent, ...] = ()
+                    # Positional identities are reusable only for an unchanged complete prefix.
+                    if (
+                        cached is not None
+                        and cached.policy == (self.capture_content, self.max_body_bytes)
+                        and cached.prefix_size <= len(raw)
+                        and hmac.compare_digest(
+                            cached.prefix_mac,
+                            hmac.digest(
+                                self._cache_key, memoryview(raw)[:cached.prefix_size], "sha256",
+                            ),
+                        )
+                    ):
+                        previous = cached.events
+                    generated: list[CachedEvent] = []
                     batch, omitted = normalize(path, records, self.capture_content,
-                                               self.max_body_bytes)
+                                               self.max_body_bytes, _cached=previous,
+                                               _generated=generated)
                     if batch.events:
                         self.imported_events += self.store.import_session(batch)
                         if self.on_session_update is not None:
@@ -334,6 +426,14 @@ class PiCollector:
                     else:
                         self._partials.discard(path)
                     self._failures.pop(path, None)
+                    self._retries.pop(path, None)
+                    complete_size = raw.rfind(b"\n") + 1
+                    self._remember_cache(path, _SnapshotCache(
+                        complete_size,
+                        hmac.digest(self._cache_key, memoryview(raw)[:complete_size], "sha256"),
+                        (self.capture_content, self.max_body_bytes),
+                        tuple(generated),
+                    ))
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     message = str(exc) if isinstance(exc, CaptureFormatError) else (
                         f"Unable to read or persist Pi session ({type(exc).__name__})"
@@ -341,6 +441,14 @@ class PiCollector:
                     if self._failures.get(path) != message:
                         logger.warning("Pi collection: %s", message)
                     self._failures[path] = message
+                    delay = (
+                        min(retry.delay * 2, RETRY_MAX_SECONDS)
+                        if retry is not None and retry.signature == signature
+                        else RETRY_INITIAL_SECONDS
+                    )
+                    self._retries[path] = _ScanRetry(
+                        signature, delay, time.monotonic() + delay,
+                    )
             self.errors = sorted(set(self._failures.values()))[:20]
             self.partial_files = len(self._partials)
             self.omitted_entries = sum(self._omitted.values())
@@ -363,7 +471,7 @@ class PiCollector:
             "files": self.files, "imported_events": self.imported_events,
             "partial_files": self.partial_files, "omitted_entries": self.omitted_entries,
             "errors": [error for error in self.errors], "last_scan": self.last_scan,
-            "poll_seconds": 2,
+            "poll_seconds": IDLE_POLL_SECONDS,
             "recent_seconds": RECENT_SECONDS,
         }).value
         assert isinstance(value, dict)
