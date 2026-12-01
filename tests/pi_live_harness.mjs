@@ -35,7 +35,8 @@ globalThis.fetch = async (_url, options) => {
     fetchStarted();
     return new Promise(() => {});
   }
-  return {ok: true};
+  const status = Number(process.env.TEST_HTTP_STATUS || 200);
+  return {ok: status >= 200 && status < 300, status};
 };
 extension(pi);
 await emit("agent_start", {}, ctx);

@@ -87,6 +87,35 @@ export default function sitrailsPiLive(pi) {
     }
   }
 
+  function failureReason(error, stage) {
+    const code = error?.code || error?.cause?.code;
+    if (stage === "connection") {
+      if (code === "ENOENT") {
+        return "connection file is missing; start Sitrails with Pi capture enabled and check SITRAILS_HOME";
+      }
+      if (code === "EACCES" || code === "EPERM") {
+        return "connection file cannot be read; check its permissions";
+      }
+      return "connection file is invalid or unreadable; check SITRAILS_HOME and restart Sitrails";
+    }
+    if (error?.status === 401) {
+      return "recorder rejected its connection token (HTTP 401); restart Sitrails and Pi";
+    }
+    if (error?.status === 409) {
+      return "recorder is not accepting Pi capture (HTTP 409); check that Pi capture is enabled and Sitrails is ready";
+    }
+    if (Number.isInteger(error?.status)) {
+      return `recorder rejected an event (HTTP ${error.status})`;
+    }
+    if (error?.name === "TimeoutError" || code === "ETIMEDOUT") {
+      return "recorder request timed out; check that Sitrails is ready";
+    }
+    if (["ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH"].includes(code)) {
+      return "recorder loopback endpoint is unreachable; check that Sitrails is running";
+    }
+    return "recorder request failed; check that Sitrails is running and ready";
+  }
+
   async function connection() {
     const home = process.env.SITRAILS_HOME || join(homedir(), ".sitrails");
     const handle = await open(join(home, "pi-live.json"),
@@ -117,12 +146,14 @@ export default function sitrailsPiLive(pi) {
       while (queue.length) {
         const item = queue.shift();
         queueBytes -= item.bytes;
+        let stage = "connection";
         try {
           const config = await connection();
           captureReasoning = config.capture_content === true && config.capture_pi_reasoning === true;
           const frame = JSON.parse(item.body);
           if (!captureReasoning) delete frame.thinking;
           if (config.capture_content !== true) frame.text = "";
+          stage = "delivery";
           const response = await fetch(`http://127.0.0.1:${config.port}/api/pi/live`, {
             method: "POST",
             headers: {"content-type": "application/json", "x-sitrails-pi-token": config.token},
@@ -130,10 +161,14 @@ export default function sitrailsPiLive(pi) {
             signal: AbortSignal.timeout(2000),
             redirect: "error",
           });
-          if (!response.ok) throw new Error("Sitrails rejected a live event");
+          if (!response.ok) {
+            const error = new Error("Sitrails rejected a live event");
+            error.status = response.status;
+            throw error;
+          }
           warned = false;
-        } catch {
-          warn(ctx, "Sitrails Pi live capture is unavailable; live events may be missing.");
+        } catch (error) {
+          warn(ctx, `Sitrails Pi live capture is unavailable: ${failureReason(error, stage)}; live events may be missing.`);
         }
       }
     } finally {
@@ -207,9 +242,9 @@ export default function sitrailsPiLive(pi) {
     try {
       const config = await connection();
       captureReasoning = config.capture_content === true && config.capture_pi_reasoning === true;
-    } catch {
+    } catch (error) {
       captureReasoning = false;
-      warn(ctx, "Sitrails Pi live capture is unavailable; live events may be missing.");
+      warn(ctx, `Sitrails Pi live capture is unavailable: ${failureReason(error, "connection")}; live events may be missing.`);
     }
     current = {id: randomUUID(), text: "", thinking: "", entryId: null, run,
       startedAt: new Date().toISOString()};

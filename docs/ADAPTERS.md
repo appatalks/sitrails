@@ -71,6 +71,9 @@ recorder reports observed sequence gaps and missing heartbeats. Live and saved
 tool reports can represent the same activity; their counts do not prove
 distinct executions. The extension registers tool-event handlers once per
 load; completing more messages does not multiply live tool reports.
+Live-capture warnings distinguish a missing or unreadable connection file from
+an unreachable endpoint or an HTTP rejection, without including the connection
+token.
 In-memory sessions are supported by the extension even
 though they have no discoverable session file.
 
