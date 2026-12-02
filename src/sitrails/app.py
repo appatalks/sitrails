@@ -30,12 +30,19 @@ from sitrails.collector import IDLE_POLL_SECONDS, AutomaticCopilotCollector, Cop
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
 from sitrails.lmstudio import LMStudioCollector
+from sitrails.model_inspection import (
+    InspectionBusy,
+    InspectionError,
+    InspectionUnavailable,
+    ModelInspections,
+)
 from sitrails.models import (
     AlertPatternPreview,
     AlertQuery,
     AlertReview,
     AlertRuleBundle,
     EventQuery,
+    ModelInspectionRequest,
     MonitoringQuery,
     MonitoringUrlQuery,
     PricingOverrides,
@@ -235,6 +242,11 @@ def create_app(
         if preferences.lmstudio_enabled
         else None
     )
+    inspections = ModelInspections(
+        store,
+        capture_content=lambda: preferences.capture_content,
+        max_body_bytes=settings.max_body_bytes,
+    )
     otel = (
         CopilotOTelCollector(
             store,
@@ -395,6 +407,7 @@ def create_app(
             wake.set()
             live_wake.set()
             try:
+                await inspections.close()
                 if watcher is not None:
                     await watcher
                 if live_watcher is not None:
@@ -446,6 +459,7 @@ def create_app(
     app.state.lmstudio = lmstudio
     app.state.vscode_usage = vscode_usage
     app.state.s3_forwarder = s3
+    app.state.model_inspections = inspections
 
     app.add_middleware(LocalBoundary, port=settings.port, startup=startup)
 
@@ -1227,6 +1241,30 @@ def create_app(
             },
         )
 
+    @app.get("/api/model-inspections")
+    async def model_inspection_status() -> dict[str, JsonValue]:
+        return inspections.status()
+
+    @app.post("/api/model-inspections", status_code=202)
+    async def start_model_inspection(request: ModelInspectionRequest) -> dict[str, JsonValue]:
+        try:
+            return await inspections.start(request.path, request.link_trail_id, request.parallelism)
+        except InspectionError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except InspectionBusy as exc:
+            raise HTTPException(409, str(exc)) from None
+        except InspectionUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+
+    @app.post("/api/model-inspections/cancel")
+    async def cancel_model_inspection() -> dict[str, JsonValue]:
+        try:
+            return await inspections.cancel()
+        except LookupError as exc:
+            raise HTTPException(409, str(exc)) from None
+
     @app.get("/api/trails/facets")
     async def trail_facets() -> dict[str, JsonValue]:
         return await anyio.to_thread.run_sync(store.facets)
@@ -1494,6 +1532,7 @@ def create_app(
             "alert-rules.js",
             "app.js",
             "style.css",
+            "model-inspection.js",
             "monitoring.js",
             "workspace.js",
             "startup-settings.js",

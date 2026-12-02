@@ -210,13 +210,16 @@ def test_latest_release_requires_stable_semver_tag():
 
 @pytest.mark.parametrize("s3_enabled", [False, True])
 @pytest.mark.parametrize("tray_enabled", [False, True])
-def test_install_release_uses_uv_tool(monkeypatch, s3_enabled, tray_enabled):
+@pytest.mark.parametrize("radar_enabled", [False, True])
+def test_install_release_uses_uv_tool(monkeypatch, s3_enabled, tray_enabled, radar_enabled):
     commands = []
     installed = set()
     if s3_enabled:
         installed.update({"boto3", "keyring"})
     if tray_enabled:
         installed.update({"pystray", "PIL"})
+    if radar_enabled:
+        installed.add("gguf_radar")
     monkeypatch.setattr(
         "sitrails.updater.find_spec", lambda name: object() if name in installed else None,
     )
@@ -239,6 +242,7 @@ def test_install_release_uses_uv_tool(monkeypatch, s3_enabled, tray_enabled):
                 "--force",
                 *(["--extra", "s3"] if s3_enabled else []),
                 *(["--extra", "tray"] if tray_enabled else []),
+                *(["--extra", "radar"] if radar_enabled else []),
                 "https://github.com/appatalks/sitrails/archive/refs/tags/v0.2.0.tar.gz",
             ],
             False,

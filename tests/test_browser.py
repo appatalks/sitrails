@@ -1495,3 +1495,220 @@ def test_named_trail_filters_sorting_and_reset(settings, request):
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             finally:
                 browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_model_inspection_dialog_scans_and_opens_trail(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    pytest.importorskip("gguf_radar", reason="Install the sitrails[radar] extra")
+    from gguf_radar.cdr import build_benign_zip_overlay, build_test_gguf
+    from playwright.sync_api import expect, sync_playwright
+
+    model = build_test_gguf(tmp_path / "Overlay Fixture.gguf",
+                            trailing_overlay_bytes=build_benign_zip_overlay())
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base)
+                if width <= 760:
+                    page.locator("#section-select").select_option("gguf-radar")
+                else:
+                    page.locator("#nav-gguf-radar").click()
+                scanner = page.locator("#gguf-radar-section")
+                expect(scanner).to_be_visible()
+                expect(scanner.get_by_role("link", name="Root0ne/gguf-radar")).to_have_attribute(
+                    "href", "https://github.com/Root0ne/gguf-radar")
+                expect(page.locator("#model-inspection-availability")).to_contain_text("GGUF Radar")
+                expect(page.locator("#model-inspection-link")).to_be_disabled()
+                page.locator("#model-inspection-path").fill("relative.gguf")
+                page.locator("#model-inspection-start").click()
+                expect(page.locator("#model-inspection-error")).to_contain_text("absolute path")
+                page.locator("#model-inspection-path").fill(str(model.resolve()))
+                page.locator("#model-inspection-start").click()
+                result = page.locator("#model-inspection-result")
+                expect(result.locator(".model-verdict")).to_have_text("MALICIOUS", timeout=60000)
+                expect(result).to_contain_text("not a safety guarantee")
+                result.get_by_role("button", name="Review evidence").click()
+                evidence = page.locator("#model-inspection-evidence")
+                expect(evidence).to_contain_text("ZIP", timeout=10000)
+                assert page.evaluate(
+                    "(() => { const d = document.getElementById('gguf-radar-section');"
+                    " return d.scrollWidth <= d.clientWidth + 1; })()"
+                )
+                trail_id = httpx.get(base + "/api/model-inspections").json()["job"]["trail_id"]
+                page.locator("#model-inspection-open").click()
+                expect(scanner).to_be_hidden()
+                expect(page.locator("#detail-id")).to_have_text(trail_id)
+                expect(page.locator("#detail-title")).to_have_text(
+                    "Model inspection: Overlay Fixture.gguf")
+                expect(page.locator(".trail-icon.inspection")).to_have_count(1)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_model_inspection_folder_progress_and_results(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    pytest.importorskip("gguf_radar", reason="Install the sitrails[radar] extra")
+    from gguf_radar.cdr import build_benign_zip_overlay, build_test_gguf
+    from playwright.sync_api import expect, sync_playwright
+
+    folder = tmp_path / "models"
+    nested = folder / "nested"
+    nested.mkdir(parents=True)
+    build_test_gguf(folder / "first.gguf", trailing_overlay_bytes=build_benign_zip_overlay())
+    build_test_gguf(nested / "second.gguf")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base)
+                if width <= 760:
+                    page.locator("#section-select").select_option("gguf-radar")
+                else:
+                    page.locator("#nav-gguf-radar").click()
+                page.locator("#model-inspection-path").fill(str(folder.resolve()))
+                page.locator("#model-inspection-parallelism").fill("2")
+                page.locator("#model-inspection-start").click()
+                result = page.locator("#model-inspection-result")
+                expect(result).to_contain_text("2 of 2 models", timeout=60000)
+                expect(result.locator("progress")).to_have_attribute("value", "2")
+                expect(result.locator(".model-inspection-result-link")).to_have_count(2)
+                result.get_by_role("button", name="Review evidence").click()
+                expect(page.locator("#model-inspection-evidence")).to_contain_text("ZIP")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                result.locator(".model-inspection-result-link").first.click()
+                expect(page.locator("#gguf-radar-section")).to_be_hidden()
+                expect(page.locator("#detail-title")).to_contain_text("Model inspection:")
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("mode", ["redacted", "unredacted", "metadata"])
+@pytest.mark.parametrize("width", [1540, 390])
+def test_model_inspection_evidence_uses_recorded_payload(
+    settings, request, tmp_path, width, mode,
+):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+    from test_model_inspection import (
+        SYNTHETIC_TOKEN,
+        fake_runner,
+        finding,
+        radar_report,
+        use_runner,
+    )
+
+    model = tmp_path / "synthetic.gguf"
+    model.write_bytes(b"GGUF")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        use_runner(app, fake_runner(lambda path: radar_report(path, "SUSPICIOUS", [{
+            **finding(f"Authorization: token {SYNTHETIC_TOKEN}"),
+            "category": "conditional_logic_bomb",
+            "trigger_literals": ["synthetic-trigger"],
+            "absent_literals": ["synthetic-exclusion"],
+            "branch_text": f"Synthetic branch output: {SYNTHETIC_TOKEN}",
+        }, {
+            **finding(""),
+            "category": "conditional_logic_bomb",
+            "trigger_literals": [],
+            "absent_literals": [],
+            "branch_text": "",
+        }])))
+        if mode != "redacted":
+            preferences = httpx.get(base + "/api/settings").json()["preferences"]
+            if mode == "metadata":
+                preferences["capture_content"] = False
+            else:
+                preferences["redaction_enabled"] = False
+            assert httpx.put(base + "/api/settings", json=preferences).status_code == 200
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                errors = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                page.goto(base + "/#gguf-radar")
+                page.locator("#model-inspection-path").fill(str(model))
+                page.locator("#model-inspection-start").click()
+                result = page.locator("#model-inspection-result")
+                expect(result.locator(".model-verdict")).to_have_text("SUSPICIOUS")
+                result.get_by_role("button", name="Review evidence").click()
+                evidence = page.locator("#model-inspection-evidence")
+                if mode == "metadata":
+                    expect(evidence).to_contain_text("metadata-only recording")
+                    expect(evidence).not_to_contain_text("Synthetic finding")
+                    expect(evidence).not_to_contain_text("synthetic-trigger")
+                elif mode == "unredacted":
+                    expect(evidence).to_contain_text("unredacted sensitive text")
+                    expect(evidence).to_contain_text(SYNTHETIC_TOKEN)
+                else:
+                    expect(evidence).to_contain_text("Synthetic finding")
+                    expect(evidence).not_to_contain_text(SYNTHETIC_TOKEN)
+                    expect(evidence).to_contain_text("[REDACTED]")
+                if mode != "metadata":
+                    for text in ("Candidate trigger literals", "synthetic-trigger",
+                                 "Required absent", "synthetic-exclusion",
+                                 "Potential branch output", "Synthetic branch output"):
+                        expect(evidence).to_contain_text(text)
+                    expect(evidence.locator(".model-inspection-finding").nth(1)).to_contain_text(
+                        "Not reported"
+                    )
+                page.locator("#model-inspection-open").click()
+                page.locator(".event-button").first.click()
+                inspector = page.locator("#inspector-content")
+                expect(inspector).to_contain_text("Evidence summary")
+                if mode == "metadata":
+                    expect(inspector).to_contain_text("metadata-only recording")
+                elif mode == "unredacted":
+                    expect(inspector).to_contain_text("unredacted sensitive text")
+                    expect(inspector).to_contain_text(SYNTHETIC_TOKEN)
+                else:
+                    expect(inspector).to_contain_text("Synthetic finding")
+                    expect(inspector).not_to_contain_text(SYNTHETIC_TOKEN)
+                if mode != "metadata":
+                    for text in ("Candidate trigger literals", "synthetic-trigger",
+                                 "Required absent", "synthetic-exclusion",
+                                 "Potential branch output", "Synthetic branch output"):
+                        expect(inspector.locator(".model-inspection-evidence-summary")).to_contain_text(
+                            text,
+                        )
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert errors == []
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
+def test_model_inspection_continues_when_switching_sections(settings, request, tmp_path, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+    from test_model_inspection import fake_runner, radar_report, use_runner
+
+    model = tmp_path / "synthetic.gguf"
+    model.write_bytes(b"GGUF")
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        use_runner(app, fake_runner(lambda path: radar_report(path), delay=2))
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                page.goto(base + "/#gguf-radar")
+                page.locator("#model-inspection-path").fill(str(model))
+                page.locator("#model-inspection-start").click()
+                expect(page.locator("#model-inspection-result")).to_contain_text("SCANNING")
+                page.locator("#section-select").select_option("trails")
+                expect(page.locator("#gguf-radar-section")).to_be_hidden()
+                page.locator("#section-select").select_option("gguf-radar")
+                expect(page.locator("#model-inspection-result")).to_contain_text(
+                    "CLEAN", timeout=10000)
+            finally:
+                browser.close()

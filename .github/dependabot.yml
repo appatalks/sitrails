@@ -1,0 +1,10 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: gguf-radar
+    commit-message:
+      prefix: deps

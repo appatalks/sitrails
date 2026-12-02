@@ -15,6 +15,7 @@ advanced configuration and source-specific details.
 - [Assisted VS Code setup](#set-up-with-your-vs-code-assistant)
 - [Optional model proxy](#optional-model-proxy)
 - [Optional S3 forwarding](#optional-s3-forwarding)
+- [Optional model file inspection](#optional-model-file-inspection)
 - [Trails and inspection](#trails-and-inspection)
 - [Focused navigation](#focused-navigation-no-growing-page)
 - [Time windows](#time-windows)
@@ -129,6 +130,80 @@ AWS exception text or captured content. Local recording health is separate from
 forwarding health. Shutdown finishes the current upload, leaving the rest on disk.
 Local purge resets forwarding checkpoints but **does not delete S3 objects**.
 Removing local evidence also removes any not-yet-forwarded backlog.
+
+## Optional model file inspection
+
+Sitrails can scan a local `.gguf` model file with
+[GGUF Radar](https://github.com/Root0ne/gguf-radar), a static analyzer for hidden
+payloads after the final tensor, data hidden in quantized blocks, and
+conditional or risky chat-template logic. Install the optional extra:
+
+```sh
+uv sync --extra radar
+```
+
+For a package installation, add `radar` to the extras you install, for example
+`uv tool install --force 'sitrails[tray,s3,radar] @ https://github.com/appatalks/sitrails/archive/refs/heads/main.tar.gz'`.
+
+Open **GGUF Radar** in the main navigation, enter the absolute path to a `.gguf`
+file or a folder, and click **Inspect**. The page credits
+[Root0ne/gguf-radar](https://github.com/Root0ne/gguf-radar), the MIT-licensed
+upstream project. Folder scans discover
+`.gguf` files recursively, skip symbolic links inside the folder, and fail
+without scanning if discovery cannot be completed or finds more than 10,000
+models. A maximum of 100,000 directories can be traversed. The page shows the
+number discovered, completed, failed and cancelled, and elapsed time for active
+models. The progress bar counts completed models; Radar does not report
+individual file progress or a reliable time remaining. The most recent 100
+results appear on the page; all recorded results are available as Trails.
+Choose 1–64 simultaneous scans (default 4); higher parallelism can consume
+substantial CPU, memory, and disk bandwidth.
+
+For SUSPICIOUS or MALICIOUS results, **Review evidence** shows the recorded
+structural anomalies, overlay information and template findings when available.
+For conditional logic findings it also shows Radar's candidate trigger literals,
+required-absent literals, and reported branch text. These are bounded excerpts,
+not the complete condition or proof of a payload or execution.
+The same summary is available in the Trail inspector for historical inspections.
+Metadata-only mode or the payload size limit can prevent detailed evidence from
+being retained; the UI reports that explicitly.
+
+Optionally tick **Link to the selected
+Trail** to record a user-asserted `references` relationship from the inspection
+to that Trail's latest evidence for each scanned file. A link does not prove the
+file served that Trail.
+
+Each scan runs GGUF Radar `scan --json - --no-token` as a separate process
+with a fixed argument list, no shell, a timeout, bounded output, and a
+sanitized environment (Hugging Face tokens removed, hub access offline). One
+file or folder job can run at a time; **Cancel scan** or recorder shutdown stops
+active scans and leaves queued models unscanned. Relative paths and non-`.gguf`
+files are rejected; Hugging Face downloads are not supported. GGUF Radar reads
+the whole file, so large models can take minutes.
+
+Each completed, failed, or cancelled scan is recorded as an
+`inspection.model_file` event (source `gguf_radar`, lane *Recording / other*)
+in one Trail per resolved file path, named *Model inspection: FILE*. Rescans
+add new events and never rewrite earlier results. The event records the
+Radar version, verdict, exit code, a finding summary, file size, and whether
+the file's size or modification time changed during the scan. The payload
+holds the validated, bounded Radar report and a coverage statement. Evidence
+type is *interpreted*: findings are heuristics, not proof of malicious intent,
+and a CLEAN verdict is not a safety guarantee. Model behavior, template
+execution with real conversations, and unused-token vocabulary rows are not
+checked.
+
+Each Sitrails release supports exactly one GGUF Radar version (pinned by the
+`radar` extra). If a different version is installed, scanning is disabled
+until the supported version is reinstalled. `sitrails update` keeps the extra
+when GGUF Radar is installed. Upstream Radar releases arrive through reviewed
+dependency-update pull requests that must pass the compatibility tests.
+
+API: `GET /api/model-inspections` returns availability, coverage, and the
+current job; `POST /api/model-inspections` with `{"path": "...",
+"link_trail_id": "...", "parallelism": 4}` starts a scan (`202`; `400` invalid path, `404`
+unknown Trail, `409` busy, `503` unavailable);
+`POST /api/model-inspections/cancel` stops the running scan.
 
 ## Quick start: passive Copilot capture
 

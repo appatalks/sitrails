@@ -40,7 +40,7 @@ uv build
 ```
 
 On Windows, the same `uv` commands use the repository's `.venv\Scripts`
-environment. Use `uv sync --locked --all-extras` to exercise native tray and S3
+environment. Use `uv sync --locked --all-extras` to exercise native tray, S3 and GGUF Radar
 tests. Windows installer tests use temporary profiles and stub commands; they
 never install or start the user's recorder. Native launcher tests use Windows
 Script Host to verify harmless argument roundtrips. Symlink tests require
@@ -57,6 +57,14 @@ uv run pytest tests/test_browser.py --browser-tests
 The browser test starts its own ephemeral loopback servers and temporary data
 directory; it does not write the user's recorder data. CLI `doctor` checks the
 configured upstream without submitting a model prompt.
+
+GGUF Radar is an exact-pinned optional dependency (`radar` extra). Real-scanner
+tests build harmless synthetic GGUF files with Radar's own fixture builder and
+skip when the extra is absent. Dependabot opens a weekly pull request for new
+`gguf-radar` releases; never auto-merge it. To accept an upgrade, update
+`SUPPORTED_RADAR_VERSION` in `model_inspection.py` together with the pin and
+lockfile, review upstream changes to the JSON report, exit codes and CLI
+flags, and run the full suite including browser tests.
 
 Migrations are ordered SQL scripts embedded in the wheel. Increase schema
 versions monotonically and test both fresh initialization and upgrades.

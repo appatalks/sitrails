@@ -112,6 +112,12 @@ class TrailImport:
     truncated: bool = False
 
 
+class ModelInspectionRequest(StrictModel):
+    path: str = Field(min_length=1, max_length=4096)
+    link_trail_id: UUID | None = None
+    parallelism: int = Field(default=4, ge=1, le=64, strict=True)
+
+
 class TrailQuery(StrictModel):
     sort: Literal["recent", "started", "name", "events", "duration"] = "recent"
     order: Literal["asc", "desc"] = "desc"

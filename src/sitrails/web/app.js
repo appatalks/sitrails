@@ -3,8 +3,9 @@ import {createAgentGlass} from "./agent-glass.js";
 import {initializeWorkspace} from "./workspace.js";
 import {createAlerts} from "./alerts.js";
 import {createStartupSettings} from "./startup-settings.js";
+import {createModelInspection, renderModelEvidence} from "./model-inspection.js";
 const $ = (id) => document.getElementById(id);
-const SOURCE_NAMES = {pi_session: "Pi", pi_live: "Pi live", copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", openai_proxy: "Model proxy", recorder: "Recorder"};
+const SOURCE_NAMES = {pi_session: "Pi", pi_live: "Pi live", copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", gguf_radar: "GGUF Radar", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
 const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown", "usage.session"]);
 const state = {
@@ -51,6 +52,7 @@ function trailIcon(trail) {
     issues: ["Capture issue", "M12 3 2 21h20L12 3ZM12 9v5M12 17v1"],
     copilot: ["Copilot activity", "M5 8h14v12H5ZM12 4v4M10 4h4M8 12v2M16 12v2M9 17h6M2 11v6M22 11v6"],
     eva: ["EVA activity", "M12 4v16M12 5C6 0 2 7 5 10c-5 3-1 10 4 9l3 1M12 5c6-5 10 2 7 5 5 3 1 10-4 9l-3 1M5 10l4 2M19 10l-4 2"],
+    inspection: ["Model file inspection", "M12 3a9 9 0 1 0 9 9M12 7a5 5 0 1 0 5 5M12 12l6-6"],
     lmstudio: ["LM Studio activity", "M6 6h12v12H6ZM9 9h6v6H9ZM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"],
     proxy: ["Proxied model call", "M3 7h18l-4-4M21 17H3l4 4M21 7l-4 4M3 17l4-4"],
     tool: ["Tool activity", "M14 6a5 5 0 0 0-6 6l-5 5a3 3 0 0 0 4 4l5-5a5 5 0 0 0 6-6l-4 4-4-4 4-4Z"],
@@ -58,7 +60,7 @@ function trailIcon(trail) {
   };
   const kind = ["memory", "issues"].includes(trail.trail_type) ? trail.trail_type :
     sources.some((source) => ["copilot_session", "copilot_otel"].includes(source)) ? "copilot" :
-    sources.includes("eva_sqlite") ? "eva" : sources.includes("lmstudio_diagnostics") ? "lmstudio" :
+    sources.includes("eva_sqlite") ? "eva" : sources.includes("gguf_radar") ? "inspection" : sources.includes("lmstudio_diagnostics") ? "lmstudio" :
     sources.includes("openai_proxy") ? "proxy" : trail.tool_count > 0 ? "tool" : "activity";
   const [label, path] = icons[kind];
   const tile = node("span", undefined, `trail-icon ${kind}`);
@@ -153,6 +155,11 @@ $("startup-form").addEventListener("invalid", (event) => {
   selectSettingsTab(panel.id.replace("settings-panel-", ""));
 }, true);
 const startupSettings = createStartupSettings({api, node, showSettingsTab: selectSettingsTab});
+const modelInspection = createModelInspection({api, node, selectedTrail: () => state.trail, async openTrail(id) {
+  await switchSection("trails");
+  await refreshTrails();
+  await selectTrail(id);
+}, onRecorded() {refreshTrails().catch((e) => error(e.message));}});
 const alerts = createAlerts({api, node, windowParams, formatTimestamp: stamp, async openEvidence(alert) {
   await switchSection("trails");
   await selectTrail(alert.trail_id);
@@ -169,19 +176,22 @@ async function switchSection(section) {
   state.section = section; document.body.dataset.section = section;
   if (location.hash !== `#${section}`) location.hash = section;
   $("section-select").value = section;
-  for (const name of ["trails", "monitoring", "agent-glass", "alerts", "settings"]) $(`nav-${name}`).classList.toggle("active", section === name);
+  for (const name of ["trails", "gguf-radar", "monitoring", "agent-glass", "alerts", "settings"]) $(`nav-${name}`).classList.toggle("active", section === name);
+  $("gguf-radar-section").hidden = section !== "gguf-radar";
   $("monitoring-section").hidden = section !== "monitoring";
   $("agent-glass-section").hidden = section !== "agent-glass";
   $("alerts-section").hidden = section !== "alerts";
   $("settings-section").hidden = true;
   if (section === "agent-glass") agentGlass.start(); else agentGlass.stop();
+  if (section !== "gguf-radar") modelInspection.stop();
   if (section === "monitoring") await monitoring.refresh(); else if (section === "trails") await refreshTrails();
+  else if (section === "gguf-radar") await modelInspection.open();
   else if (section === "alerts") await alerts.refresh();
   else if (section === "settings") await showSettings();
 }
 window.addEventListener("hashchange", () => {
   const section = location.hash.slice(1) || "trails";
-  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) switchSection(section).catch(windowError);
+  if (["trails", "gguf-radar", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) switchSection(section).catch(windowError);
 });
 async function refreshStatus() {
   const status = await api("/api/status");
@@ -323,7 +333,7 @@ async function refreshTrails() {
     const source = (trail.source_types || "").split(",").map((kind) => SOURCE_NAMES[kind] || kind).join(" + ");
     const meta = node("div", undefined, "trail-meta"); meta.append(node("span", stamp(trail.last_activity)), node("span", `${trail.event_count} records`));
     const retention = trail.retention === "mixed" ? "Saved + temporary" : trail.retention === "temporary" ? "Temporary" : "Saved";
-    card.append(top, node("div", `${source} · ${trail.trail_type} · ${retention}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
+    card.append(top, node("div", `${source} · ${trail.trail_type} · ${retention}`, "trail-source"), node("div", `${trail.agent} · ${trail.model} · ${(trail.source_types || "").split(",").includes("gguf_radar") ? "Local file inspection" : trail.capture_mode === "session" ? "Session-reported" : "Proxy-observed"}`, "trail-agent"), meta);
     card.addEventListener("click", () => selectTrail(trail.trail_id).catch((e) => error(e.message)));
     list.append(card);
   }
@@ -356,7 +366,7 @@ function renderTrail() {
   $("export").setAttribute("download", `sitrails-${trail.trail_id}.json`);
   const origin = $("name-origin"); origin.replaceChildren();
   if (trail.title_event_id) {
-    const button = node("button", trail.title_kind === "memory" ? "Name from recorded memory" : "Name from the first recorded input");
+    const button = node("button", trail.title_kind === "memory" ? "Name from recorded memory" : trail.title_kind === "inspection" ? "Name from the inspected file" : "Name from the first recorded input");
     button.addEventListener("click", () => openEvent(trail.title_event_id).catch((e) => error(e.message))); origin.append(button);
   }
   origin.append(node("span", ` · ${trail.model}`));
@@ -497,8 +507,15 @@ async function inspect(event) {
     payloadHeading.textContent = evidence.redaction_enabled === false ? "Unredacted local payload" : "Sanitized payload";
     if (evidence.recovered) panel.insertBefore(node("p", "Payload recovered from source evidence; original metadata is preserved.", "notice"), body);
     if (evidence.redactions && Object.keys(evidence.redactions).length) panel.insertBefore(node("div", `${evidence.redaction_enabled === false ? "Detected; local content retained unredacted" : "Filtered before storage"}: ${Object.entries(evidence.redactions).map(([key, value]) => `${key}: ${value}`).join(" · ")}`, "redacted"), body);
+    const payload = evidence.payload_ref ? await api(`/api/objects/${evidence.payload_ref}`) : null;
+    if (generation !== state.inspectGeneration) return;
     if (!evidence.payload_ref) body.textContent = `No body stored (${event.attributes.capture || "not supplied by source"}).`;
-    else {const payload = await api(`/api/objects/${evidence.payload_ref}`); if (generation === state.inspectGeneration) body.textContent = JSON.stringify(payload, null, 2);}
+    else body.textContent = JSON.stringify(payload, null, 2);
+    if (event.kind === "inspection.model_file" && ["SUSPICIOUS", "MALICIOUS"].includes(event.attributes?.verdict)) {
+      const summary = node("section", undefined, "model-inspection-evidence-summary");
+      renderModelEvidence(summary, event, evidence, payload, node);
+      panel.insertBefore(summary, payloadHeading);
+    }
   } catch (e) {if (generation === state.inspectGeneration) body.textContent = `Evidence unavailable: ${e.message}`;}
 }
 function scheduleRefresh() {
@@ -657,6 +674,7 @@ bind("settings-check-updates", async () => {
 });
 bind("nav-trails", () => switchSection("trails")); bind("nav-monitoring", () => switchSection("monitoring"));
 bind("nav-agent-glass", () => switchSection("agent-glass"));
+bind("nav-gguf-radar", () => switchSection("gguf-radar"));
 bind("nav-alerts", () => switchSection("alerts"));
 $("section-select").addEventListener("change", () => switchSection($("section-select").value).catch((failure) => error(failure.message)));
 $("setting-theme").addEventListener("change", () => applyTheme($("setting-theme").value));
@@ -716,7 +734,7 @@ try {
   initializeWorkspace({onError: error});
   $("nav-settings").disabled = false;
   $("nav-monitoring").disabled = false; $("nav-agent-glass").disabled = false; $("section-select").disabled = false;
-  $("nav-alerts").disabled = false;
+  $("nav-alerts").disabled = false; $("nav-gguf-radar").disabled = false;
   const section = location.hash.slice(1);
-  if (["trails", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) await switchSection(section);
+  if (["trails", "gguf-radar", "monitoring", "agent-glass", "alerts", "settings"].includes(section) && section !== state.section) await switchSection(section);
 } catch (e) {error(e.message);}

@@ -3394,6 +3394,18 @@ class Store:
             row = db.execute(SUMMARY + " WHERE t.trail_id=?", (str(trail_id),)).fetchone()
             return self._label_trail_retention(db, [row])[0] if row else None
 
+    def latest_recording_event(self, trail_id: UUID) -> UUID | None:
+        """Latest event in the store that receives new captures, so new edges can reference it."""
+        if not self.audit_trails_enabled:
+            with self._temporary_policy_lock:
+                return self._temporary_for_capture().latest_recording_event(trail_id)
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT event_id FROM events WHERE trail_id=? ORDER BY seq DESC LIMIT 1",
+                (str(trail_id),),
+            ).fetchone()
+        return UUID(row[0]) if row else None
+
     def recording_trail(self, trail_id: UUID) -> dict[str, JsonValue] | None:
         if not self.audit_trails_enabled:
             with self._temporary_policy_lock:
@@ -4295,6 +4307,9 @@ def text_content(value: JsonValue) -> str | None:
 
 
 def input_title(event: Event, payload: JsonValue) -> tuple[str, str] | None:
+    if event.kind == "inspection.model_file" and isinstance(event.attributes.get("model"), str):
+        title = first_line("Model inspection: " + str(event.attributes["model"]))
+        return (title, "inspection") if title else None
     if not isinstance(payload, dict):
         return None
     content: str | None = None

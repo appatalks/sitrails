@@ -18,6 +18,15 @@ the SDK chain. Credential changes require a recorder restart. Local
 purge never deletes remote objects; bucket access, retention, and deletion are
 your responsibility. See [S3 forwarding](TECHNICAL_GUIDE.md#optional-s3-forwarding).
 
+Optional model file inspection reads a local `.gguf` file you select, or
+recursively discovers and reads `.gguf` files in a folder you select, when
+you start a scan. Symbolic links inside selected folders are skipped. It runs
+the separately installed GGUF Radar extra
+offline, without Hugging Face credentials, and records its report (including
+template snippets and the file path) through the same redaction, retention,
+metadata-only and forwarding policies as other evidence. Template snippets can
+contain sensitive text embedded in the model file.
+
 Persisted by default: sanitized model input/output, tool definitions and declared
 tool calls, model identity, timing, HTTP status, supplied usage, evidence links.
 Not collected: filesystem, shell, MCP execution, hidden internal reasoning,

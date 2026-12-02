@@ -84,6 +84,10 @@ Local redaction can be disabled explicitly in Settings for investigation; local
 records and exports can then contain plaintext credentials. S3 forwarding still
 sanitizes its own copy. See the [privacy disclosure](docs/PRIVACY.md).
 
+Optionally, install the `radar` extra to scan local `.gguf` model files with
+[GGUF Radar](https://github.com/Root0ne/gguf-radar) and keep each result as a
+Trail. See [model file inspection](docs/TECHNICAL_GUIDE.md#optional-model-file-inspection).
+
 ## Documentation
 
 [Setup](docs/SETUP.md) · [Benefits and gaps](docs/BENEFITS_AND_GAPS.md) · [VS Code setup](docs/VSCODE_SETUP.md) · [Technical reference](docs/TECHNICAL_GUIDE.md) · [Whitepaper](docs/Sitrails-Whitepaper.pdf) · [Alert rules](docs/ALERT_RULES.md) · [Privacy](docs/PRIVACY.md) · [All docs](docs/README.md)

@@ -44,6 +44,9 @@ not just its suffix.
 - `pi_stream`: authenticated Pi live-event receiver and bounded preview handling.
 - `eva`: query-only ordinary SQLite evidence and explicit cross-Trail memory origins.
 - `lmstudio`: bounded model diagnostic subscription and uncaptured endpoint discovery.
+- `model_inspection`: optional, user-started GGUF Radar subprocess scans of a
+  local `.gguf` file or recursively discovered folder contents, report contract
+  validation, and per-file inspection evidence.
 - `monitoring`: metadata-only usage aggregation, identity deduplication, dated pricing,
   scoped overrides, trend buckets, and coverage disclosure.
 - `proxy`: bounded HTTP transport and recording lifecycle.

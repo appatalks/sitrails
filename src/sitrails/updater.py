@@ -68,6 +68,8 @@ def install_release(release: Release) -> None:
         command.extend(["--extra", "s3"])
     if find_spec("pystray") is not None or find_spec("PIL") is not None:
         command.extend(["--extra", "tray"])
+    if find_spec("gguf_radar") is not None:
+        command.extend(["--extra", "radar"])
     command.append(SOURCE_URL.format(tag=release.tag))
     result = subprocess.run(command, check=False)
     if result.returncode != 0:
