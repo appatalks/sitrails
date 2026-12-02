@@ -174,7 +174,7 @@ to that Trail's latest evidence for each scanned file. A link does not prove the
 file served that Trail.
 
 Each scan runs GGUF Radar `scan --json - --no-token` as a separate process
-with a fixed argument list, no shell, a timeout, bounded output, and a
+with a fixed argument list, no shell, a two-hour per-file timeout, bounded output, and a
 sanitized environment (Hugging Face tokens removed, hub access offline). One
 file or folder job can run at a time; **Cancel scan** or recorder shutdown stops
 active scans and leaves queued models unscanned. Relative paths and non-`.gguf`

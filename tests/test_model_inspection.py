@@ -160,6 +160,23 @@ async def test_runner_kills_slow_or_oversized_radar_processes(model_file):
     assert (await run_radar(model_file, 10, command=quiet)).stdout.strip() == b"{}"
 
 
+@pytest.mark.parametrize("folder", [False, True])
+async def test_default_scan_timeout_is_two_hours(client, model_file, folder):
+    http, app = client
+    timeouts = []
+
+    async def runner(path, limit_seconds):
+        timeouts.append(limit_seconds)
+        return RadarRun(0, radar_report(path))
+
+    use_runner(app, runner)
+    target = model_file.parent if folder else model_file
+    response = await http.post("/api/model-inspections", json={"path": str(target)})
+    assert response.status_code == 202
+    assert (await finished(http))["state"] == "completed"
+    assert timeouts == [7200]
+
+
 @pytest.mark.parametrize("retained", [True, False])
 async def test_inspection_records_redacted_evidence_and_user_link(client, model_file, retained):
     http, app = client
