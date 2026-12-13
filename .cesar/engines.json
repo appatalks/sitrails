@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "engines": {
+    "uv": {"sources":["docs/DEVELOPMENT.md", ".github/workflows/ci.yml", "uv.lock"], "capabilities":["project.run", "package.build"], "location":"local", "resources":[], "status":"unverified", "lessons":[]},
+    "venv": {"sources":[".github/copilot-instructions.md"], "capabilities":["project.run"], "location":"local", "resources":["existing-project-environment"], "status":"unverified", "lessons":[]},
+    "pytest": {"sources":[".github/copilot-instructions.md", "pyproject.toml"], "capabilities":["test.regression"], "location":"local", "resources":["isolated-store"], "status":"unverified", "lessons":[]},
+    "playwright": {"sources":["pyproject.toml", "docs/DEVELOPMENT.md", ".github/workflows/ci.yml"], "capabilities":["test.browser"], "location":"local", "resources":["pytest-browser-tests", "chromium", "temporary-server"], "status":"unverified", "lessons":[]},
+    "ruff": {"sources":["pyproject.toml", ".github/workflows/ci.yml"], "capabilities":["check.lint"], "location":"local", "resources":[], "status":"unverified", "lessons":[]},
+    "mypy": {"sources":["pyproject.toml", ".github/workflows/ci.yml"], "capabilities":["check.types"], "location":"local", "resources":[], "status":"unverified", "lessons":[]},
+    "sitrails-cli": {"sources":["pyproject.toml", "docs/DEVELOPMENT.md", "src/sitrails/cli.py"], "capabilities":["recorder.start"], "location":"local", "resources":["recorder-store", "listener-port"], "status":"unverified", "lessons":[]},
+    "sitrails-setup": {"sources":[".github/skills/sitrails-setup/SKILL.md", "install.sh"], "capabilities":["setup.copilot-otel"], "location":"local", "resources":["operator-consent", "editor-profile", "recorder"], "status":"unverified", "lessons":[]},
+    "sitrails-windows-installer": {"sources":["install.ps1", "docs/WINDOWS.md"], "capabilities":["setup.windows"], "location":"local", "resources":["windows"], "status":"unverified", "lessons":[]},
+    "sitrails-discovery": {"sources":["docs/adr/003-automatic-discovery.md", "docs/ADAPTERS.md"], "capabilities":["capture.passive-default"], "location":"local", "resources":["configured-source-stores"], "status":"unverified", "lessons":[]},
+    "sitrails-pi-live": {"sources":["docs/ADAPTERS.md", "src/sitrails/pi_stream.py"], "capabilities":["capture.pi-live"], "location":"local", "resources":["pi-extension", "recorder"], "status":"unverified", "lessons":[]},
+    "sitrails-otlp": {"sources":["docs/ADAPTERS.md", "src/sitrails/otel.py"], "capabilities":["capture.otlp"], "location":"local", "resources":["approved-exporter", "recorder"], "status":"unverified", "lessons":[]},
+    "sitrails-icon": {"sources":["tools/generate_icon.py", "docs/DEVELOPMENT.md"], "capabilities":["assets.icon"], "location":"local", "resources":["tray-extra"], "status":"unverified", "lessons":[]}
+  },
+  "routes": {
+    "project.run": ["uv", "venv"],
+    "package.build": ["uv"],
+    "test.regression": ["pytest"],
+    "test.browser": ["playwright"],
+    "check.lint": ["ruff"],
+    "check.types": ["mypy"],
+    "recorder.start": ["sitrails-cli"],
+    "setup.copilot-otel": ["sitrails-setup"],
+    "capture.passive-default": ["sitrails-discovery"],
+    "assets.icon": ["sitrails-icon"]
+  }
+}
