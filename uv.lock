@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -243,16 +243,16 @@ wheels = [
 
 [[package]]
 name = "gguf-radar"
-version = "0.1.7"
+version = "0.1.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ea/5b/14992f0dc22aa3b4cec380b999de6b8c253d488104fe08377a6e45f00931/gguf_radar-0.1.7.tar.gz", hash = "sha256:33d699b5ea59b7f2f697fcbb25dd3bf1e0eac573c71023b4f6e71cfa68592942", size = 200731, upload-time = "2026-12-01T21:28:18.929Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/64/2a/00b2b39020dfff7aba11899a968e5b6893a773b862d02cef6ee0fd05a9ef/gguf_radar-0.1.9.tar.gz", hash = "sha256:f89d8e51710ac2bc363ea4042366bf7b714dfe655e77c055b0807f5e096b70fc", size = 216348, upload-time = "2026-12-03T21:54:48.581Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/34/a5/1999086f61830c5d633a64bef2cd735f0175feb12cde8bef5b13c6ad8c70/gguf_radar-0.1.7-py3-none-any.whl", hash = "sha256:5de100377d578eb2e07a02b8dd0a8b60279128ef86a98ead82b530d43bfe8a13", size = 100169, upload-time = "2026-12-01T21:28:17.699Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/54/36f830257262226d92ef6102a68d198feb3f1282f03aa98123796fac50cb/gguf_radar-0.1.9-py3-none-any.whl", hash = "sha256:38c4d91636392743f72c3db49a04d775dbc7940cf0fd44c72f7cfdad616e0e5c", size = 108253, upload-time = "2026-12-03T21:54:47.223Z" },
 ]
 
 [[package]]
@@ -533,7 +533,7 @@ name = "importlib-metadata"
 version = "9.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zipp", marker = "python_full_version < '3.15'" },
+    { name = "zipp" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/16/f9/795a9a483b9f0168ab3e32906039140e233a546c04dec35dd671733de369/importlib_metadata-9.1.0.tar.gz", hash = "sha256:9607fb24f95d4e0b1c17d57ec4604357d76d3f0d154f19fd4861f2e31c8e4065", size = 62078, upload-time = "2026-10-22T23:22:14.12Z" }
 wheels = [
@@ -1646,7 +1646,7 @@ dev = [
 requires-dist = [
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
-    { name = "gguf-radar", marker = "extra == 'radar'", specifier = "==0.1.7" },
+    { name = "gguf-radar", marker = "extra == 'radar'", specifier = "==0.1.9" },
     { name = "google-re2", specifier = ">=1.1,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "ijson", specifier = ">=3.4,<4" },
