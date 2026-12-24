@@ -1,7 +1,7 @@
 ---
 name: production
 description: "CESAR Production: implementation, research, tests, fixes and documentation."
-model: "strata-remote/qwen4-remote"
+model: "strata-remote-rtx3080/sc117-qwen4-35b-a3b-ud-q4-k-m"
 tools: read, grep, find, ls, edit, write, bash
 ---
 
