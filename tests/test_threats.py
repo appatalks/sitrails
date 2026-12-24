@@ -5578,3 +5578,78 @@ def test_rule_editor_import_export_and_mobile(settings, request, tmp_path):
                 assert not failures
             finally:
                 browser.close()
+
+def test_alert_notifications_batch_new_high_severity_alerts(tmp_path):
+    delivered: list[tuple[str, str]] = []
+    store = Store(
+        tmp_path / "data",
+        alert_notifier=lambda title, message: delivered.append((title, message)),
+    )
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticBatchOne123456789"})
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticBatchTwo123456789"})
+    store.scan_threats()
+    assert delivered == [("Sitrails", "2 new high-severity alerts")]
+    store.scan_threats()
+    assert len(delivered) == 1
+    with store.connection() as db:
+        db.execute("UPDATE preferences SET value='0' WHERE key='secret-context-scan-version'")
+    store.scan_threats()
+    assert len(delivered) == 1
+
+
+def test_alert_notifications_count_only_high_severity_alerts(tmp_path):
+    delivered: list[str] = []
+    store = Store(
+        tmp_path / "data",
+        alert_notifier=lambda title, message: delivered.append(message),
+    )
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticThresholdHigh123456"})
+    store.append(tool_event("tool.started"), {"arguments": {"filePath": "/fixture/.env"}})
+    store.scan_threats()
+    alerts = store.threat_alerts(AlertQuery())["items"]
+    assert sorted(str(alert["severity"]) for alert in alerts) == ["high", "medium"]
+    assert delivered == ["1 new high-severity alert"]
+
+
+def test_alert_notifications_follow_owner_preference(tmp_path):
+    delivered: list[str] = []
+    store = Store(
+        tmp_path / "data",
+        alert_notifier=lambda title, message: delivered.append(message),
+    )
+    store.save_preferences({"alert_notifications_enabled": False})
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticPreferenceOff1234"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert delivered == []
+    store.save_preferences({"alert_notifications_enabled": True})
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticPreferenceOn12345"})
+    store.scan_threats()
+    assert delivered == ["1 new high-severity alert"]
+
+
+def test_alert_notifications_swallows_notifier_errors(tmp_path):
+    delivered: list[str] = []
+
+    def flaky(title: str, message: str) -> None:
+        delivered.append(message)
+        raise RuntimeError("synthetic notification failure")
+
+    store = Store(tmp_path / "data", alert_notifier=flaky)
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticFlakyNotifier12345"})
+    store.scan_threats()
+    assert delivered == ["1 new high-severity alert"]
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+
+
+def test_alert_notifications_are_silent_without_audit_trails(tmp_path):
+    delivered: list[str] = []
+    store = Store(
+        tmp_path / "data",
+        alert_notifier=lambda title, message: delivered.append(message),
+    )
+    store.save_preferences({"audit_trails_enabled": False})
+    store.append(tool_event("user.message"), {"content": "ghp_syntheticTemporaryOnly123456"})
+    store.scan_threats()
+    assert store.threat_alerts(AlertQuery())["total"] == 1
+    assert delivered == []

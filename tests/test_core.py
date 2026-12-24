@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -2480,3 +2483,97 @@ def test_envelope_metadata_is_sanitized(settings):
         "synthetic-agent-secret",
     ):
         assert secret not in text
+
+
+def test_idle_backoff_schedule_resets_and_cap():
+    from sitrails.app import IDLE_BACKOFF_AFTER_QUIET_CYCLES, IDLE_BACKOFF_MAX_SECONDS, IdleBackoff
+    from sitrails.collector import IDLE_POLL_SECONDS
+
+    idle = IdleBackoff()
+    assert idle.sleep == IDLE_POLL_SECONDS
+    schedule = [IDLE_POLL_SECONDS] * (IDLE_BACKOFF_AFTER_QUIET_CYCLES - 1)
+    schedule += [
+        IDLE_POLL_SECONDS * 2,
+        IDLE_POLL_SECONDS * 4,
+        IDLE_BACKOFF_MAX_SECONDS,
+        IDLE_BACKOFF_MAX_SECONDS,
+    ]
+    for expected in schedule:
+        assert idle.observe(False) == expected
+    idle.observe(True)
+    assert idle.sleep == IDLE_POLL_SECONDS
+    assert idle.quiet == 0
+    idle.observe(False)
+    idle.reset()
+    assert idle.sleep == IDLE_POLL_SECONDS
+    assert idle.quiet == 0
+
+
+async def test_fast_mode_runs_retention_and_threat_scan_without_collector_pipeline(
+    settings, tmp_path, monkeypatch
+):
+    directory = tmp_path / "chatSessions"
+    directory.mkdir()
+    from sitrails.app import create_app
+
+    app = create_app(replace(settings, copilot_sessions=directory, proxy_enabled=False))
+    store = app.state.store
+    collector = app.state.collector
+    assert collector is not None
+    threat_calls: list[int] = []
+
+    def counting_threats(*args, **kwargs):
+        threat_calls.append(1)
+        return True
+
+    store.scan_threats = counting_threats
+    collector_scans: list[int] = []
+    original_collector_scan = collector.scan
+
+    def counting_collector_scan(*args, **kwargs):
+        original_collector_scan(*args, **kwargs)
+        collector_scans.append(1)
+
+    collector.scan = counting_collector_scan
+    retention_calls: list[int] = []
+    original_expire = store.expire_evidence
+
+    def counting_expire(*args, **kwargs):
+        retention_calls.append(1)
+        return original_expire(*args, **kwargs)
+
+    store.expire_evidence = counting_expire
+    monkeypatch.setattr("sitrails.app.IDLE_POLL_SECONDS", 0.05)
+    monkeypatch.setattr("sitrails.app.HOUSEKEEPING_INTERVAL_SECONDS", 0.02)
+    monkeypatch.setattr("sitrails.app.RETENTION_INTERVAL_SECONDS", 0.02)
+
+    async with app.router.lifespan_context(app):
+        deadline = asyncio.get_running_loop().time() + 5
+        while len(threat_calls) < 3:
+            assert asyncio.get_running_loop().time() < deadline, "Watch loop stalled"
+            await asyncio.sleep(0.02)
+    assert len(collector_scans) == 1
+    assert len(retention_calls) >= 2
+
+
+def test_app_import_does_not_eagerly_load_protobuf():
+    script = (
+        "import sys\n"
+        "import sitrails.app\n"
+        "assert 'google.protobuf' not in sys.modules, 'protobuf loaded eagerly'\n"
+        "assert 'opentelemetry.proto' not in sys.modules, 'OTLP protobuf loaded eagerly'\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_otel_modules_defer_protobuf_imports():
+    script = (
+        "import sys\n"
+        "import sitrails.otel\n"
+        "import sitrails.otel_metrics\n"
+        "assert 'google.protobuf' not in sys.modules, 'protobuf loaded eagerly'\n"
+        "assert 'opentelemetry.proto' not in sys.modules, 'OTLP protobuf loaded eagerly'\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

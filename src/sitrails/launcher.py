@@ -243,6 +243,21 @@ def _install_linux_launcher(settings: Settings, applications: Path | None) -> Pa
     return launcher
 
 
+LAUNCHER_LOG_ROTATION_BYTES = 1024 * 1024
+
+
+def rotate_launcher_log(path: Path) -> None:
+    """Keep launcher.log bounded by rotating an oversized log to '<name>.1'."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        if path.stat().st_size <= LAUNCHER_LOG_ROTATION_BYTES:
+            return
+        os.replace(path, Path(str(path) + ".1"))
+    except OSError:
+        return
+
+
 def launch(configuration_home: str) -> None:
     try:
         home = Path(configuration_home)
@@ -251,7 +266,9 @@ def launch(configuration_home: str) -> None:
 
         def start_background(command: str) -> subprocess.Popen[bytes]:
             private_dir(settings.home)
-            descriptor = secure_file(settings.home / "launcher.log")
+            log_path = settings.home / "launcher.log"
+            rotate_launcher_log(log_path)
+            descriptor = secure_file(log_path)
             with os.fdopen(descriptor, "ab") as log:
                 return subprocess.Popen(
                     [sys.executable, "-c", "from sitrails.cli import main; main()",

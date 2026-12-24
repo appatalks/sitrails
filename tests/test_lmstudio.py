@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -273,3 +274,65 @@ async def test_missing_cli_is_not_successful_capture(settings, monkeypatch):
         await collector.tick()
         assert collector.status == "missing_cli" and collector.errors
         assert not any(endpoint["capturing"] for endpoint in collector.endpoints)
+
+
+def test_lmstudio_probe_backoff_schedule_and_reset(tmp_path):
+    from sitrails.lmstudio import PROBE_BASE_SECONDS, PROBE_MAX_SECONDS
+
+    store = Store(tmp_path / "data")
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    )
+    collector = LMStudioCollector(store, client, 1234, True, 1024)
+    assert collector.probe_failures == 0
+    assert collector.probe_wait == 0.0
+    expected = [
+        PROBE_BASE_SECONDS,
+        PROBE_BASE_SECONDS * 2,
+        PROBE_BASE_SECONDS * 4,
+        PROBE_MAX_SECONDS,
+        PROBE_MAX_SECONDS,
+    ]
+    for delay in expected:
+        collector._back_off_probe()
+        assert collector.probe_wait - time.monotonic() == pytest.approx(delay, abs=1.0)
+    collector.reset_probe_backoff()
+    assert collector.probe_failures == 0
+    assert collector.probe_wait == 0.0
+
+
+async def test_lmstudio_probe_backs_off_while_endpoint_is_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr("sitrails.lmstudio.shutil.which", lambda name: None)
+    state = {"available": False}
+    probes: list[str] = []
+
+    def handle(request):
+        probes.append(request.url.path)
+        if state["available"] and request.url.path.endswith("/lmstudio-greeting"):
+            return httpx.Response(200, json={"lmstudio": True})
+        raise httpx.ConnectError("Synthetic LM Studio absence")
+
+    store = Store(tmp_path / "data")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    collector = LMStudioCollector(store, client, 1234, True, 1024)
+
+    def greeting_probes():
+        return sum(1 for path in probes if path.endswith("/lmstudio-greeting"))
+
+    await collector.tick()
+    assert greeting_probes() == 1
+    assert collector.probe_failures == 1
+    collector.probe_wait = time.monotonic() + 30
+    await collector.tick()
+    assert greeting_probes() == 1
+    collector.probe_wait = time.monotonic() - 1
+    await collector.tick()
+    assert greeting_probes() == 2
+    assert collector.probe_failures == 2
+    collector.probe_wait = time.monotonic() - 1
+    state["available"] = True
+    await collector.tick()
+    assert greeting_probes() == 3
+    assert collector.probe_failures == 0
+    assert collector.probe_wait == 0.0
+    await client.aclose()

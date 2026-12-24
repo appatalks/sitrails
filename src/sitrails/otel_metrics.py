@@ -6,13 +6,9 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid5
 
-from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
-from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
-    ExportMetricsServiceRequest,
-)
 from pydantic import JsonValue
 
 from sitrails.models import Actor, Event, Source, TrailImport
@@ -28,6 +24,11 @@ from sitrails.otel import (
 )
 from sitrails.redaction import parse_json
 from sitrails.storage import Store, canonical
+
+if TYPE_CHECKING:
+    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+        ExportMetricsServiceRequest,
+    )
 
 logger = logging.getLogger("sitrails")
 
@@ -304,19 +305,30 @@ def _protobuf_points(request: ExportMetricsServiceRequest) -> list[MetricPoint]:
 
 def decode_metrics(raw: bytes, content_type: str) -> list[MetricPoint]:
     media_type = content_type.split(";", 1)[0].strip().lower()
-    try:
-        if media_type == "application/json":
+    if media_type == "application/json":
+        try:
             return _json_points(parse_json(raw))
-        if media_type == "application/x-protobuf":
-            request = ExportMetricsServiceRequest()
-            request.ParseFromString(raw)
-            return _protobuf_points(request)
+        except (RecursionError, UnicodeError, ValueError) as exc:
+            if isinstance(exc, OTelFormatError):
+                raise
+            logger.warning("Rejected malformed OTLP metric payload (%s)", type(exc).__name__)
+            raise OTelFormatError("Malformed OTLP metric payload") from None
+    if media_type != "application/x-protobuf":
+        raise OTelFormatError("Use application/json or application/x-protobuf for OTLP")
+    from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
+    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+        ExportMetricsServiceRequest,
+    )
+
+    try:
+        request = ExportMetricsServiceRequest()
+        request.ParseFromString(raw)
+        return _protobuf_points(request)
     except (DecodeError, RecursionError, UnicodeError, ValueError) as exc:
         if isinstance(exc, OTelFormatError):
             raise
         logger.warning("Rejected malformed OTLP metric payload (%s)", type(exc).__name__)
         raise OTelFormatError("Malformed OTLP metric payload") from None
-    raise OTelFormatError("Use application/json or application/x-protobuf for OTLP")
 
 
 def _import_batch(store: Store, points: list[MetricPoint]) -> int:

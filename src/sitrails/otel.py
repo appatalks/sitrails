@@ -8,17 +8,20 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
 
-from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from pydantic import JsonValue
 
 from sitrails.capture import relation
 from sitrails.models import Actor, Event, Evidence, Source, Status, TrailImport
 from sitrails.redaction import parse_json
 from sitrails.storage import Store
+
+if TYPE_CHECKING:
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
 
 logger = logging.getLogger("sitrails")
 MAX_SPANS = 10_000
@@ -274,19 +277,30 @@ def _protobuf_spans(request: ExportTraceServiceRequest) -> list[Span]:
 
 def decode_traces(raw: bytes, content_type: str) -> list[Span]:
     media_type = content_type.split(";", 1)[0].strip().lower()
-    try:
-        if media_type == "application/json":
+    if media_type == "application/json":
+        try:
             return _json_spans(parse_json(raw))
-        if media_type == "application/x-protobuf":
-            request = ExportTraceServiceRequest()
-            request.ParseFromString(raw)
-            return _protobuf_spans(request)
+        except (RecursionError, UnicodeError, ValueError) as exc:
+            if isinstance(exc, OTelFormatError):
+                raise
+            logger.warning("Rejected malformed OTLP trace payload (%s)", type(exc).__name__)
+            raise OTelFormatError("Malformed OTLP trace payload") from None
+    if media_type != "application/x-protobuf":
+        raise OTelFormatError("Use application/json or application/x-protobuf for OTLP")
+    from google.protobuf.message import DecodeError  # type: ignore[import-untyped]
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+
+    try:
+        request = ExportTraceServiceRequest()
+        request.ParseFromString(raw)
+        return _protobuf_spans(request)
     except (DecodeError, RecursionError, UnicodeError, ValueError) as exc:
         if isinstance(exc, OTelFormatError):
             raise
         logger.warning("Rejected malformed OTLP trace payload (%s)", type(exc).__name__)
         raise OTelFormatError("Malformed OTLP trace payload") from None
-    raise OTelFormatError("Use application/json or application/x-protobuf for OTLP")
 
 
 def _attribute_text(attributes: dict[str, JsonValue], key: str, default: str = "") -> str:

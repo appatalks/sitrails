@@ -4,6 +4,7 @@ import asyncio
 import logging
 import shutil
 import sqlite3
+import time
 from functools import partial
 from uuid import NAMESPACE_URL, uuid5
 
@@ -23,6 +24,9 @@ from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import Store
 
 logger = logging.getLogger("sitrails")
+
+PROBE_BASE_SECONDS = 60.0
+PROBE_MAX_SECONDS = 300.0
 
 
 def normalize_diagnostic(
@@ -95,6 +99,19 @@ class LMStudioCollector:
         self.diagnostics_expected = False
         self.last_check: str | None = None
         self.line_limit = max_body_bytes * 6 + 65536
+        self.probe_failures = 0
+        self.probe_wait = 0.0
+
+    def _back_off_probe(self) -> None:
+        self.probe_failures += 1
+        self.probe_wait = time.monotonic() + min(
+            PROBE_BASE_SECONDS * 2 ** (self.probe_failures - 1),
+            PROBE_MAX_SECONDS,
+        )
+
+    def reset_probe_backoff(self) -> None:
+        self.probe_failures = 0
+        self.probe_wait = 0.0
 
     @property
     def capturing(self) -> bool:
@@ -170,6 +187,9 @@ class LMStudioCollector:
             self.status = "degraded"
             await self.close()
         if self.process is None:
+            if self.probe_failures and time.monotonic() < self.probe_wait:
+                await self.discover_endpoints()
+                return
             try:
                 code, greeting = await self.small_json(self.endpoint + "/lmstudio-greeting")
                 available = (
@@ -180,9 +200,11 @@ class LMStudioCollector:
             except (httpx.HTTPError, ValueError, UnicodeError, RecursionError) as exc:
                 self.errors = [f"Unable to inspect LM Studio endpoint ({type(exc).__name__})"]
                 self.status = "degraded" if self.diagnostics_expected else "not_monitoring"
+                self._back_off_probe()
                 await self.discover_endpoints()
                 return
             if not available:
+                self._back_off_probe()
                 self.status = "degraded" if self.diagnostics_expected else "not_running"
                 self.errors = (
                     self.errors or ["Expected LM Studio diagnostics endpoint is unavailable"]
@@ -190,6 +212,7 @@ class LMStudioCollector:
                     else []
                 )
             else:
+                self.reset_probe_backoff()
                 self.diagnostics_expected = True
                 executable = shutil.which("lms")
                 if executable is None:

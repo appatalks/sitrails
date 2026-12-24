@@ -766,3 +766,70 @@ def test_application_launch_starts_optional_tray_with_saved_configuration(
         assert (actual.home / "launcher.log").is_file()
     else:
         start.assert_not_called()
+
+def test_launcher_rotates_oversized_log_before_launch(settings, monkeypatch):
+    from unittest.mock import Mock
+
+    from sitrails.launcher import LAUNCHER_LOG_ROTATION_BYTES, launch
+
+    oversized = b"a" * (LAUNCHER_LOG_ROTATION_BYTES + 1)
+    settings.home.mkdir(parents=True, exist_ok=True)
+    (settings.home / "launcher.log").write_bytes(oversized)
+    requests: list[httpx.Request] = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ConnectError("Synthetic recorder unavailable")
+        if request.url.path == "/api/ready":
+            return httpx.Response(200, json={
+                "service": "sitrails", "ready": True, "version": "fixture",
+            })
+        return httpx.Response(200, json={"version": "fixture", "recording": True})
+
+    client = httpx.Client(transport=httpx.MockTransport(handle), base_url="http://127.0.0.1:8000")
+    process = Mock()
+    process.poll.return_value = None
+    start = Mock(return_value=process)
+    monkeypatch.setattr("sitrails.launcher.Settings.from_env", lambda: settings)
+    monkeypatch.setattr("sitrails.launcher.sys.platform", "linux")
+    monkeypatch.setattr("sitrails.launcher.httpx.Client", lambda **kwargs: client)
+    monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
+    monkeypatch.setattr("sitrails.launcher.subprocess.run", Mock())
+    monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
+    monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: None)
+    monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: True)
+    launch(str(settings.home))
+    assert start.called
+    assert (settings.home / "launcher.log.1").read_bytes() == oversized
+    assert (settings.home / "launcher.log").exists()
+
+
+def test_launcher_log_rotation_is_bounded_and_best_effort(tmp_path):
+    from sitrails.launcher import LAUNCHER_LOG_ROTATION_BYTES, rotate_launcher_log
+
+    log = tmp_path / "launcher.log"
+    oversized = b"a" * (LAUNCHER_LOG_ROTATION_BYTES + 1)
+    log.write_bytes(oversized)
+    rotate_launcher_log(log)
+    assert not log.exists()
+    assert (tmp_path / "launcher.log.1").read_bytes() == oversized
+    log.write_bytes(oversized)
+    rotate_launcher_log(log)
+    assert (tmp_path / "launcher.log.1").read_bytes() == oversized
+
+    small = tmp_path / "small.log"
+    small.write_bytes(b"small")
+    rotate_launcher_log(small)
+    assert small.read_bytes() == b"small"
+
+    rotate_launcher_log(tmp_path / "missing.log")
+    assert not (tmp_path / "missing.log").exists()
+
+    link = tmp_path / "linked.log"
+    target = tmp_path / "target.log"
+    target.write_bytes(oversized)
+    link.symlink_to(target)
+    rotate_launcher_log(link)
+    assert target.read_bytes() == oversized
+    assert not (tmp_path / "linked.log.1").exists()

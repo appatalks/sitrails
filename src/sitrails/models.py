@@ -171,6 +171,7 @@ class UserPreferences(StrictModel):
     theme: Literal["system", "light", "dark"] = "system"
     default_view: Literal["timeline", "graph"] = "timeline"
     show_details: bool = Field(default=False, strict=True)
+    alert_notifications_enabled: bool = Field(default=True, strict=True)
     default_window: str = Field(default="", max_length=20)
 
     @model_validator(mode="after")

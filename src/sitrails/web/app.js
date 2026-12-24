@@ -586,6 +586,7 @@ async function showSettings() {
   $("setting-timezone").value = preferences.timezone; $("setting-theme").value = preferences.theme;
   $("setting-view").value = preferences.default_view;
   $("setting-window").value = preferences.default_window; $("setting-details").checked = preferences.show_details;
+  $("setting-alert-notifications").checked = preferences.alert_notifications_enabled;
   $("settings-fixed").textContent = `Recorder port ${state.settings.fixed.port} · Proxy ${state.settings.fixed.proxy_enabled ? "configured at startup" : "disabled"} · OTLP receiver ${state.settings.fixed.otel_enabled ? "enabled" : "disabled at startup"}`;
   startupSettings.load(state.settings.startup);
   $("settings-version").textContent = `Running Sitrails ${$("app-version").textContent}`;
@@ -702,6 +703,7 @@ $("settings-form").addEventListener("submit", async (event) => {
     timezone: $("setting-timezone").value, theme: $("setting-theme").value,
     default_view: $("setting-view").value,
     default_window: $("setting-window").value.trim(), show_details: $("setting-details").checked,
+    alert_notifications_enabled: $("setting-alert-notifications").checked,
   };
   if (state.settings.capabilities?.experimental_secret_detection_enabled === true) {
     preferences.experimental_secret_detection_enabled = $("setting-experimental-secret-detection").checked;

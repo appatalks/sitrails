@@ -10,7 +10,7 @@ from dataclasses import replace
 from functools import partial
 from importlib.resources import files
 from itertools import islice
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 from uuid import UUID, uuid4
 
 import anyio
@@ -50,8 +50,7 @@ from sitrails.models import (
     UserPreferences,
 )
 from sitrails.monitoring import Monitoring
-from sitrails.otel import CopilotOTelCollector, OTelFormatError
-from sitrails.otel_metrics import CopilotOTelMetricsCollector
+from sitrails.notifications import desktop_notifier
 from sitrails.pi import PiCollector
 from sitrails.pi_stream import PiLiveReceiver, publish_connection, remove_connection
 from sitrails.proxy import Recorder
@@ -68,8 +67,37 @@ from sitrails.threats import (
 from sitrails.updater import UpdateError, check_for_updates
 from sitrails.vscode_usage import VSCodeUsageCollector
 
+if TYPE_CHECKING:
+    from sitrails.otel import CopilotOTelCollector
+    from sitrails.otel_metrics import CopilotOTelMetricsCollector
+
 HOUSEKEEPING_INTERVAL_SECONDS = 2.0
 RETENTION_INTERVAL_SECONDS = 60.0
+IDLE_BACKOFF_AFTER_QUIET_CYCLES = 3
+IDLE_BACKOFF_MAX_SECONDS = 300.0
+
+
+class IdleBackoff:
+    """Extends the idle poll interval while scan cycles report no changes."""
+
+    def __init__(self) -> None:
+        self.sleep = IDLE_POLL_SECONDS
+        self.quiet = 0
+
+    def observe(self, changed: bool) -> float:
+        """Record an idle cycle result and return the next poll interval."""
+        if changed:
+            self.quiet = 0
+            self.sleep = IDLE_POLL_SECONDS
+        else:
+            self.quiet += 1
+            if self.quiet >= IDLE_BACKOFF_AFTER_QUIET_CYCLES:
+                self.sleep = min(self.sleep * 2, IDLE_BACKOFF_MAX_SECONDS)
+        return self.sleep
+
+    def reset(self) -> None:
+        self.quiet = 0
+        self.sleep = IDLE_POLL_SECONDS
 
 
 class LocalBoundary:
@@ -136,7 +164,7 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     startup = startup or StartupManager(settings)
-    store = Store(settings.home)
+    store = Store(settings.home, alert_notifier=desktop_notifier)
     s3 = S3Forwarder.create(store, settings) if settings.s3_bucket else None
     monitoring = Monitoring(store)
     defaults = UserPreferences(
@@ -247,22 +275,20 @@ def create_app(
         capture_content=lambda: preferences.capture_content,
         max_body_bytes=settings.max_body_bytes,
     )
-    otel = (
-        CopilotOTelCollector(
+    otel: CopilotOTelCollector | None = None
+    otel_metrics: CopilotOTelMetricsCollector | None = None
+    if settings.otel_enabled:
+        from sitrails.otel import CopilotOTelCollector, OTelFormatError
+        from sitrails.otel_metrics import CopilotOTelMetricsCollector
+
+        otel = CopilotOTelCollector(
             store,
             preferences.capture_content,
             settings.otel_max_body_bytes,
             preferences.capture_copilot_reasoning,
             on_trace_update=agent_glass.sync_copilot,
         )
-        if settings.otel_enabled
-        else None
-    )
-    otel_metrics = (
-        CopilotOTelMetricsCollector(store, settings.otel_max_body_bytes)
-        if settings.otel_enabled
-        else None
-    )
+        otel_metrics = CopilotOTelMetricsCollector(store, settings.otel_max_body_bytes)
     vscode_usage = VSCodeUsageCollector(store) if preferences.vscode_usage_enabled else None
     retention_checked = -RETENTION_INTERVAL_SECONDS
     retention_catchup = False
@@ -283,6 +309,10 @@ def create_app(
         nonlocal threat_catchup
         if stop.is_set():
             return
+        fast = (
+            retention_catchup or threat_catchup
+            or (collector is not None and collector.state.backlog_files > 0)
+        )
         current = asyncio.get_running_loop().time()
         interval = (
             HOUSEKEEPING_INTERVAL_SECONDS if retention_catchup else RETENTION_INTERVAL_SECONDS
@@ -290,6 +320,15 @@ def create_app(
         if current - retention_checked >= interval:
             await expire_retention()
         if stop.is_set():
+            return
+        if fast:
+            # Catch-up passes keep retention and the threat scan; the collector
+            # pipeline only runs while it still reports a backlog.
+            if collector is not None and collector.state.backlog_files > 0:
+                await anyio.to_thread.run_sync(collector.scan)
+            if stop.is_set():
+                return
+            threat_catchup = await anyio.to_thread.run_sync(store.scan_threats)
             return
         if collector is not None:
             await anyio.to_thread.run_sync(collector.scan)
@@ -326,7 +365,18 @@ def create_app(
             finally:
                 scan_running = False
 
+    def reported_events() -> int:
+        total = 0
+        if collector is not None:
+            total += collector.state.imported_events
+        for item in (pi, eva, lmstudio, vscode_usage):
+            if item is not None:
+                total += item.imported_events
+        return total
+
     async def watch(stop: asyncio.Event) -> None:
+        idle = IdleBackoff()
+        reported = reported_events()
         while not stop.is_set():
             wake.clear()
             try:
@@ -338,17 +388,23 @@ def create_app(
                 logging.getLogger("sitrails").error(
                     "Collector scan failed (%s)", type(exc).__name__,
                 )
+            current = reported_events()
+            changed = current > reported
+            reported = current
             fast = (
                 retention_catchup or threat_catchup
                 or (collector is not None and collector.state.backlog_files > 0)
             )
             try:
-                await asyncio.wait_for(
-                    wake.wait(),
-                    timeout=HOUSEKEEPING_INTERVAL_SECONDS if fast else IDLE_POLL_SECONDS,
-                )
+                if fast:
+                    await asyncio.wait_for(wake.wait(), timeout=HOUSEKEEPING_INTERVAL_SECONDS)
+                else:
+                    idle.observe(changed)
+                    await asyncio.wait_for(wake.wait(), timeout=idle.sleep)
             except TimeoutError:
                 pass
+            else:
+                idle.reset()
 
     async def watch_pi_live() -> None:
         while not stop.is_set():
@@ -1036,6 +1092,10 @@ def create_app(
                     "experimental_secret_detection_enabled":
                         preferences.experimental_secret_detection_enabled,
                 })
+            if "alert_notifications_enabled" not in desired.model_fields_set:
+                desired = desired.model_copy(update={
+                    "alert_notifications_enabled": preferences.alert_notifications_enabled,
+                })
         except (ValidationError, ValueError, UnicodeError, RecursionError):
             raise HTTPException(
                 422, "Invalid settings; use the supported values shown in Settings"
@@ -1195,9 +1255,10 @@ def create_app(
                     app.state.lmstudio = lmstudio
                     app.state.vscode_usage = vscode_usage
                 preferences = desired
+                if lmstudio is not None:
+                    lmstudio.reset_probe_backoff()
                 await expire_retention()
-                if retention_catchup or recording_change:
-                    wake.set()
+                wake.set()
             finally:
                 recorder.configuration_transition = False
         return settings_response()
@@ -1479,8 +1540,7 @@ def create_app(
         if collector is None:
             raise HTTPException(409, "Copilot collector is not configured")
         await scan()
-        if retention_catchup or threat_catchup or collector.state.backlog_files:
-            wake.set()
+        wake.set()
         return collector.disclosure()
 
     @app.get("/v1/models")

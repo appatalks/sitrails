@@ -42,6 +42,7 @@ from sitrails.models import (
     UserPreferences,
     now,
 )
+from sitrails.notifications import NOTIFY_AT_SEVERITY, AlertNotifier
 from sitrails.recorded_urls import MAX_URLS, UrlIndexLimit, recorded_urls
 from sitrails.redaction import (
     parse_json,
@@ -449,11 +450,14 @@ class ObjectStore:
 
 
 class Store:
-    def __init__(self, home: Path):
+    alert_notifier: AlertNotifier | None = None
+
+    def __init__(self, home: Path, *, alert_notifier: AlertNotifier | None = None):
         if home.resolve() in {Path(home.resolve().anchor), Path.home().resolve()}:
             raise ValueError("Recorder storage requires a dedicated directory")
         private_dir(home)
         self.home = home
+        self.alert_notifier = alert_notifier
         self.db = home / "sitrails.db"
         fd = secure_file(self.db)
         os.close(fd)
@@ -1443,6 +1447,7 @@ class Store:
                 (cursor["last_seq"], limit),
             ).fetchall()
             tool_count = evaluated = unavailable = 0
+            new_alerts: Counter[str] = Counter()
             for row in rows:
                 event = Event.model_validate_json(row["envelope"])
                 target = event
@@ -1519,7 +1524,7 @@ class Store:
                         continue
                     version = finding.rule_version
                     alert_id = str(uuid5(matched_target.event_id, f"{finding.rule_id}:{version}"))
-                    db.execute(
+                    inserted = db.execute(
                         "INSERT OR IGNORE INTO threat_alerts "
                         "(alert_id,event_id,trail_id,rule_id,rule_version,category,severity,"
                         "confidence,title,explanation,timestamp,source) VALUES "
@@ -1530,6 +1535,8 @@ class Store:
                          finding.title, finding.explanation, matched_target.timestamp.isoformat(),
                          matched_target.source.type),
                     )
+                    if inserted.rowcount:
+                        new_alerts[finding.severity] += 1
                     if finding.rule_id in {"secret-in-context", "secret-in-output"}:
                         confidence_guard = (
                             " AND (CASE confidence WHEN 'high' THEN 3 WHEN 'medium' THEN 2 "
@@ -1550,6 +1557,20 @@ class Store:
                     "WHERE id=1",
                     (rows[-1]["seq"], len(rows), tool_count, evaluated, unavailable),
                 )
+            high_severity = new_alerts.get(NOTIFY_AT_SEVERITY, 0)
+            if (
+                self.alert_notifier is not None
+                and high_severity
+                and detection_preferences.alert_notifications_enabled
+            ):
+                try:
+                    self.alert_notifier(
+                        "Sitrails",
+                        f"{high_severity} new high-severity "
+                        f"{'alert' if high_severity == 1 else 'alerts'}",
+                    )
+                except Exception:
+                    logger.debug("Alert notification delivery failed", exc_info=True)
             return temporary_backlog or len(rows) == limit
 
     def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
