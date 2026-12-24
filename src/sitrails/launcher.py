@@ -17,13 +17,20 @@ from importlib import import_module
 from importlib.resources import files
 from importlib.util import find_spec
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
 from sitrails import __version__
 from sitrails.config import Settings
 from sitrails.startup import StartupSettings, load_startup, save_startup
-from sitrails.storage import is_linked_path, private_dir, secure_file
+from sitrails.storage import (
+    FileLockContentionError,
+    acquire_file_lock,
+    is_linked_path,
+    private_dir,
+    secure_file,
+)
 
 
 def install_launcher(
@@ -74,6 +81,9 @@ def install_launcher(
             "CFBundleDisplayName": "Sitrails", "CFBundlePackageType": "APPL",
             "CFBundleExecutable": "sitrails", "CFBundleIconFile": "sitrails.icns",
             "CFBundleVersion": __version__, "CFBundleShortVersionString": __version__,
+            # LSUIElement keeps the installed bundle agent-style while the
+            # dashboard runs in a pywebview window; a frozen windowed bundle is
+            # a later milestone.
             "LSUIElement": True, "NSHighResolutionCapable": True,
         }),
     }
@@ -258,7 +268,110 @@ def rotate_launcher_log(path: Path) -> None:
         return
 
 
-def launch(configuration_home: str) -> None:
+WINDOW_POLL_SECONDS = 2.0
+# pywebview needs PyGObject or a Qt binding in its own environment; the
+# desktop-qt extra bundles one so the window works on a stock install.
+WINDOW_REMEDY = (
+    "install sitrails[desktop-qt] (or a system PyGObject/Qt binding) "
+    "for the native window; opening the browser instead"
+)
+# The dashboard tolerates recorder restarts for up to ~30 seconds (see
+# web/startup-settings.js), so only close the window after a comparable stretch
+# of unreachable recorder. Tray "Quit Sitrails" therefore closes the window
+# within roughly half a minute; longer purge restarts may outlive it.
+WINDOW_CLOSE_AFTER_FAILURES = 15
+
+
+def _log_launcher(home: Path, message: str) -> None:
+    try:
+        private_dir(home)
+        descriptor = secure_file(home / "launcher.log")
+        with os.fdopen(descriptor, "a") as log:
+            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def _open_desktop_window(base: str, home: Path) -> bool | None:
+    """Host the dashboard in a native window inside this process.
+
+    Returns None when the window cannot be created so the caller falls back to
+    the system browser, False when another window host already owns this data
+    directory, and True while this process hosts the window. Closing the window
+    ends the process; the detached recorder and tray keep running, matching the
+    browser-tab behavior. The installed macOS bundle stays LSUIElement; a
+    frozen windowed bundle is a later milestone.
+    """
+    try:
+        import webview
+    except ImportError:
+        _log_launcher(home, f"desktop window unavailable: {WINDOW_REMEDY}")
+        return None
+    except Exception as exc:  # any engine-independent import failure
+        _log_launcher(home, f"desktop window unavailable: {exc}; {WINDOW_REMEDY}")
+        return None
+    private_dir(home)
+    try:
+        handle = acquire_file_lock(home / "window.lock")
+    except FileLockContentionError:
+        # Another sitrails launch already hosts a window for this data directory.
+        return False
+    with handle:
+        # Engine defaults keep downloads off. The UI exports Trails, alert rules,
+        # and agent-glass logs through anchor downloads, so enable the engines'
+        # native save dialogs. External target="_blank" links already open in the
+        # system browser via pywebview's OPEN_EXTERNAL_LINKS_IN_BROWSER default.
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        closing = threading.Event()
+        try:
+            window = webview.create_window(
+                "Sitrails", base, width=1280, height=860, min_size=(940, 620),
+            )
+            if window is None:
+                raise RuntimeError("Desktop window creation failed")
+
+            def close_when_recorder_stops() -> None:
+                failures = 0
+                with httpx.Client(timeout=2, trust_env=False, follow_redirects=False) as client:
+                    while not closing.wait(WINDOW_POLL_SECONDS):
+                        target = base
+                        try:
+                            # Follow recorder restarts and port changes the same
+                            # way the dashboard does: poll wherever the window is
+                            # now, not only the address we launched with.
+                            current = window.get_current_url()
+                            parts = urlsplit(current or base)
+                            if parts.scheme and parts.netloc:
+                                target = f"{parts.scheme}://{parts.netloc}"
+                        except Exception:  # the window may be shutting down
+                            continue
+                        try:
+                            client.get(target + "/api/ready")
+                            failures = 0
+                        except httpx.HTTPError:
+                            failures += 1
+                            if failures >= WINDOW_CLOSE_AFTER_FAILURES:
+                                try:
+                                    window.destroy()
+                                except Exception as exc:
+                                    _log_launcher(home, f"window close failed: {exc}")
+                                return
+
+            watcher = threading.Thread(
+                target=close_when_recorder_stops, name="sitrails-window-watch",
+                daemon=True,
+            )
+            watcher.start()
+            webview.start()
+        except Exception as exc:  # engine creation failures fall back to browser
+            closing.set()
+            _log_launcher(home, f"desktop window failed: {exc}; {WINDOW_REMEDY}")
+            return None
+        closing.set()
+        return True
+
+
+def launch(configuration_home: str, *, browser: bool = False) -> None:
     try:
         home = Path(configuration_home)
         settings = load_startup(home / "startup.json", replace(Settings.from_env(), home=home))
@@ -323,7 +436,11 @@ def launch(configuration_home: str) -> None:
                     threading.Event().wait(0.1)
         if all(find_spec(name) is not None for name in ("pystray", "PIL")):
             start_background("tray")
-        if not webbrowser.open(base):
+        # Prefer a native window; hosted is None when the window is unavailable
+        # (browser fallback), False when another window already hosts this data
+        # directory (exit quietly), and True while this process hosts the window.
+        hosted = None if browser else _open_desktop_window(base, settings.home)
+        if hosted is None and not webbrowser.open(base):
             raise RuntimeError(f"Open {base} in your browser")
     except (OSError, ValueError, RuntimeError) as exc:
         if sys.platform == "win32":

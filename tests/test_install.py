@@ -482,6 +482,7 @@ def test_application_launch_reuses_recorder_and_reports_failure(
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
     monkeypatch.setattr("sitrails.launcher.subprocess.run", notify)
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: opened.append(url) or True)
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     launch(str(settings.home))
     if mode == "already-running":
         start.assert_not_called()
@@ -538,6 +539,7 @@ def test_launcher_readiness_does_not_wait_for_database_backed_status(settings, m
     monkeypatch.setattr("sitrails.launcher.time.monotonic", Mock(side_effect=[0, 20]))
     monkeypatch.setattr("sitrails.launcher.webbrowser.open",
                         lambda url: actions.append("browser") or True)
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     launch(str(settings.home))
     assert actions == ["start", "tray", "browser"]
     notifications.assert_not_called()
@@ -640,6 +642,7 @@ def test_one_launch_action_starts_recorder_and_tray(
     monkeypatch.setattr(
         "sitrails.launcher.webbrowser.open", lambda url: actions.append("browser") or True,
     )
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     if entry == "command":
         monkeypatch.setattr(sys, "argv", ["sitrails", "launch"])
         main()
@@ -675,6 +678,7 @@ def test_application_launch_starts_tray_even_when_browser_cannot_open(settings, 
     monkeypatch.setattr("sitrails.launcher.sys.platform", "linux")
     monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: "/usr/bin/notify-send")
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: False)
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     launch(str(settings.home))
     assert start.call_args.args[0][-3:] == ["tray", "--home", str(settings.home)]
     assert "Open http://127.0.0.1:8000 in your browser" in notify.call_args.args[0][-1]
@@ -711,6 +715,7 @@ def test_application_launcher_starts_real_recorder_once(settings, tmp_path, monk
     monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: opened.append(url) or True)
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     try:
         launch(str(configured.home))
         launch(str(configured.home))
@@ -758,6 +763,7 @@ def test_application_launch_starts_optional_tray_with_saved_configuration(
     )
     monkeypatch.setattr("sitrails.launcher.subprocess.Popen", start)
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: opened.append(url) or True)
+    monkeypatch.setitem(sys.modules, "webview", None)  # exercise the browser path
     launch(str(configuration))
     assert opened == ["http://127.0.0.1:8765"]
     if tray_available:

@@ -40,7 +40,12 @@ and optional per-user login startup.
 Installation does not start Sitrails. Open it from your application menu on
 Linux or Applications/Spotlight on macOS, or run `~/.local/bin/sitrails launch`.
 The launcher starts the recorder and, when available, the tray, then opens the
-dashboard (by default at **http://127.0.0.1:8000**).
+dashboard (by default at **http://127.0.0.1:8000**) in a native window when a
+desktop extra is installed — `sitrails[desktop]` if your system already provides
+PyGObject or a Qt binding, otherwise the self-contained `sitrails[desktop-qt]` —
+and falls back to your system browser otherwise. `sitrails launch --browser`
+forces the browser. Closing the window leaves the recorder and tray running;
+**Quit Sitrails** in the tray stops them.
 
 Start with the [setup guide for your AI tools](docs/SETUP.md) to choose one or
 multiple integrations on Windows, macOS, or Linux. The
