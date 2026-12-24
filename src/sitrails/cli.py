@@ -142,6 +142,10 @@ def main() -> None:
         "launch", help="Open the dashboard and start the recorder and tray in the background",
     )
     desktop.add_argument("--home", type=Path, help="Private recorder configuration directory")
+    desktop.add_argument(
+        "--browser", action="store_true",
+        help="Open the dashboard in the system browser instead of a window",
+    )
     tray = commands.add_parser("tray", help="Show desktop tray status for unacknowledged alerts")
     tray.add_argument("--home", type=Path, help="Private recorder configuration directory")
     launcher = commands.add_parser(
@@ -229,7 +233,10 @@ def main() -> None:
         if args.command == "launch":
             from sitrails.launcher import launch
 
-            launch(str(args.home.expanduser() if args.home else settings.home))
+            launch(
+                str(args.home.expanduser() if args.home else settings.home),
+                browser=args.browser,
+            )
             return
         if args.command == "install-launcher":
             from sitrails.launcher import install_launcher

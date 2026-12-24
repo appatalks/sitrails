@@ -221,6 +221,21 @@ run `~/.local/bin/sitrails launch` to start the app in the background. For
 both entry points, one action starts the recorder and tray and opens the dashboard;
 no separate recorder or tray command is needed. Reopening reuses running instances.
 
+The dashboard opens in a native window when a desktop extra is installed.
+Use `sitrails[desktop]` (`uv tool install --upgrade 'sitrails[tray,desktop]'`,
+or `uv sync --extra desktop` in a source checkout) if your system already
+provides PyGObject or a Qt binding for pywebview. Otherwise install the
+self-contained `sitrails[desktop-qt]` extra
+(`uv tool install --upgrade 'sitrails[tray,desktop-qt]'`, or
+`uv sync --extra desktop-qt`), which bundles the PySide6 (Qt 6) binding and
+its WebEngine wheels.
+Without either, Sitrails falls back to the system browser and records the
+remedy in `launcher.log`.
+`sitrails launch --browser` forces the browser. Only one window is hosted per
+data directory; a second `sitrails launch` exits quietly. Closing the window
+never stops the recorder or tray. External links open in the system browser,
+and Trail, rule, and agent-glass exports use the engine's native save dialog.
+
 On macOS, the installer creates `~/Applications/Sitrails.app` with a native app
 icon and registers it for application discovery. Search **Sitrails** in Spotlight
 or open it from your user Applications folder. Opening the app starts the recorder
@@ -232,7 +247,7 @@ macOS/Linux. Without tray dependencies, the app still opens the dashboard; insta
 `sitrails[tray]` to add the icon. Login startup stays opt-in and unchanged.
 
 In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
-tray. Active proxy calls block full
+tray and any open window within roughly half a minute. Active proxy calls block full
 shutdown until you retry after they finish. A failed shutdown leaves the tray
 available with a failure status. Quitting does not delete evidence or disable
 login startup.

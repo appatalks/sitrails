@@ -29,11 +29,25 @@ def cli(base, *args):
 def test_cli_launch_uses_configuration_home_without_foreground_start(settings, monkeypatch):
     calls = []
     monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
-    monkeypatch.setattr("sitrails.launcher.launch", calls.append)
+    monkeypatch.setattr(
+        "sitrails.launcher.launch", lambda home, *, browser=False: calls.append((home, browser))
+    )
     home = settings.home / "custom configuration"
     monkeypatch.setattr(sys, "argv", ["sitrails", "launch", "--home", str(home)])
     main()
-    assert calls == [str(home)]
+    assert calls == [(str(home), False)]
+
+
+def test_cli_launch_browser_flag_forces_the_system_browser(settings, monkeypatch):
+    calls = []
+    monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
+    monkeypatch.setattr(
+        "sitrails.launcher.launch", lambda home, *, browser=False: calls.append((home, browser))
+    )
+    home = settings.home / "custom configuration"
+    monkeypatch.setattr(sys, "argv", ["sitrails", "launch", "--browser", "--home", str(home)])
+    main()
+    assert calls == [(str(home), True)]
 
 
 def test_reset_alerts_requires_confirmation(settings, monkeypatch):
