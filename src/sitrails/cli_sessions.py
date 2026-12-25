@@ -336,7 +336,7 @@ def normalize_claude(
                 else:
                     omitted += 1
             usage = message.get("usage")
-            if isinstance(usage, dict) and primary is not None:
+            if isinstance(usage, dict):
                 counters: dict[str, JsonValue] = {}
                 for source_key in (
                     "input_tokens",
@@ -365,7 +365,8 @@ def normalize_claude(
                          "usage_evidence": "reported"},
                         None, f"{key}:usage",
                     )
-                    edges.append(relation(usage_event, primary, "derived_from"))
+                    if primary is not None:
+                        edges.append(relation(usage_event, primary, "derived_from"))
         if primary is not None:
             entry_events[key] = primary
         if isinstance(parent, str) and parent:
@@ -1170,7 +1171,7 @@ def mcp_config_paths(workspace_roots: list[str]) -> list[tuple[str, Path, str]]:
         desktop = base / "Claude" / "claude_desktop_config.json"
     elif sys.platform == "darwin":
         base = home / "Library/Application Support"
-        desktop = home / ".config" / "Claude" / "claude_desktop_config.json"
+        desktop = base / "Claude" / "claude_desktop_config.json"
     else:
         base = Path(os.getenv("XDG_CONFIG_HOME", str(home / ".config")))
         desktop = base / "Claude" / "claude_desktop_config.json"
@@ -1223,6 +1224,16 @@ def _codex_mcp_servers(
             record["args_count"] = len(args) if isinstance(args, list) else 0
             environment = entry.get("env")
             record["env_count"] = len(environment) if isinstance(environment, dict) else 0
+        elif isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"]:
+            record["transport"] = "http"
+            try:
+                parsed = urlsplit(entry["url"])
+                record["url_host"] = (
+                    (parsed.hostname + (f":{parsed.port}" if parsed.port else ""))[:200]
+                    if parsed.hostname else None
+                )
+            except ValueError:
+                record["url_host"] = None
         else:
             record["transport"] = "unknown"
         inventory.append(record)

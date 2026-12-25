@@ -125,8 +125,10 @@ collector.
 ### Claude Code
 
 Discovers `~/.claude/projects/**/*.jsonl` session transcripts, including
-per-session `subagents/*.jsonl` files, which import as separate Trails. Each
-file maps to one Trail keyed by its deterministic path identity. Supported
+per-session `subagents/*.jsonl` files. A Trail is keyed by the first
+`sessionId` reported in its records, falling back to the file path when none
+is reported: subagent files carrying their own session id import as separate
+Trails, and files sharing one session id merge into a single Trail. Supported
 records: `user` text blocks become `user.message`; `assistant` text blocks
 become `assistant.message` (provider `anthropic`); `tool_use`,
 `server_tool_use` and `mcp_tool_use` blocks become `tool.declared`; matching
