@@ -55,10 +55,10 @@ stop each one. These files can contain full prompts, tool arguments and
 results, file paths and repository details the CLIs chose to persist.
 The configuration-only MCP server inventory reads common MCP configuration
 files (Claude, Claude Desktop, VS Code, Gemini CLI, Codex and workspace
-`.mcp.json` locations). It reads argument and environment entries to count them,
-but does not retain their values; only sanitized server identities (names,
-transports, commands or URL hosts) and counts are recorded. It does not start
-or contact servers. Disable **Settings >
+`.mcp.json` locations). It reads argument, environment and header entries to
+count them, but does not retain their values. Only sanitized server identities
+(names, transports, commands or URL hosts) and those counts are recorded; no
+server is started or contacted. Disable **Settings >
 Recording > Record configured MCP server inventory** to stop it.
 
 Pi provider-reported thinking is excluded by default. Its separate opt-in may

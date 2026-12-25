@@ -119,6 +119,48 @@ def test_claude_imports_messages_tools_and_usage(
     assert report["models"][0]["cached_input_tokens"] == 3
 
 
+def test_claude_tool_use_only_turn_keeps_usage(settings, tmp_path):
+    # Regression: usage on an assistant turn with only tool_use blocks
+    # (no text block) must still be captured.
+    root = tmp_path / "user" / ".claude" / "projects" / "-synthetic-tool-turn"
+    root.mkdir(parents=True)
+    records = [
+        {"type": "user", "uuid": "u1", "parentUuid": None, "isSidechain": False,
+         "sessionId": "session-tool", "timestamp": "2026-01-01T00:00:01Z",
+         "message": {"role": "user", "content": [
+             {"type": "text", "text": "Run the tool"}]}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "isSidechain": False,
+         "sessionId": "session-tool", "timestamp": "2026-01-01T00:00:02Z",
+         "message": {"role": "assistant", "id": "msg_tool", "type": "message",
+                     "model": "fixture-claude", "stop_reason": "tool_use",
+                     "content": [
+                         {"type": "tool_use", "id": "toolu_t1", "name": "bash",
+                          "input": {"command": "echo hi"}},
+                     ],
+                     "usage": {"input_tokens": 7, "output_tokens": 4,
+                               "cache_read_input_tokens": 1}}},
+    ]
+    path = root / "session-tool.jsonl"
+    write_lines(path, records)
+    store = Store(settings.home)
+    collector = claude_code_collector(store, True, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.status == "watching"
+    exported = store.export(store.trails()["items"][0]["trail_id"])
+    kinds = [event["kind"] for event in exported["events"]]
+    assert sorted(kinds) == sorted([
+        "user.message", "tool.declared", "usage.reported",
+    ])
+    usage = next(event for event in exported["events"]
+                 if event["kind"] == "usage.reported")
+    assert usage["attributes"]["usage"] == {
+        "input_tokens": 7, "output_tokens": 4, "cache_read_input_tokens": 1,
+    }
+    report = Monitoring(store).report(MonitoringQuery())
+    assert report["summary"]["responses"] == 0
+    assert report["summary"]["reported_input_tokens"] == 8
+
+
 @pytest.mark.parametrize("retain", [True, False])
 def test_claude_malformed_line_degrades_then_recovers(settings, claude_source, retain):
     root, path = claude_source
@@ -500,6 +542,8 @@ def mcp_home(tmp_path: Path) -> Path:
     (home / ".codex").mkdir()
     (home / ".codex" / "config.toml").write_text(
         '[mcp_servers.node_repl]\ncommand = "node-repl"\nargs = []\nenv = {}\n'
+        '[mcp_servers.remote]\nurl = "https://remote.example.invalid:8443/mcp'
+        '?token=' + SECRET + '"\n'
     )
     (home / ".gemini" / "settings.json").write_text(json.dumps({
         "mcpServers": {"gserver": {"httpUrl": "https://g.example.invalid/sse",
@@ -521,7 +565,8 @@ def test_mcp_inventory_discovers_and_sanitizes(tmp_path, monkeypatch):
     scanner = McpInventoryScanner(store, workspace_roots=[str(workspace)])
     scanner.scan()
     by_name = {str(server["name"]): server for server in scanner.servers}
-    assert set(by_name) == {"filesafe", "proj-server", "node_repl", "gserver", "local"}
+    assert set(by_name) == {"filesafe", "proj-server", "node_repl", "remote",
+                            "gserver", "local"}
     assert by_name["filesafe"]["transport"] == "stdio"
     assert by_name["filesafe"]["source"] == "claude_code"
     assert by_name["filesafe"]["args_count"] == 2
@@ -530,6 +575,9 @@ def test_mcp_inventory_discovers_and_sanitizes(tmp_path, monkeypatch):
     assert by_name["proj-server"]["url_host"] == "mcp.example.invalid"
     assert by_name["node_repl"]["source"] == "codex"
     assert by_name["node_repl"]["transport"] == "stdio"
+    assert by_name["remote"]["source"] == "codex"
+    assert by_name["remote"]["transport"] == "http"
+    assert by_name["remote"]["url_host"] == "remote.example.invalid:8443"
     assert by_name["gserver"]["source"] == "gemini_cli"
     assert by_name["gserver"]["transport"] == "http"
     assert by_name["gserver"]["url_host"] == "g.example.invalid"
