@@ -4,6 +4,10 @@ Date: 2026-11-11. Status: offline/product phases 1-6 implemented and validated
 for review, with the baseline browser-suite limitations below. This is not a
 fully green browser/merge sign-off. Optional provider sampling remains approval-gated.
 Branch: `dev/cohere-threat-detection`.
+Dated snapshot: capacity/scan-revision statements below ("ten built-ins", "110
+rules total", behavioral scan revision 4) describe this document's date; the
+current library carries fourteen built-ins within a 120-rule bundle cap and
+behavioral scan revision 5. See [alert rules](ALERT_RULES.md).
 
 ## Goal and boundaries
 

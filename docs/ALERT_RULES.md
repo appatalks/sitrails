@@ -582,6 +582,16 @@ experimental detection was off does not qualify. Conflicting duplicate evidence
 for one antecedent causes abstention; the latest supported secret controls the
 association (latest-writer-wins), as in the other sequences.
 
+The antecedent test reuses the recorded output receipt path and inherits its
+evidence tiers: a recognized credential-format, private-key, or JWT receipt
+qualifies on its own, and a legacy broad-authorization receipt can also qualify
+when the capture-time experimental setting permits it. The antecedent is a
+fact of the recorded envelope, so an owner ignore on the **Secret pattern in
+recorded output** rule does not disqualify it; ignoring that alert hides the
+secret finding, not the retained receipt that later correlates with an egress
+call. To suppress the chain itself, ignore or disable the
+`secret-to-egress` rule directly.
+
 This is not proof that the secret was transmitted, uploaded, emailed, executed,
 delivered, or malicious; legitimate support and reporting work can match. The
 secret receipt lives in the recorded envelope, so a missing, discarded, or
@@ -1075,7 +1085,7 @@ import without changing the saved library. Existing findings and review decision
 are retained. The API's `PUT /api/alert-rules` performs this replacement;
 `POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-All ten built-ins are exported with `"detector": "builtin"` and an initially
+All fourteen built-ins are exported with `"detector": "builtin"` and an initially
 empty `conditions` array. Keep their IDs and detector unchanged. Their name,
 description, category, severity setting, and enabled state can be edited. Optional
 tool conditions narrow built-in matches; all must match available tool arguments.
@@ -1133,8 +1143,8 @@ copy these examples into a full export instead of importing this example alone.
 ### Export your library
 
 Select the downward-arrow **Export all rules and ignores** button. The downloaded
-bundle contains all ten built-ins, custom definitions, and current ignore
-entries, including disabled entries. A fresh library exports ten rules and two
+bundle contains all fourteen built-ins, custom definitions, and current ignore
+entries, including disabled entries. A fresh library exports fourteen rules and two
 default ignores. Runtime-only `builtin` and `version` fields are omitted so the
 document can be edited and reimported directly. Captured events, review decisions,
 and Trail suppressions are not exported. Outbound-origin policy and HTTP-tool
@@ -1147,7 +1157,7 @@ values.
 | Item | Limit |
 | --- | --- |
 | Saved library | 100 custom rules and 100 ignore entries; compact definitions and built-in overrides at most 128 KiB; unchanged built-ins do not consume override storage |
-| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, ten built-ins (110 rules total), and 100 ignores; empty bundles reset the library |
+| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, fourteen built-ins (120 rules total), and 100 ignores; empty bundles reset the library |
 | Conditions per rule | 1-10 for custom rules; 0-10 additional filters for built-ins |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |

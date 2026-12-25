@@ -112,6 +112,43 @@ def test_http_policy_settings_and_namespace_opt_in(settings, request, width):
 
 
 @pytest.mark.parametrize("width", [1540, 390])
+def test_workspace_roots_settings_round_trip(settings, request, width):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (app, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": width, "height": 900})
+                failures = []
+                page.on("pageerror", lambda failure: failures.append(str(failure)))
+                page.goto(base + "/#settings")
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                roots = page.locator("#setting-workspace-roots")
+                expect(roots).to_have_value("")
+                roots.fill("relative/path")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-error")).to_be_visible()
+                assert app.state.store.preferences() is None
+                roots.fill("/workspace/project/\n/tmp")
+                page.locator("#settings-save").click()
+                expect(page.locator("#settings-saved")).to_be_visible()
+                page.reload()
+                page.get_by_role("tab", name="Recording", exact=True).click()
+                expect(page.locator("#setting-workspace-roots")).to_have_value(
+                    "/workspace/project\n/tmp",
+                )
+                saved = app.state.store.preferences()
+                assert saved["workspace_roots"] == ["/workspace/project", "/tmp"]
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+                assert not failures
+            finally:
+                browser.close()
+
+
+@pytest.mark.parametrize("width", [1540, 390])
 def test_browser_brand_icon(settings, request, tmp_path, width):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")

@@ -102,7 +102,19 @@ policy fingerprint rather than request bodies or URL paths. Recorded request
 content remains subject to ordinary capture/retention/redaction limits.
 Policy/mapping edits queue bounded rescans without rewriting evidence or review
 decisions. Local redaction opt-out never disables threat inspection, and S3
-still sanitizes a separate outbound copy independently.
+still sanitizes a separate outbound copy independently. The new-destination
+rule's finding explanations embed the destination origin's host and port and
+consult the retained local URL index; no URL is fetched and bodies are not
+included.
+
+**Workspace roots** is an optional local detection preference of up to 20
+absolute directory paths. It does not read the filesystem, resolve symlinks, or
+watch directories; it only compares parseable recorded `cp`/`mv` destinations
+and shell redirect targets literally against the configured roots. Root paths
+are stored with settings and may reveal internal directory names; review them
+before sharing settings. They are not part of rule-library exports. Edits queue
+bounded rescans without rewriting evidence or review decisions, and the
+dependent rule stays silent while no root is configured.
 
 **Settings > Recording > Retain audit trails** controls routine event retention.
 When off, new Trails, payloads, relationships, alerts, and alert review decisions
