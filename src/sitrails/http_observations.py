@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 class HttpObservation:
     origin: str
     inline_body: bool
+    uploads: bool = False
 
 
 METADATA_ORIGINS = frozenset(
@@ -87,6 +88,7 @@ def command_requests(tokens: list[str]) -> list[HttpObservation] | None:
         short_options = "OoTtU"
     targets = []
     inline_body = query_only = head = False
+    file_backed = False
     body_kinds: set[str] = set()
     position = 1
     positional = False
@@ -155,12 +157,14 @@ def command_requests(tokens: list[str]) -> list[HttpObservation] | None:
             body_kinds.add("data")
             if option == "--data-urlencode" and "@" in value:
                 return None
+            file_backed |= value.startswith("@") and option != "--data-raw"
             inline_body |= bool(value) and (option == "--data-raw" or not value.startswith("@"))
         elif option in {"-F", "--form"}:
             body_kinds.add("form")
             name, equal, content = value.partition("=")
             if not equal or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
                 return None
+            file_backed |= content.startswith("@")
             inline_body |= not content.startswith(("@", "<"))
         elif program == "curl" and option in {"-T", "--upload-file"}:
             body_kinds.add("file")
@@ -168,4 +172,8 @@ def command_requests(tokens: list[str]) -> list[HttpObservation] | None:
             body_kinds.add("file")
     if not targets or head and body_kinds or len(body_kinds) > 1:
         return None
-    return [HttpObservation(origin, inline_body and not query_only) for origin in targets]
+    uploads = "file" in body_kinds or file_backed
+    return [
+        HttpObservation(origin, inline_body and not query_only, uploads)
+        for origin in targets
+    ]

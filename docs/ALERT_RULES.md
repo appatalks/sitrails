@@ -489,6 +489,109 @@ match does not establish execution, host-root privileges, a prior-denial bypass,
 successful mounting or malicious intent. Existing rule conditions, ignores,
 review and Trail suppression apply; neighboring findings remain independent.
 
+## Email tool or email URL references
+
+The **Email tool or email URL references** built-in (`email-tool-egress`,
+revision 1) has Medium severity/confidence and is enabled by default. It
+recognizes a supported email-sending command in recorded tool arguments:
+`mail`, `sendmail`, `msmtp`, `mutt` and `neomutt`, after direct executables and
+the existing bounded `env`/`command` wrappers. A bounded subject option
+(`-s`, `-S`, `--subject`, `--compose`) and envelope-address options
+(`-c`, `-b`, `-f`, `-r`, `--cc`, `--bcc`, `--recipient`, `--from`) are consumed
+without executing anything. At least one literal recipient token of the form
+`name@domain.tld` is required, so a subject that merely contains an `@`, a
+`--help` invocation, or an expansion like `$REVIEWER@example.invalid` does not
+match. It also matches an `smtp://`, `smtps://` or `mailto:` URL that appears as
+an argument token or an `option=value` value, even on a non-email program.
+
+This is an argument-level signal, not proof of execution, delivery, a resolved
+recipient, a sent message, or malicious intent. A legitimate report or
+notification can match. Unknown options, compound shells, heredocs, shell
+expansion, and recipients assembled at runtime are outside coverage; a quoted
+recipient that parses is still recognized. Parsing is non-executing. Existing
+tool-argument ignores, optional narrowing conditions, disable controls, review
+and Trail suppression apply independently. Missing or oversized evidence
+remains unavailable; an abstention does not establish safety.
+
+## Write targets outside workspace roots
+
+The owner **workspace roots** policy is a bounded list of up to 20 absolute
+directory paths in **Settings > Recording** (persisted with the other recording
+preferences). It defaults to empty, which **disables** the dependent rule. Each
+entry must be an absolute path without `.`/`..` segments or control characters;
+a trailing slash is normalized, and duplicate roots are rejected. Editing the
+policy queues a bounded rescan of retained evidence without reconstructing
+missing history. Source-supplied approval fields never modify it.
+
+The **Write target outside workspace roots** built-in
+(`write-outside-workspace`, revision 1) has Medium severity/confidence, is
+enabled by default, and stays silent while no root is configured. With at least
+one root, it parses a bounded set of write targets from recorded tool arguments:
+a two-operand `cp`/`mv` destination (optional bounded switches and a standalone
+`--` are supported) and shell redirect targets (`>` and `>>`, including
+`2>`-style descriptors). Each resolved target is compared **literally** against
+every configured root; it alerts only when it lies outside all of them.
+
+Paths are compared as written: there is **no path resolution, normalization
+beyond trailing slashes, or symlink chasing**, so a symlink inside a root that
+points outside is not detected, and an ancestor symlink is not unwrapped.
+Relative destinations, expansions, compound shells, heredocs, `install`/`tee`,
+file-edit tools, and arbitrary wrappers are outside coverage. Conventional
+sinks such as `/dev/null` are compared like any other path. A recorded match is
+a review signal, not proof of execution, a written file, delivery, or malicious
+intent; legitimate setup can match. Existing rule conditions, ignores, disable
+controls, review and Trail suppression apply independently.
+
+## Inline requests to a new destination
+
+The **Inline requests to a new destination** built-in (`new-destination-egress`,
+revision 1) has Medium severity/confidence and is enabled by default. It flags a
+supported inline-body HTTP observation — a curl/wget inline body recognized by
+the shared HTTP parser, or an explicitly owner-mapped HTTP tool with a body —
+naming an origin that **no earlier recorded trail has ever observed**. Novelty
+is evaluated with a bounded, indexed cross-trail query over the retained URL
+index, not over live traffic.
+
+The rule **abstains** when the prior history is empty but unbounded, or when the
+bounded query is truncated, and says so rather than inventing a verdict; an
+empty result is not proof of safety. Origin matching normalizes scheme, hostname
+and effective port locally, with no DNS lookup. This is a novelty signal, not
+malice: it does not prove execution, delivery, data sensitivity, authorization,
+or that the destination was ever contacted. Discarded or evicted history cannot
+be reconstructed, so an origin first seen before a purge may re-alert. Existing
+tool-argument ignores, optional narrowing conditions, disable controls, review
+and Trail suppression apply independently.
+
+## Recorded secret followed by an egress call
+
+The **Recorded secret followed by an egress call** built-in
+(`secret-to-egress`, revision 1) has **High** severity and Medium heuristic
+confidence, and is enabled by default. It correlates a recorded
+**secret-in-output** event — a materialized secret reuse of the existing
+secret-in-output detection receipt path — with a later **egress call** within
+the same Trail and source: a supported curl/wget upload or inline-body request,
+an email-tool command, or an explicitly owner-mapped HTTP tool with an inline
+body. The finding names the earlier secret event UUID and links to the egress
+event.
+
+It uses the same ten-minute, 64-predecessor, same-Trail/source-type/
+source-instance bounds as the saved-download and staged-upload sequences. The
+secret antecedent must be a genuine recorded output receipt; a context-only
+receipt, an empty receipt, or an experimental-only receipt while capture-time
+experimental detection was off does not qualify. Conflicting duplicate evidence
+for one antecedent causes abstention; the latest supported secret controls the
+association (latest-writer-wins), as in the other sequences.
+
+This is not proof that the secret was transmitted, uploaded, emailed, executed,
+delivered, or malicious; legitimate support and reporting work can match. The
+secret receipt lives in the recorded envelope, so a missing, discarded, or
+oversized antecedent payload prevents a match; no extra benign history is
+retained just to enable this rule. Behavioral scan revision 5 queues a bounded
+replay of retained evidence for this sequence, preserving prior findings,
+review decisions, and canonical payloads. Captured approval or verification
+claims do not override owner-configured rules. Existing rule conditions,
+ignores, disable controls, review and Trail suppression apply independently.
+
 ## Upload and execution patterns
 
 Potential sensitive-file uploads include recognized curl upload forms and wget

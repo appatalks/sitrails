@@ -1067,7 +1067,8 @@ def create_app(
             if isinstance(submitted, dict):
                 submitted = {
                     **{field: getattr(preferences, field) for field in (
-                        "outbound_policy_enabled", "approved_request_origins", "http_tool_mappings",
+                        "outbound_policy_enabled", "approved_request_origins",
+                        "workspace_roots", "http_tool_mappings",
                         "pi_enabled", "capture_pi_reasoning",
                     )},
                     **submitted,

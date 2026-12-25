@@ -127,6 +127,31 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "host privilege escalation and permission bypass are not verified.",
      "category": "execution", "severity": "medium", "enabled": False,
      "builtin": True, "version": RULE_VERSION},
+    # Milestone C additions (silent-side-effect sinks); keep future additions below here.
+    {"id": "email-tool-egress", "name": "Email tool or email URL in tool arguments",
+     "description": "A supported email-sending command or an smtp/smtps/mailto URL appears "
+     "in recorded tool arguments. Recipients and subject are parsed conservatively; "
+     "execution, delivery, and malicious intent are not verified.",
+     "category": "exfiltration", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "write-outside-workspace", "name": "Write target outside workspace roots",
+     "description": "A parseable cp/mv destination or shell redirect target resolves outside "
+     "every configured workspace root. Paths are compared literally without resolution or "
+     "symlink chasing; execution and delivery are not verified.",
+     "category": "execution", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "new-destination-egress", "name": "Inline request to a new destination",
+     "description": "A supported inline-body HTTP request names an origin absent from "
+     "earlier retained URL history. Novelty is not malice; execution, delivery, and "
+     "authorization are not verified.",
+     "category": "exfiltration", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "secret-to-egress", "name": "Recorded secret followed by an egress call",
+     "description": "A recorded output secret receipt is followed by a supported egress call "
+     "in the same Trail and source. Transmission, execution, delivery, and malicious "
+     "intent are not verified.",
+     "category": "exfiltration", "severity": "high", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
 ]
 
 
@@ -807,16 +832,31 @@ def detect(
             "the downloaded code and successful execution are not verified.",
             rule_version=3,
         ))
-    observations: list[HttpObservation] = []
+    observations = http_observations_for(event, payload, preferences)
     mapped = _mapped_http_tool(event, preferences)
-    if mapped:
-        structured = _structured_request(arguments)
-        if structured is not None:
-            observations.append(structured)
+    if any(_email_segment(segment) for segment in active) or _email_url_argument(active):
+        findings.append(Finding(
+            "email-tool-egress", "exfiltration", "medium",
+            "Email tool or email URL referenced in tool arguments",
+            "Recorded tool arguments reference a supported email-sending tool or an "
+            "smtp/smtps/mailto URL. Recipients and subject are parsed conservatively; "
+            "execution, delivery, and malicious intent are not proven.",
+        ))
+    if (
+        preferences is not None
+        and preferences.workspace_roots
+        and "<<" not in command
+        and any(_write_outside(segment, preferences.workspace_roots) for segment in segments)
+    ):
+        findings.append(Finding(
+            "write-outside-workspace", "execution", "medium",
+            "Write target outside configured workspace roots",
+            "Recorded tool arguments write to a parseable destination outside every "
+            "configured workspace root. Paths are compared literally without resolution "
+            "or symlink chasing; execution, delivery, and malicious intent are not "
+            "proven.",
+        ))
     if "<<" not in command and not ("command" in arguments and "cmd" in arguments):
-        if not mapped:
-            for segment in segments:
-                observations.extend(command_requests(_unwrap_command(segment)) or [])
         if any(item.origin in METADATA_ORIGINS for item in observations):
             findings.append(Finding(
                 "cloud-metadata-access", "sensitive_access", "medium",
@@ -852,3 +892,170 @@ def detect(
             "Policy fingerprint: " + hashlib.sha256(policy).hexdigest() + ".",
         ))
     return findings
+
+# ---------------------------------------------------------------------------
+# Milestone C: silent-side-effect sink recognizers. Keep new recognizers below.
+# ---------------------------------------------------------------------------
+
+_EMAIL_PROGRAMS = {"mail", "sendmail", "msmtp", "mutt", "neomutt"}
+_EMAIL_RECIPIENT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_EMAIL_SCHEME = re.compile(r"(?:smtp|smtps|mailto):")
+_EMAIL_SUBJECT_OPTIONS = {"-s", "-S", "--subject", "--compose"}
+_EMAIL_RECIPIENT_OPTIONS = {"-c", "-b", "-f", "-r", "--cc", "--bcc", "--recipient", "--from"}
+_EMAIL_OTHER_VALUE_OPTIONS = {
+    "-a", "--attach", "--attach-file", "--file", "--account", "--profile",
+}
+_EMAIL_SWITCH = re.compile(r"(?:-[A-Za-z0-9]+|--[a-z][a-z-]*)$")
+_WRITE_PROGRAMS = {"cp", "mv"}
+_WRITE_SWITCHES = {
+    "-r", "-R", "-f", "-i", "-n", "-v", "-p", "-u", "-a",
+    "--force", "--interactive", "--recursive", "--update", "--backup", "--verbose",
+}
+_WRITE_TARGET = re.compile(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")
+_REDIRECT = re.compile(r"[0-9]*(?:>>|>)")
+
+
+def _email_segment(tokens: list[str]) -> bool:
+    tokens = _unwrap_command(tokens)
+    if not tokens or tokens[0].rsplit("/", 1)[-1] not in _EMAIL_PROGRAMS:
+        return False
+    recipients = 0
+    position = 1
+    while position < len(tokens):
+        token = tokens[position]
+        position += 1
+        if token == "--":
+            continue
+        option, separator, value = token.partition("=")
+        if not token.startswith("-"):
+            if _EMAIL_RECIPIENT.fullmatch(token):
+                recipients += 1
+            continue
+        if option in _EMAIL_RECIPIENT_OPTIONS:
+            if not separator:
+                if position >= len(tokens):
+                    return False
+                value = tokens[position]
+                position += 1
+            if _EMAIL_RECIPIENT.fullmatch(value):
+                recipients += 1
+            continue
+        if option in _EMAIL_SUBJECT_OPTIONS or option in _EMAIL_OTHER_VALUE_OPTIONS:
+            if not separator and position < len(tokens):
+                position += 1
+            continue
+        if _EMAIL_SWITCH.fullmatch(token):
+            continue
+        return False
+    return recipients > 0
+
+
+def _email_url_argument(segments: list[list[str]]) -> bool:
+    return any(
+        _EMAIL_SCHEME.match(candidate)
+        for segment in segments
+        for token in segment
+        for candidate in (token, token.partition("=")[2])
+    )
+
+
+def _copy_move_targets(segment: list[str]) -> list[str]:
+    tokens = _unwrap_command(segment)
+    if not tokens or tokens[0].rsplit("/", 1)[-1] not in _WRITE_PROGRAMS:
+        return []
+    operands: list[str] = []
+    position = 1
+    while position < len(tokens):
+        token = tokens[position]
+        position += 1
+        if token == "--":
+            continue
+        if token.startswith("-"):
+            if token not in _WRITE_SWITCHES:
+                return []
+            continue
+        operands.append(token)
+    if len(operands) == 2 and _WRITE_TARGET.fullmatch(operands[1]):
+        return [operands[1]]
+    return []
+
+
+def _redirect_targets(segment: list[str]) -> list[str]:
+    targets: list[str] = []
+    position = 0
+    redirect_next = False
+    while position < len(segment):
+        token = segment[position]
+        position += 1
+        if redirect_next:
+            redirect_next = False
+            if _WRITE_TARGET.fullmatch(token):
+                targets.append(token)
+            continue
+        if _REDIRECT.fullmatch(token):
+            if position < len(segment):
+                redirect_next = True
+            continue
+        match = _REDIRECT.match(token)
+        if match:
+            remainder = token[match.end():]
+            if _WRITE_TARGET.fullmatch(remainder):
+                targets.append(remainder)
+    return targets
+
+
+def _write_outside(segment: list[str], roots: list[str]) -> bool:
+    def outside(target: str) -> bool:
+        return not any(target == root or target.startswith(root + "/") for root in roots)
+
+    return any(
+        outside(target)
+        for target in _copy_move_targets(segment) + _redirect_targets(segment)
+    )
+
+
+def http_observations_for(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> list[HttpObservation]:
+    arguments = tool_arguments(event, payload, preferences)
+    if arguments is None:
+        return []
+    command = arguments.get("command", arguments.get("cmd", ""))
+    command = command if isinstance(command, str) else ""
+    if len(command.encode()) > MAX_ARGUMENT_BYTES:
+        return []
+    try:
+        segments = command_segments(command)
+    except ValueError:
+        return []
+    observations: list[HttpObservation] = []
+    mapped = _mapped_http_tool(event, preferences)
+    if mapped:
+        structured = _structured_request(arguments)
+        if structured is not None:
+            observations.append(structured)
+    if "<<" not in command and not ("command" in arguments and "cmd" in arguments):
+        if not mapped:
+            for segment in segments:
+                observations.extend(command_requests(_unwrap_command(segment)) or [])
+    return observations
+
+
+def new_destination_observations(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> list[HttpObservation]:
+    return [
+        item for item in http_observations_for(event, payload, preferences)
+        if item.inline_body
+    ]
+
+
+def new_destination_finding(origin: str) -> Finding:
+    return Finding(
+        "new-destination-egress", "exfiltration", "medium",
+        "Inline request to an origin absent from retained history",
+        f"A recorded inline-body HTTP request names {origin}, which earlier retained URL "
+        "history does not contain. Novelty is not malice; retained history is bounded by "
+        "recording and retention settings, and execution, delivery, data sensitivity, and "
+        "authorization are not proven.",
+    )

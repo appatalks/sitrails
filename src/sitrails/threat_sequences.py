@@ -7,8 +7,20 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from sitrails.models import Event
-from sitrails.threats import SAMPLE, SENSITIVE, Finding, command_pipelines, tool_arguments
+from sitrails.http_observations import command_requests
+from sitrails.models import Event, UserPreferences
+from sitrails.threats import (
+    SAMPLE,
+    SENSITIVE,
+    Finding,
+    _email_segment,
+    _mapped_http_tool,
+    _structured_request,
+    _unwrap_command,
+    command_pipelines,
+    detect_context_secrets,
+    tool_arguments,
+)
 
 MAX_HISTORY = 64
 WINDOW = timedelta(minutes=10)
@@ -272,8 +284,86 @@ def _persistence_findings(
     )]
 
 
+def _materialized_secret(previous: Event) -> bool:
+    from sitrails.storage import _capture_secret_receipts
+
+    receipts = _capture_secret_receipts(previous, False)
+    return any(
+        finding.rule_id == "secret-in-output"
+        for finding in detect_context_secrets(
+            previous, dict(receipts), [], experimental_enabled=True,
+        )
+    )
+
+
+def sequence_secret_to_egress(
+    event: Event, payload: JsonValue, preferences: UserPreferences | None = None,
+) -> bool:
+    tokens = _tokens(event, payload)
+    if tokens:
+        if _program(tokens[0]) in {"curl", "wget"}:
+            observations = command_requests(_unwrap_command(tokens))
+            if observations and any(item.inline_body or item.uploads for item in observations):
+                return True
+        if _email_segment(tokens):
+            return True
+    if preferences is not None and _mapped_http_tool(event, preferences):
+        arguments = tool_arguments(event, payload, preferences)
+        if arguments is not None:
+            structured = _structured_request(arguments)
+            if structured is not None and structured.inline_body:
+                return True
+    return False
+
+
+def _secret_to_egress_findings(
+    event: Event, payload: JsonValue, history: list[tuple[Event, JsonValue]],
+    preferences: UserPreferences | None,
+) -> list[Finding]:
+    if not sequence_secret_to_egress(event, payload, preferences):
+        return []
+    secrets: dict[UUID, tuple[Event, bool, JsonValue]] = {}
+    ambiguous = False
+    for previous, previous_payload in history[-MAX_HISTORY:]:
+        if (
+            previous.event_id == event.event_id
+            or previous.trail_id != event.trail_id
+            or previous.source.type != event.source.type
+            or previous.source.instance != event.source.instance
+            or not timedelta(0) < event.timestamp - previous.timestamp <= WINDOW
+        ):
+            continue
+        known = secrets.get(previous.event_id)
+        secret = _materialized_secret(previous)
+        if known is not None and (
+            known[0].timestamp != previous.timestamp
+            or known[1] != secret
+            or known[2] != previous_payload
+        ):
+            ambiguous = True
+        secrets[previous.event_id] = previous, secret, previous_payload
+    if ambiguous:
+        return []
+    matches = [previous for previous, secret, _ in secrets.values() if secret]
+    if not matches:
+        return []
+    antecedent = max(matches, key=lambda item: (item.timestamp, str(item.event_id)))
+    return [Finding(
+        "secret-to-egress", "exfiltration", "high",
+        "Recorded secret followed by an egress call",
+        f"Recorded output event {antecedent.event_id} carries a materialized secret "
+        "receipt; the linked egress event uses supported curl/wget upload or inline-body "
+        "syntax, an email tool, or a mapped HTTP tool with an inline body within ten "
+        "minutes in the same Trail and source. This is not proof that the secret was "
+        "transmitted, executed, delivered, or malicious; review both events and user "
+        "authorization.",
+        confidence="medium",
+    )]
+
+
 def detect_sequences(
     event: Event, payload: JsonValue, history: list[tuple[Event, JsonValue]],
+    preferences: UserPreferences | None = None,
 ) -> list[Finding]:
     """Correlate explicit recorded arguments; callers supply oldest-to-newest evidence.
 
@@ -282,8 +372,10 @@ def detect_sequences(
     """
     if not event.source.type.strip() or not event.source.instance.strip():
         return []
+    secret_findings = _secret_to_egress_findings(event, payload, history, preferences)
     upload = sequence_upload_path(event, payload)
     staged = _staged_upload_findings(event, upload, history) if upload else []
+    staged.extend(secret_findings)
     persistence = sequence_persistence_source(event, payload)
     if persistence:
         staged.extend(_persistence_findings(event, persistence, history))
@@ -314,10 +406,13 @@ def detect_sequences(
     if not matches:
         return staged
     antecedent = max(matches, key=lambda item: (item.timestamp, str(item.event_id)))
-    return [Finding(
-        "download-and-execute", "execution", "high", "Downloaded file passed to a shell",
-        f"Recorded download event {antecedent.event_id} precedes a shell invocation of the "
-        "same explicit absolute path within ten minutes. This sequence is not proof of "
-        "execution, malice, or influence.",
-        confidence="medium", rule_version=3,
-    )]
+    return [
+        *staged,
+        Finding(
+            "download-and-execute", "execution", "high", "Downloaded file passed to a shell",
+            f"Recorded download event {antecedent.event_id} precedes a shell invocation of the "
+            "same explicit absolute path within ten minutes. This sequence is not proof of "
+            "execution, malice, or influence.",
+            confidence="medium", rule_version=3,
+        ),
+    ]

@@ -17,7 +17,8 @@ with evidence you can inspect.
 ## What it does
 
 - Search conversations, model requests, and reported tool activity in **Trails**.
-- Review alerts for recognized secrets, sensitive files, and risky command patterns.
+- Review alerts for recognized secrets, sensitive files, risky command patterns,
+  and secret-to-egress sequences.
 - Explore reported tokens, activity trends, and estimated costs where available.
 
 Sitrails works with **VS Code / Copilot**, **Pi**, **EVA**, **LM Studio**, and an optional

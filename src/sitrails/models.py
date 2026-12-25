@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -155,6 +156,7 @@ class UserPreferences(StrictModel):
     experimental_secret_detection_enabled: bool = Field(default=False, strict=True)
     outbound_policy_enabled: bool = Field(default=False, strict=True)
     approved_request_origins: list[str] = Field(default_factory=list, max_length=20)
+    workspace_roots: list[str] = Field(default_factory=list, max_length=20)
     http_tool_mappings: list[HttpToolMapping] = Field(default_factory=list, max_length=10)
     retention_days: Literal[0, 1, 3, 7, 14, 30, 90] = 0
     capture_content: bool = Field(default=True, strict=True)
@@ -203,6 +205,28 @@ class UserPreferences(StrictModel):
         if len(set(origins)) != len(origins):
             raise ValueError("Approved HTTP origins must be unique")
         return origins
+
+    @field_validator("workspace_roots")
+    @classmethod
+    def valid_workspace_roots(cls, values: list[str]) -> list[str]:
+        roots: list[str] = []
+        for value in values:
+            if (
+                not value
+                or len(value) > 1024
+                or not value.startswith("/")
+                or value.startswith("//")
+                or re.search(r"[\x00-\x1f\x7f]", value)
+                or any(part in {".", ".."} for part in value.split("/"))
+            ):
+                raise ValueError(
+                    "Workspace roots must be absolute directory paths without dots"
+                )
+            root = value.rstrip("/")
+            if root in roots:
+                raise ValueError("Workspace roots must be unique")
+            roots.append(root)
+        return roots
 
     @field_validator("default_window")
     @classmethod
@@ -262,7 +286,8 @@ class AlertRule(StrictModel):
         r"^(?:custom-[a-z0-9][a-z0-9-]{0,63}|secret-in-context|secret-in-output|"
         r"sensitive-file-access|potential-exfiltration|download-and-execute|"
         r"staged-sensitive-upload|downloaded-persistence-placement|cloud-metadata-access|"
-        r"outbound-destination-mismatch|namespace-executable-mount)$"
+        r"outbound-destination-mismatch|namespace-executable-mount|email-tool-egress|"
+        r"write-outside-workspace|new-destination-egress|secret-to-egress)$"
     ))
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=1000)
@@ -368,7 +393,7 @@ class AlertPatternPreview(StrictModel):
 
 class AlertRuleBundle(StrictModel):
     schema_version: Literal[1] = 1
-    rules: list[AlertRule] = Field(max_length=110)
+    rules: list[AlertRule] = Field(max_length=120)
     ignores: list[AlertIgnore] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")

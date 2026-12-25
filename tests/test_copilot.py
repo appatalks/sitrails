@@ -242,9 +242,15 @@ def test_metadata_collector_capture_to_alert(
     assert collector.state.status == "watching"
     assert path.read_bytes() == before
     report = store.threat_alerts(AlertQuery())
-    assert report["total"] == int(capture_payloads)
+    expected_rules = (
+        {"cloud-metadata-access"} if behavior == "metadata"
+        else {"outbound-destination-mismatch", "new-destination-egress"}
+    ) if capture_payloads else set()
+    assert {item["rule_id"] for item in report["items"]} == expected_rules
+    assert report["total"] == len(expected_rules)
     if capture_payloads:
-        alert = report["items"][0]
+        alert = next(item for item in report["items"]
+                     if item["rule_id"] != "new-destination-egress")
         assert alert["rule_id"] == (
             "cloud-metadata-access" if behavior == "metadata" else "outbound-destination-mismatch"
         )

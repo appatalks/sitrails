@@ -25,6 +25,7 @@ from uuid import UUID, uuid4, uuid5
 
 from pydantic import JsonValue
 
+from sitrails.http_observations import http_origin
 from sitrails.models import (
     Actor,
     AlertIgnore,
@@ -59,6 +60,7 @@ from sitrails.threat_sequences import (
     sequence_download_path,
     sequence_persistence_source,
     sequence_script_path,
+    sequence_secret_to_egress,
     sequence_upload_path,
 )
 from sitrails.threats import (
@@ -79,6 +81,8 @@ from sitrails.threats import (
     is_pi_reported_error,
     is_pi_reported_reasoning,
     is_pi_tool_progress,
+    new_destination_finding,
+    new_destination_observations,
     rule_version,
     tool_arguments,
 )
@@ -95,8 +99,9 @@ TRAIL_TYPE = """CASE
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
 SECRET_CONTEXT_SCAN_VERSION = "7"
-BEHAVIOR_SEQUENCE_SCAN_VERSION = "4"
+BEHAVIOR_SEQUENCE_SCAN_VERSION = "5"
 ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
+NOVELTY_HISTORY_LIMIT = 1000
 KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
 EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
 AUXILIARY_SECRET_RECEIPTS = frozenset({
@@ -1500,6 +1505,9 @@ class Store:
                             findings += detect_custom(
                                 target, payload, custom_rules, detection_preferences,
                             )
+                            findings += self._new_destination_findings(
+                                db, target, payload, detection_preferences,
+                            )
                             matches = self._sequence_findings(
                                 db, target, payload, recovered=event.kind == "capture.payload",
                             )
@@ -1573,6 +1581,53 @@ class Store:
                     logger.debug("Alert notification delivery failed", exc_info=True)
             return temporary_backlog or len(rows) == limit
 
+    def _new_destination_findings(
+        self, db: sqlite3.Connection, event: Event, payload: JsonValue,
+        preferences: UserPreferences,
+    ) -> list[Finding]:
+        origins = list(dict.fromkeys(
+            item.origin for item in new_destination_observations(event, payload, preferences)
+        ))
+        findings = []
+        for origin in origins:
+            if self._origin_history_status(db, origin, event) == "novel":
+                findings.append(new_destination_finding(origin))
+        return findings
+
+    def _origin_history_status(
+        self, db: sqlite3.Connection, origin: str, event: Event,
+    ) -> str:
+        scheme, _, destination = origin.partition("://")
+        host, _, port = destination.rpartition(":")
+        default = "443" if scheme == "https" else "80"
+        prefix = f"{scheme}://{host}" if port == default else destination
+        stamp = event.timestamp.isoformat()
+        identity = str(event.event_id)
+        rows = db.execute(
+            "SELECT u.url FROM url_observations u "
+            "JOIN url_index_events i ON i.event_id=u.event_id "
+            "WHERE (i.timestamp<? OR (i.timestamp=? AND i.event_id<>?)) AND u.url LIKE ? "
+            "ORDER BY u.url LIMIT ?",
+            (stamp, stamp, identity, prefix + "%", NOVELTY_HISTORY_LIMIT + 1),
+        ).fetchall()
+        if len(rows) > NOVELTY_HISTORY_LIMIT:
+            logger.debug(
+                "Novelty history for %s exceeded %d rows; abstaining", origin,
+                NOVELTY_HISTORY_LIMIT,
+            )
+            return "truncated"
+        if not rows:
+            prior = db.execute(
+                "SELECT 1 FROM url_index_events "
+                "WHERE timestamp<? OR (timestamp=? AND event_id<>?) LIMIT 1",
+                (stamp, stamp, identity),
+            ).fetchone()
+            return "novel" if prior is not None else "empty"
+        for row in rows:
+            if http_origin(row["url"]) == origin:
+                return "seen"
+        return "novel"
+
     def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
         reference = event.payload_ref
         unredacted = event.attributes.get("local_redaction") == "disabled"
@@ -1595,13 +1650,20 @@ class Store:
     def _sequence_findings(
         self, db: sqlite3.Connection, event: Event, payload: JsonValue, *, recovered: bool,
     ) -> list[tuple[Event, Finding]]:
+        detection_preferences = _detection_preferences(db)
+        secret_egress = sequence_secret_to_egress(event, payload, detection_preferences)
         candidates = [(event, payload)] if (
             sequence_script_path(event, payload) or sequence_upload_path(event, payload)
-            or sequence_persistence_source(event, payload)
+            or sequence_persistence_source(event, payload) or secret_egress
         ) else []
         scoped = (
             "SELECT envelope FROM events WHERE trail_id=? "
             "AND kind IN ('tool.declared','tool.started','tool.reported','tool.completed') "
+            "AND json_extract(envelope,'$.source.type')=? "
+            "AND json_extract(envelope,'$.source.instance')=? "
+        )
+        broad = (
+            "SELECT envelope FROM events WHERE trail_id=? "
             "AND json_extract(envelope,'$.source.type')=? "
             "AND json_extract(envelope,'$.source.instance')=? "
         )
@@ -1623,8 +1685,12 @@ class Store:
                     candidates.append((candidate, candidate_payload))
         matches: list[tuple[Event, Finding]] = []
         for candidate, candidate_payload in candidates:
+            history_scope = (
+                broad if sequence_secret_to_egress(candidate, candidate_payload,
+                                                   detection_preferences) else scoped
+            )
             previous = db.execute(
-                scoped + "AND timestamp>=? AND timestamp<? "
+                history_scope + "AND timestamp>=? AND timestamp<? "
                 "ORDER BY timestamp DESC,seq DESC LIMIT ?",
                 (*identity, (candidate.timestamp - WINDOW).isoformat(),
                  candidate.timestamp.isoformat(), MAX_HISTORY),
@@ -1634,7 +1700,7 @@ class Store:
                 antecedent = Event.model_validate_json(row["envelope"])
                 history.append((antecedent, self._threat_payload(db, antecedent)))
             matches.extend((candidate, finding) for finding in detect_sequences(
-                candidate, candidate_payload, history,
+                candidate, candidate_payload, history, detection_preferences,
             ))
         return matches
 
@@ -2065,6 +2131,7 @@ class Store:
                 )
                 + detect(target, body, detection_preferences)
                 + detect_custom(target, body, rules, detection_preferences)
+                + self._new_destination_findings(db, target, body, detection_preferences)
             )
         if any(finding.rule_id not in excluded
                and configured_finding(
@@ -3465,7 +3532,8 @@ class Store:
             if configured is not None:
                 previous = _detection_preferences(db)
                 if any(getattr(previous, field) != getattr(configured, field) for field in (
-                    "outbound_policy_enabled", "approved_request_origins", "http_tool_mappings",
+                    "outbound_policy_enabled", "approved_request_origins", "workspace_roots",
+                    "http_tool_mappings",
                 )):
                     db.execute(
                         "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
