@@ -1255,7 +1255,8 @@ class McpInventoryScanner:
                 if not isinstance(document, dict):
                     errors.append(f"{source}: configuration is not an object")
                     continue
-                _mcp_server_entries(document.get(key), source, inventory, seen, errors)
+                if key in document:
+                    _mcp_server_entries(document[key], source, inventory, seen, errors)
                 projects = document.get("projects")
                 if source == "claude_code" and isinstance(projects, dict):
                     for project in projects.values():

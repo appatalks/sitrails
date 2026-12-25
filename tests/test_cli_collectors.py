@@ -549,6 +549,8 @@ def test_mcp_inventory_discovers_and_sanitizes(tmp_path, monkeypatch):
 def test_mcp_inventory_missing_configs_are_quiet(tmp_path, monkeypatch):
     home = tmp_path / "empty-home"
     home.mkdir()
+    # A configuration file without the servers key is normal, not an error.
+    (home / ".claude.json").write_text(json.dumps({"projects": {}}))
     monkeypatch.setattr("sitrails.cli_sessions.Path.home", lambda: home)
     store = Store(tmp_path / "data")
     scanner = McpInventoryScanner(store)
@@ -556,6 +558,19 @@ def test_mcp_inventory_missing_configs_are_quiet(tmp_path, monkeypatch):
     assert scanner.status == "watching"
     assert scanner.servers == []
     assert scanner.errors == []
+
+
+def test_mcp_inventory_non_object_servers_value_degrades(tmp_path, monkeypatch):
+    home = tmp_path / "bad-home"
+    home.mkdir()
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": "nope"}))
+    monkeypatch.setattr("sitrails.cli_sessions.Path.home", lambda: home)
+    store = Store(tmp_path / "data")
+    scanner = McpInventoryScanner(store)
+    scanner.scan()
+    assert scanner.status == "degraded"
+    assert any("not an object" in error for error in scanner.errors)
+    assert scanner.servers == []
 
 
 def test_mcp_inventory_bounded_count(tmp_path, monkeypatch):
