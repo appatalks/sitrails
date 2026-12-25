@@ -127,7 +127,7 @@ export function createAgentGlass({api, node}) {
         }
       } else if (item.kind === "stream" || item.kind === "complete") {
         consumePayload(currentTurn(target), payload, item.timestamp);
-      } else if (["copilot_snapshot", "pi_snapshot"].includes(item.kind) && payload && typeof payload === "object") {
+      } else if (["copilot_snapshot", "pi_snapshot", "cli_snapshot"].includes(item.kind) && payload && typeof payload === "object") {
         if (typeof payload.request_id !== "string") continue;
         const snapshot = turn();
         snapshot.request_id = payload.request_id.length <= 512 ? payload.request_id : null;

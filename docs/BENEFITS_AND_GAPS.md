@@ -33,6 +33,10 @@ independently verify tool execution, or block threats.
 | --- | --- | --- | --- |
 | Saved Copilot sessions | Default local discovery, unless restricted | Supported native and SDK messages and reported tool activity | Only persisted evidence; not the complete effective model input |
 | Saved Pi sessions | Default local discovery, unless restricted | Supported saved messages, context, usage, and reported tool activity | Saved snapshots are not token-by-token or independent execution observation |
+| Claude Code sessions | Default local discovery, unless restricted | Saved transcripts, reported tool calls/results, and reported usage | The CLI's own account of its session; not independent observation |
+| Codex sessions | Default local discovery, unless restricted | Saved rollout transcripts, reported tools, and cumulative reported usage | Cumulative counters are reported snapshots, not per-call measurements |
+| Gemini CLI sessions | Default local discovery, unless restricted | Saved chat logs and chat-recording messages, reported tools and usage | Chat-recording shape verified against installed source and fixtures |
+| MCP server inventory | Default configuration scan, unless restricted | Configured server identities, transport, and command/URL host | Configuration-reported only; no execution or definition-to-call linking |
 | Pi live extension | One-time extension installation and Pi reload | Live text, reported tool activity, and opt-in provider-reported thinking | Bounded, best-effort delivery; not independent execution observation |
 | Copilot Chat OTLP | Receiver on by default; configure the editor exporter separately | Exported traces, usage, and optionally content | Extension-host and native Agent Host exporters are separate |
 | VS Code numeric usage | Explicit Settings opt-in | Allowlisted turn/model token totals and reported credits | Metadata only; not a transcript or per-call invoice |
@@ -49,16 +53,18 @@ untouched older archives are not automatically imported. See the
 ## Important Gaps
 
 - **Other apps and browser chats:** there are no dedicated built-in collectors
-  for Claude Code/Desktop, Codex, Gemini CLI, Cursor, or browser-based assistants.
+  for Claude Desktop, Cursor, or browser-based assistants. Claude Code, Codex,
+  and Gemini CLI session stores are covered by the CLI collectors above.
   A particular client may work through explicitly configured compatible routing
   or telemetry; verify it rather than assuming coverage.
 - **Remote execution:** local discovery does not inventory SSH hosts,
   containers, Codespaces, CI runners, or cloud/background workers. A local parent
   session does not establish visibility into its delegated work.
 - **Tool effects and MCP:** reported tool calls/results are not independent
-  filesystem, shell, or network observations. MCP transport capture, trusted
-  server inventory, definition-drift detection, and definition-to-call linking
-  are not implemented.
+  filesystem, shell, or network observations. The MCP inventory is
+  configuration-reported only: transport capture, trusted server attestation,
+  definition-drift detection, and definition-to-call linking are not
+  implemented.
 - **Other protocols:** the proxy does not implement the Responses API, native
   Anthropic/Gemini APIs, or realtime/WebSocket model sessions.
 - **Generic telemetry:** the OTLP adapter is Copilot-oriented, not a promise of

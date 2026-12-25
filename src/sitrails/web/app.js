@@ -5,7 +5,7 @@ import {createAlerts} from "./alerts.js";
 import {createStartupSettings} from "./startup-settings.js";
 import {createModelInspection, renderModelEvidence} from "./model-inspection.js";
 const $ = (id) => document.getElementById(id);
-const SOURCE_NAMES = {pi_session: "Pi", pi_live: "Pi live", copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", gguf_radar: "GGUF Radar", openai_proxy: "Model proxy", recorder: "Recorder"};
+const SOURCE_NAMES = {pi_session: "Pi", pi_live: "Pi live", copilot_session: "Copilot", copilot_otel: "Copilot Chat (OTLP)", vscode_usage: "VS Code usage metadata", claude_code_session: "Claude Code", codex_session: "Codex", gemini_cli_session: "Gemini CLI", eva_sqlite: "EVA", lmstudio_diagnostics: "LM Studio", gguf_radar: "GGUF Radar", openai_proxy: "Model proxy", recorder: "Recorder"};
 const LANES = {input: "Inputs", model: "Models / agents", tool: "Tools", memory: "Memory / artifacts", other: "Recording / other"};
 const DETAIL_KINDS = new Set(["capture.payload", "capture.coverage", "assistant.turn_start", "assistant.turn_end", "session.start", "session.resume", "session.idle", "session.shutdown", "usage.session"]);
 const state = {
@@ -268,6 +268,26 @@ async function refreshStatus() {
       node("p", `${collector.status} · ${collector.accepted_events} events · ${collector.coverage_gaps} gaps`),
       node("p", "Live events are reported by Pi, not independently verified."));
     if (collector.last_error) panel.append(node("p", collector.last_error, "redacted"));
+  }
+  for (const [key, title] of [["claude_code", "Claude Code saved sessions · read-only"], ["codex", "Codex saved sessions · read-only"], ["gemini_cli", "Gemini CLI saved sessions · read-only"]]) {
+    const collector = status[key];
+    if (!collector?.enabled) continue;
+    panel.append(node("h3", title),
+      node("p", `${collector.status} · ${collector.files} files · ${collector.imported_events} new events`),
+      node("p", `${collector.omitted_entries} unsupported entries omitted. Recently active saved transcripts are included; tool reports are the CLI's own record, not independent execution verification.`));
+    collector.errors.forEach((message) => panel.append(node("p", message, "redacted")));
+  }
+  if (status.mcp_inventory?.enabled) {
+    const inventory = status.mcp_inventory;
+    panel.append(node("h3", "MCP server inventory · configuration only"),
+      node("p", `${inventory.status} · ${inventory.servers.length} configured servers (limit ${inventory.limit})`),
+      node("p", inventory.scope));
+    for (const server of inventory.servers) {
+      panel.append(node("p", `${server.name} · ${server.transport} · ${server.source}` +
+        (typeof server.command === "string" ? ` · ${server.command}` : "") +
+        (typeof server.url_host === "string" ? ` · ${server.url_host}` : "")));
+    }
+    inventory.errors.forEach((message) => panel.append(node("p", message, "redacted")));
   }
   if (status.vscode_usage?.enabled) {
     panel.append(node("h3", "VS Code numeric usage · read-only"),
@@ -571,7 +591,7 @@ async function showSettings() {
   $("forwarding-health").textContent = "Checking forwarding status...";
   state.settings = await api("/api/settings");
   const preferences = prefs();
-  for (const [id, key] of [["setting-audit-trails", "audit_trails_enabled"], ["setting-redaction", "redaction_enabled"], ["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-pi", "pi_enabled"], ["setting-pi-reasoning", "capture_pi_reasoning"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
+  for (const [id, key] of [["setting-audit-trails", "audit_trails_enabled"], ["setting-redaction", "redaction_enabled"], ["setting-payloads", "capture_content"], ["setting-copilot", "copilot_enabled"], ["setting-pi", "pi_enabled"], ["setting-pi-reasoning", "capture_pi_reasoning"], ["setting-claude-code", "claude_code_enabled"], ["setting-codex", "codex_enabled"], ["setting-gemini-cli", "gemini_cli_enabled"], ["setting-mcp-inventory", "mcp_inventory_enabled"], ["setting-vscode-usage", "vscode_usage_enabled"], ["setting-copilot-reasoning", "capture_copilot_reasoning"], ["setting-eva", "eva_enabled"], ["setting-lmstudio", "lmstudio_enabled"]]) {
     $(id).checked = preferences[key];
     $(id).disabled = !state.settings.capabilities[key] || (["capture_copilot_reasoning", "capture_pi_reasoning"].includes(key) && !preferences.capture_content);
   }
@@ -696,6 +716,10 @@ $("settings-form").addEventListener("submit", async (event) => {
     retention_days: Number($("setting-retention").value),
     capture_content: $("setting-payloads").checked, copilot_enabled: $("setting-copilot").checked,
     pi_enabled: $("setting-pi").checked,
+    claude_code_enabled: $("setting-claude-code").checked,
+    codex_enabled: $("setting-codex").checked,
+    gemini_cli_enabled: $("setting-gemini-cli").checked,
+    mcp_inventory_enabled: $("setting-mcp-inventory").checked,
     capture_pi_reasoning: $("setting-pi-reasoning").checked,
     vscode_usage_enabled: $("setting-vscode-usage").checked,
     capture_copilot_reasoning: $("setting-copilot-reasoning").checked,

@@ -26,6 +26,12 @@ from sitrails import __version__
 from sitrails.agent_glass import AgentGlass
 from sitrails.autostart import LoginSettings, LoginStartup
 from sitrails.capture import CaptureFormatError
+from sitrails.cli_sessions import (
+    McpInventoryScanner,
+    claude_code_collector,
+    codex_collector,
+    gemini_cli_collector,
+)
 from sitrails.collector import IDLE_POLL_SECONDS, AutomaticCopilotCollector, CopilotCollector
 from sitrails.config import Settings
 from sitrails.eva import EvaCollector
@@ -171,6 +177,10 @@ def create_app(
         capture_content=settings.capture_content,
         copilot_enabled=settings.copilot_auto_discover or settings.copilot_sessions is not None,
         pi_enabled=settings.copilot_auto_discover,
+        claude_code_enabled=settings.copilot_auto_discover,
+        codex_enabled=settings.copilot_auto_discover,
+        gemini_cli_enabled=settings.copilot_auto_discover,
+        mcp_inventory_enabled=settings.copilot_auto_discover,
         eva_enabled=settings.eva_enabled,
         lmstudio_enabled=settings.lmstudio_enabled,
     )
@@ -183,6 +193,10 @@ def create_app(
         "capture_content": settings.capture_content,
         "copilot_enabled": defaults.copilot_enabled,
         "pi_enabled": settings.copilot_auto_discover,
+        "claude_code_enabled": settings.copilot_auto_discover,
+        "codex_enabled": settings.copilot_auto_discover,
+        "gemini_cli_enabled": settings.copilot_auto_discover,
+        "mcp_inventory_enabled": settings.copilot_auto_discover,
         "capture_pi_reasoning": settings.copilot_auto_discover and settings.capture_content,
         "vscode_usage_enabled": settings.copilot_auto_discover,
         "capture_copilot_reasoning": defaults.copilot_enabled and settings.capture_content,
@@ -245,6 +259,30 @@ def create_app(
         if preferences.pi_enabled else None
     )
     pi_live = PiLiveReceiver(pi, agent_glass, settings.max_body_bytes) if pi else None
+    cli_collectors = (
+        [
+            claude_code_collector(
+                store, preferences.capture_content, settings.max_body_bytes,
+                on_session_update=agent_glass.sync_cli,
+            ) if preferences.claude_code_enabled else None,
+            codex_collector(
+                store, preferences.capture_content, settings.max_body_bytes,
+                on_session_update=agent_glass.sync_cli,
+            ) if preferences.codex_enabled else None,
+            gemini_cli_collector(
+                store, preferences.capture_content, settings.max_body_bytes,
+                on_session_update=agent_glass.sync_cli,
+            ) if preferences.gemini_cli_enabled else None,
+        ]
+        if (
+            preferences.claude_code_enabled or preferences.codex_enabled
+            or preferences.gemini_cli_enabled
+        ) else []
+    )
+    mcp_inventory = (
+        McpInventoryScanner(store, preferences.workspace_roots)
+        if preferences.mcp_inventory_enabled else None
+    )
     pi_token = secrets.token_hex(32)
     pi_connection_published = False
     collector_lock = anyio.Lock()
@@ -338,6 +376,15 @@ def create_app(
             await anyio.to_thread.run_sync(pi.scan)
         if stop.is_set():
             return
+        for cli in cli_collectors:
+            if cli is not None:
+                await anyio.to_thread.run_sync(cli.scan)
+        if stop.is_set():
+            return
+        if mcp_inventory is not None:
+            await anyio.to_thread.run_sync(mcp_inventory.scan)
+        if stop.is_set():
+            return
         if pi_live is not None and not pi_live_waiters:
             await anyio.to_thread.run_sync(pi_live.expire)
         if stop.is_set():
@@ -369,7 +416,7 @@ def create_app(
         total = 0
         if collector is not None:
             total += collector.state.imported_events
-        for item in (pi, eva, lmstudio, vscode_usage):
+        for item in (pi, eva, lmstudio, vscode_usage, *cli_collectors):
             if item is not None:
                 total += item.imported_events
         return total
@@ -511,6 +558,8 @@ def create_app(
     app.state.collector = collector
     app.state.pi = pi
     app.state.pi_live = pi_live
+    app.state.cli_collectors = cli_collectors
+    app.state.mcp_inventory = mcp_inventory
     app.state.eva = eva
     app.state.lmstudio = lmstudio
     app.state.vscode_usage = vscode_usage
@@ -546,6 +595,8 @@ def create_app(
             or (collector is not None and collector.state.status == "degraded")
             or (pi is not None and pi.status == "degraded")
             or (pi_live is not None and pi_live.coverage_gaps > 0)
+            or any(cli is not None and cli.status == "degraded" for cli in cli_collectors)
+            or (mcp_inventory is not None and mcp_inventory.status == "degraded")
             or (eva is not None and eva.status == "degraded")
             or (lmstudio is not None and lmstudio.status == "degraded")
             or (vscode_usage is not None and vscode_usage.status == "degraded")
@@ -557,6 +608,11 @@ def create_app(
             observing.append("Copilot persisted messages and tool reports (read-only)")
         if pi is not None:
             observing.append("Pi persisted messages and tool reports (read-only)")
+        for cli in cli_collectors:
+            if cli is not None:
+                observing.append(f"{cli.label} persisted sessions and tool reports (read-only)")
+        if mcp_inventory is not None:
+            observing.append("Configured MCP server inventory (configuration-reported)")
         if pi_live is not None and pi_live.accepted:
             observing.append("Pi live extension events (session-reported)")
         if vscode_usage is not None:
@@ -573,6 +629,8 @@ def create_app(
             settings.proxy_enabled
             or collector is not None
             or pi is not None
+            or any(cli is not None for cli in cli_collectors)
+            or mcp_inventory is not None
             or eva is not None
             or lmstudio is not None
             or otel is not None
@@ -596,6 +654,30 @@ def create_app(
             "copilot": collector.disclosure() if collector else {"enabled": False},
             "pi": pi.disclosure() if pi else {"enabled": False},
             "pi_live": pi_live.disclosure() if pi_live else {"enabled": False},
+            "claude_code": (
+                next(
+                    cli.disclosure() for cli in cli_collectors
+                    if cli is not None and cli.label == "Claude Code"
+                ) if any(cli is not None and cli.label == "Claude Code" for cli in cli_collectors)
+                else {"enabled": False}
+            ),
+            "codex": (
+                next(
+                    cli.disclosure() for cli in cli_collectors
+                    if cli is not None and cli.label == "Codex"
+                ) if any(cli is not None and cli.label == "Codex" for cli in cli_collectors)
+                else {"enabled": False}
+            ),
+            "gemini_cli": (
+                next(
+                    cli.disclosure() for cli in cli_collectors
+                    if cli is not None and cli.label == "Gemini CLI"
+                ) if any(cli is not None and cli.label == "Gemini CLI" for cli in cli_collectors)
+                else {"enabled": False}
+            ),
+            "mcp_inventory": (
+                mcp_inventory.disclosure() if mcp_inventory else {"enabled": False}
+            ),
             "eva": eva.disclosure() if eva else {"enabled": False},
             "lmstudio": lmstudio.disclosure() if lmstudio else {"enabled": False},
             "vscode_usage": vscode_usage.disclosure() if vscode_usage else {"enabled": False},
@@ -622,7 +704,8 @@ def create_app(
             "otel_enabled": settings.otel_enabled,
             "observing": observing,
             "not_observing": [
-                "Independent MCP / filesystem / shell observation",
+                "Independent MCP transport / filesystem / shell observation; configured "
+                "MCP servers are inventoried, but their traffic is not observed",
                 "Arbitrary encrypted AI traffic or system-level interception",
                 "EVA memory retrieval influence unless explicitly recorded by its source",
             ],
@@ -1054,7 +1137,7 @@ def create_app(
     @app.put("/api/settings")
     async def update_settings(request: Request) -> dict[str, JsonValue]:
         nonlocal preferences, collector, pi, pi_live, pi_connection_published
-        nonlocal eva, lmstudio, vscode_usage
+        nonlocal eva, lmstudio, vscode_usage, cli_collectors, mcp_inventory
         if startup.restarting:
             raise HTTPException(409, "Restart is in progress; retry after reconnecting")
         body = bytearray()
@@ -1070,6 +1153,8 @@ def create_app(
                         "outbound_policy_enabled", "approved_request_origins",
                         "workspace_roots", "http_tool_mappings",
                         "pi_enabled", "capture_pi_reasoning",
+                        "claude_code_enabled", "codex_enabled", "gemini_cli_enabled",
+                        "mcp_inventory_enabled",
                     )},
                     **submitted,
                 }
@@ -1217,6 +1302,26 @@ def create_app(
                     vscode_usage = (
                         VSCodeUsageCollector(store) if desired.vscode_usage_enabled else None
                     )
+                    cli_collectors = [
+                        cli for cli in (
+                            claude_code_collector(
+                                store, desired.capture_content, settings.max_body_bytes,
+                                on_session_update=agent_glass.sync_cli,
+                            ) if desired.claude_code_enabled else None,
+                            codex_collector(
+                                store, desired.capture_content, settings.max_body_bytes,
+                                on_session_update=agent_glass.sync_cli,
+                            ) if desired.codex_enabled else None,
+                            gemini_cli_collector(
+                                store, desired.capture_content, settings.max_body_bytes,
+                                on_session_update=agent_glass.sync_cli,
+                            ) if desired.gemini_cli_enabled else None,
+                        ) if cli is not None
+                    ]
+                    mcp_inventory = (
+                        McpInventoryScanner(store, desired.workspace_roots)
+                        if desired.mcp_inventory_enabled else None
+                    )
                     eva = (
                         EvaCollector(
                             settings.eva_db,
@@ -1252,6 +1357,8 @@ def create_app(
                     app.state.collector = collector
                     app.state.pi = pi
                     app.state.pi_live = pi_live
+                    app.state.cli_collectors = cli_collectors
+                    app.state.mcp_inventory = mcp_inventory
                     app.state.eva = eva
                     app.state.lmstudio = lmstudio
                     app.state.vscode_usage = vscode_usage

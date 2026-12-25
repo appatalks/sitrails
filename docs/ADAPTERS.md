@@ -103,6 +103,94 @@ read/write counts are included in normalized input totals, and invalid reports
 remain invalid rather than being guessed. Provider-reported costs and usage
 from unsupported entry types are not captured.
 
+## Read-only CLI session collectors
+
+Three bounded collectors import the transcript stores written by common
+ coding CLIs. Each follows the Pi collector pattern: automatic discovery of
+recently active files, a 60-second idle poll, complete eligible-file import,
+bounded snapshots, signature-cache reuse for unchanged prefixes, and retry
+backoff (5 seconds doubling to 5 minutes) for failed snapshots. Files older
+than five minutes and untouched at startup are skipped. **Settings >
+Recording** toggles each collector independently; automatic discovery must
+also be enabled at startup. Saved files are read-only and never modified.
+
+All three normalize into version-1 `Event` values with `Evidence(type="
+reported")`: everything is what the CLI wrote about its own session, not
+independent observation of model calls or tool execution. Saved entries are
+not token-by-token streams. Discovery is bounded to 10,000 directory entries,
+depth 5, and 1,000 files per store; symlinked roots and entries are skipped.
+Oversized or malformed files degrade collector status without stopping the
+collector.
+
+### Claude Code
+
+Discovers `~/.claude/projects/**/*.jsonl` session transcripts, including
+per-session `subagents/*.jsonl` files, which import as separate Trails. Each
+file maps to one Trail keyed by its deterministic path identity. Supported
+records: `user` text blocks become `user.message`; `assistant` text blocks
+become `assistant.message` (provider `anthropic`); `tool_use`,
+`server_tool_use` and `mcp_tool_use` blocks become `tool.declared`; matching
+`tool_result` blocks become `tool.completed` linked by `tool_use_id`. Reported
+`usage` counters (raw Anthropic names, including cache read/write counts)
+become a `usage.reported` event; per-message reported model identity is
+labeled reported. `thinking` blocks are excluded by default and counted as
+omissions; `queue-operation`, `system`, and other unsupported record types are
+omitted and counted. Sidechain records are imported like primary records.
+Verified on this host against Claude Code session stores; line shapes observed
+in the wild (`uuid`, `parentUuid`, `sessionId`, `cwd`, `gitBranch`,
+`isSidechain`) are treated as optional.
+
+### Codex
+
+Discovers `~/.codex/sessions/**/*.jsonl` and `*.jsonl.zst` rollout files.
+Compressed rollouts require the `zstandard` reader and are decompressed with a
+64 MiB output cap. `session_meta` supplies the Trail identity, working
+directory and CLI version (reported). `response_item` messages become
+`user.message`/`assistant.message` from `input_text`/`output_text` blocks;
+`function_call`/`function_call_output` items become `tool.declared`/
+`tool.completed` linked by `call_id`. `thread_settings_applied` supplies the
+reported model and provider. `token_count` `total_token_usage` snapshots become
+`usage.session` events labeled `cumulative_session_model`:
+sitrails reports the CLI's cumulative counters as-is. Codex totals include
+reasoning output while `output_tokens` excludes it, so normalized totals stay
+consistent with input+output and the reported total is kept separately as a
+labeled receipt. `world_state` and other records are omitted and counted.
+
+### Gemini CLI
+
+Discovers `~/.gemini/tmp/<project-hash>/logs.json` and
+`chats/session-*.json` chat-recording documents. `logs.json` user entries
+become `user.message` events. Chat-recording documents import their message
+array: `user` messages become `user.message`, `gemini` messages become
+`assistant.message` (provider `google`) with reported `tokens` as a
+`usage.reported` event and `toolCalls` as `tool.declared`. A `logs.json`
+entry already covered by a chats file for the same session is omitted and
+counted, so the two files do not double-count requests.
+
+**Verification gap:** the host checked during development had an empty
+`chats` directory, so the chat-recording shape was verified against the
+installed gemini-cli source (`chatRecordingService.js`, `logger.js`) and
+synthetic fixtures rather than live files. Re-verify against a real
+installation before relying on Gemini coverage.
+
+### Configuration-only MCP server inventory
+
+A separate bounded scan records configured MCP server identities from common
+configuration locations: `~/.claude.json` (including per-project
+`mcpServers`), `~/.gemini/settings.json`, Claude Desktop configuration, VS
+Code / VS Code Insiders `mcp.json`, and up to 20 workspace `.mcp.json`
+files. Codex `[mcp_servers]` entries are read from `~/.codex/config.toml`.
+Each configuration file is read-only, capped at 8 MiB, and at most 100 server
+identities are retained overall. Only sanitized identities are kept: server
+name, source, transport (`stdio`, `http`, `sse`, or unknown), command string
+(for stdio, truncated to 200 characters) or URL host and port only, and
+argument, environment and header counts. No argument values, environment
+values, URL paths or query strings are stored, and no server is started or
+contacted. The inventory is configuration-reported: it
+does not prove a server ran, and definition-to-call linking for alerts is not
+implemented. It is exposed through `/api/status` (`mcp_inventory`) and the
+Settings page, and can be disabled independently.
+
 ## Read-only VS Code / Copilot collector
 
 Verified on 2026-10-04 against local structural metadata and public sources:

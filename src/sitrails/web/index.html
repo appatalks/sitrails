@@ -362,6 +362,12 @@
         <p>Reads recently active saved sessions and accepts events from the separately installed Pi extension. Tool reports are not independent execution verification.</p>
         <label><input id="setting-pi-reasoning" type="checkbox"> Capture Pi provider-reported thinking (opt-in)</label>
         <p>May include thinking hidden in Pi. Captured text is sensitive; hidden internal model reasoning is not inferred.</p>
+        <label><input id="setting-claude-code" type="checkbox"> Observe Claude Code sessions</label>
+        <label><input id="setting-codex" type="checkbox"> Observe Codex sessions</label>
+        <label><input id="setting-gemini-cli" type="checkbox"> Observe Gemini CLI sessions</label>
+        <p>Reads recently active saved transcripts from each CLI's local store. Tool reports are the CLI's own record, not independent execution verification.</p>
+        <label><input id="setting-mcp-inventory" type="checkbox"> Record configured MCP server inventory</label>
+        <p>Inventory of MCP server identities from common configuration files. Configuration-reported only; MCP transport traffic and definition-to-call linking are not observed.</p>
         <label><input id="setting-vscode-usage" type="checkbox"> Observe VS Code numeric usage metadata (opt-in)</label>
         <p>Reads only token totals, Copilot credit units, and correlation IDs from the host's usage tables. No transcript, file, terminal, or credential tables are read; this works with body capture off.</p>
         <label><input id="setting-copilot-reasoning" type="checkbox"> Capture visible Copilot reasoning (opt-in)</label>

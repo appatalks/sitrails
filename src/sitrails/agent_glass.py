@@ -447,6 +447,90 @@ class AgentGlass:
             session.updated_seq = self.cursor
         self._trim_sessions()
 
+    def sync_cli(self, batch: TrailImport) -> None:
+        """Mirror bounded saved-session snapshots for the AI coding CLI collectors."""
+        if not batch.events:
+            return
+        source = batch.events[0][0].source
+        if source.type not in {
+            "claude_code_session", "codex_session", "gemini_cli_session",
+        }:
+            return
+        prefix = source.type.split("_", 1)[0]
+        agent = source.name.removesuffix(" session").removesuffix(" chat log")
+        snapshots: dict[str, dict[str, JsonValue]] = {}
+        for event, payload in batch.events:
+            original = event.attributes.get("original_event_id")
+            key_source = original if isinstance(original, str) else str(event.event_id)
+            key = hashlib.sha256(key_source.encode()).hexdigest()
+            snapshot = snapshots.setdefault(key, {
+                "request_id": f"{prefix}:{key}", "status": event.status,
+            })
+            if event.kind == "user.message" and self.capture_content:
+                snapshot["input"] = self._content(payload)
+            elif event.kind == "assistant.message":
+                snapshot["status"] = event.status
+                if self.capture_content:
+                    snapshot["response"] = self._content(payload)
+            elif event.kind in {"tool.declared", "tool.completed"}:
+                tools = snapshot.setdefault("tools", [])
+                assert isinstance(tools, list)
+                tool: dict[str, JsonValue] = {
+                    "name": event.actor.name,
+                    "call_id": event.attributes.get("tool_call_id"),
+                    "status": (
+                        "requested" if event.kind == "tool.declared"
+                        else "reported error" if event.status == "error" else "reported result"
+                    ),
+                    "timestamp": event.timestamp.isoformat(),
+                    "timestamp_precision": (
+                        "model_response" if event.kind == "tool.declared" else "session_log"
+                    ),
+                }
+                if self.capture_content and isinstance(payload, dict):
+                    if event.kind == "tool.declared":
+                        tool["arguments"] = payload.get("arguments")
+                    else:
+                        tool["result"] = payload.get("content")
+                tools.append(tool)
+        if not snapshots:
+            return
+        selected = list(snapshots)[-MAX_PI_PREVIEW_ENTRIES:]
+        session_id = uuid5(batch.trail_id, f"sitrails:agent-glass:{prefix}")
+        session = self.sessions.get(session_id)
+        clean_model = sanitize(batch.model).value
+        assert isinstance(clean_model, str)
+        if session is None:
+            session = GlassSession(
+                session_id=session_id, trail_id=batch.trail_id, agent=agent,
+                model=clean_model, path=source.name, started_at=batch.started_at.isoformat(),
+                group_key=f"{prefix}:{batch.trail_id}", status="ok",
+            )
+            self.sessions[session_id] = session
+        previous_metadata = (session.status, session.active_requests, session.truncated)
+        previous_seq = session.updated_seq
+        previous_model = session.model
+        session.model = clean_model
+        session.last_activity = datetime.now(UTC)
+        session.truncated |= batch.truncated or len(snapshots) > MAX_PI_PREVIEW_ENTRIES
+        retained = {(batch.trail_id, key) for key in selected}
+        session.snapshot_signatures = {
+            key: value for key, value in session.snapshot_signatures.items()
+            if key in retained
+        }
+        for key in selected:
+            clean = sanitize(snapshots[key]).value
+            snapshot_key = (batch.trail_id, key)
+            signature = snapshot_signature(clean)
+            if session.snapshot_signatures.get(snapshot_key) != signature:
+                self._append(session, "cli_snapshot", clean)
+                session.snapshot_signatures[snapshot_key] = signature
+        self._publish_metadata_change(session, previous_metadata, previous_seq)
+        if session.updated_seq == previous_seq and session.model != previous_model:
+            self.cursor += 1
+            session.updated_seq = self.cursor
+        self._trim_sessions()
+
     def sync_copilot(self, batch: TrailImport) -> None:
         if not batch.events:
             return

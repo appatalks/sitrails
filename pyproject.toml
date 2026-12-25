@@ -18,6 +18,7 @@ dependencies = [
   "opentelemetry-api>=1.45.1,<2",
   "opentelemetry-proto>=1.30,<2",
   "uvicorn>=0.34,<1",
+  "zstandard>=0.23,<1",
 ]
 
 [project.scripts]

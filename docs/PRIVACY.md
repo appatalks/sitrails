@@ -46,6 +46,20 @@ actual memory use can be higher. Live and saved tool reports are not independent
 execution observations. Discovery and the live receiver are unavailable when
 automatic session discovery is disabled at startup.
 
+Automatic CLI discovery also reads recently active transcript files written by
+Claude Code (`~/.claude/projects`), Codex (`~/.codex/sessions`, including
+zstd-compressed rollouts) and Gemini CLI (`~/.gemini/tmp`), including earlier
+messages in those files. Disable **Settings > Recording > Observe Claude Code
+sessions**, **Observe Codex sessions** or **Observe Gemini CLI sessions** to
+stop each one. These files can contain full prompts, tool arguments and
+results, file paths and repository details the CLIs chose to persist.
+The configuration-only MCP server inventory reads common MCP configuration
+files (Claude, Claude Desktop, VS Code, Gemini CLI, Codex and workspace
+`.mcp.json` locations) and records sanitized server identities: names,
+transports, commands or URL hosts, and counts. It does not read argument or
+environment values, start, or contact servers. Disable **Settings >
+Recording > Record configured MCP server inventory** to stop it.
+
 Pi provider-reported thinking is excluded by default. Its separate opt-in may
 capture sensitive thinking text that Pi itself hides; it does not infer hidden
 internal model reasoning. Non-text Pi media remain excluded. The extension

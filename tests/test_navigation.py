@@ -294,6 +294,10 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
                 default_window="-36w",
                 copilot_enabled=False,
                 pi_enabled=False,
+                claude_code_enabled=False,
+                codex_enabled=False,
+                gemini_cli_enabled=False,
+                mcp_inventory_enabled=False,
             )
             response = await client.put("/api/settings", json=values)
             assert response.status_code == 200
@@ -323,6 +327,10 @@ async def test_settings_persist_pause_and_respect_startup_restrictions(settings,
             assert persisted["theme"] == "dark"
             assert persisted["default_window"] == "-36w"
             assert persisted["pi_enabled"] is False
+            assert persisted["claude_code_enabled"] is False
+            assert persisted["codex_enabled"] is False
+            assert persisted["gemini_cli_enabled"] is False
+            assert persisted["mcp_inventory_enabled"] is False
 
 
 async def test_experimental_secret_setting_defaults_validates_and_persists(settings):
