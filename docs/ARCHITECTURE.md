@@ -339,7 +339,7 @@ Outbound findings retain a policy fingerprint, not a request-body excerpt.
 Custom rule definitions are stored in local preferences, not canonical evidence.
 Their IDs use a reserved `custom-` prefix; built-in identities and specialized
 detectors remain fixed while owner-configured metadata, conditions and enabled
-state can be overridden. A bundle supports fourteen built-ins and 100 custom rules,
+state can be overridden. A bundle supports sixteen built-ins and 100 custom rules,
 with a 1 MiB import cap. `PUT` replaces the library atomically; `POST` adds
 definitions and rejects existing IDs. Duplicate IDs are rejected. Create,
 import, edit, and enable/disable reset scan progress in the same transaction so

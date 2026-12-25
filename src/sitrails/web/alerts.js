@@ -255,6 +255,8 @@ export function createAlerts({api, node, windowParams, formatTimestamp, openEvid
           "sensitive-file-access": "Recorded tool arguments reference a credential-bearing file.",
           "potential-exfiltration": "Recorded command requests an upload of a sensitive file.",
           "download-and-execute": "Recorded download piped to a shell or saved file passed to a shell. Execution is not confirmed.",
+          "action-after-unreviewed-content": "A tool action reused a distinctive string from prior tool output absent from recorded user messages. Influence and execution are not proven.",
+          "tool-definition-drift": "The recorded definition of a named tool changed between requests. Model-visible behavior change is not proven.",
         };
         const summary = alert.confidence === "low" && ["secret-in-context", "secret-in-output"].includes(alert.rule_id)
           ? "Legacy authorization-pattern match; credential evidence is insufficient."

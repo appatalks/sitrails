@@ -226,7 +226,7 @@ See [adapters](ADAPTERS.md), [event model](EVENT_MODEL.md),
 | Store and relationships | Immutable envelopes, content-addressed payloads, explicit typed relationships and derived alerts | More bounded correlation, eligibility/reason reporting and provenance checks | Shared Trail and timestamps are not causality; supplied IDs/relationships are not independently authenticated |
 | Review and recording policy | Owner-configured rules/ignores, separate review/suppression, bounded temporary retention | Tests for each new detector's interaction with these controls | Review is not action approval; evicted or previously discarded history cannot be reconstructed |
 
-Fourteen built-ins now cover context/output credential patterns, sensitive-file
+Sixteen built-ins now cover context/output credential patterns, sensitive-file
 access, direct potential uploads, download-to-shell patterns, staged uploads and
 downloaded artifacts copied into recognized startup locations, exact metadata
 requests, opt-in inline-body origin-policy mismatches, email-tool/email-URL

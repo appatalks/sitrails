@@ -4616,7 +4616,7 @@ def test_download_pipeline_redirections_and_wrappers(command, expected):
 
 def test_download_rule_metadata_and_upload_version():
     rules = {rule["id"]: rule for rule in BUILTIN_RULES}
-    assert len(rules) == 14
+    assert len(rules) == 16
     assert rules["downloaded-persistence-placement"]["version"] == 1
     assert rules["staged-sensitive-upload"]["version"] == 1
     assert rules["download-and-execute"]["version"] == 3

@@ -152,6 +152,21 @@ BUILTIN_RULES: list[dict[str, JsonValue]] = [
      "intent are not verified.",
      "category": "exfiltration", "severity": "high", "enabled": True,
      "builtin": True, "version": RULE_VERSION},
+    # Milestone D additions (injection shadow and definition drift); keep additions below.
+    {"id": "action-after-unreviewed-content", "name": "Action after unreviewed content",
+     "description": "A tool action reuses distinctive strings from recorded tool output that "
+     "appear in no recorded user message in the inspected 64-event Trail window. "
+     "Low-confidence review signal: older events are outside the window, and common "
+     "long words can match. Influence, execution, delivery, and intent are not proven.",
+     "category": "execution", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
+    {"id": "tool-definition-drift", "name": "Tool definition changed between requests",
+     "description": "The recorded definition of a named tool differs between model requests "
+     "of the same Trail and source. Full canonical JSON is compared for definitions up to "
+     "64 KiB; larger definitions abstain. Legitimate upgrades and reformatted metadata can "
+     "match; the definition the model actually saw and any behavior change are not proven.",
+     "category": "execution", "severity": "medium", "enabled": True,
+     "builtin": True, "version": RULE_VERSION},
 ]
 
 
@@ -1058,4 +1073,230 @@ def new_destination_finding(origin: str) -> Finding:
         "history does not contain. Novelty is not malice; retained history is bounded by "
         "recording and retention settings, and execution, delivery, data sensitivity, and "
         "authorization are not proven.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Milestone D: injection-shadow and tool-definition-drift recognizers.
+# Keep new recognizers below.
+# ---------------------------------------------------------------------------
+
+MAX_TOKEN_TEXT_BYTES = 65536
+TOKEN_MIN_LENGTH = 8
+TOKEN_LIMIT = 512
+MAX_DEFINITION_BYTES = 65536
+MAX_DEFINITION_TOOLS = 128
+MAX_DEFINITION_SET_BYTES = 1024 * 1024
+MAX_DEFINITION_NODES = 8192
+MAX_TEXT_NODES = 1024
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9]{7,}")
+
+
+def distinctive_tokens(text: str) -> frozenset[str]:
+    """Alphanumeric runs of at least TOKEN_MIN_LENGTH characters, up to TOKEN_LIMIT."""
+    return distinctive_token_scan(text)[0]
+
+
+def distinctive_token_scan(text: str) -> tuple[frozenset[str], bool]:
+    """Return bounded tokens and whether the full text fit both scan caps."""
+    if not text:
+        return frozenset(), True
+    tokens: dict[str, None] = {}
+    prefix, _, fits_bytes = _utf8_prefix(text, MAX_TOKEN_TEXT_BYTES)
+    complete = fits_bytes
+    for match in _TOKEN_RUN.finditer(prefix):
+        token = match.group()
+        if token in tokens:
+            continue
+        if len(tokens) >= TOKEN_LIMIT:
+            complete = False
+            break
+        tokens[token] = None
+    return frozenset(tokens), complete
+
+
+def argument_text(arguments: dict[str, JsonValue]) -> str:
+    """Bounded deterministic text from recorded tool arguments for token matching."""
+    encoded = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+    return _utf8_prefix(encoded, MAX_TOKEN_TEXT_BYTES)[0]
+
+
+def _utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, bool]:
+    """Return a prefix bounded by encoded UTF-8 bytes, without encoding all text."""
+    chars = 0
+    used_bytes = 0
+    for char in text:
+        size = len(char.encode("utf-8", errors="replace"))
+        if used_bytes + size > max_bytes:
+            return text[:chars], used_bytes, False
+        chars += 1
+        used_bytes += size
+    return text, used_bytes, True
+
+
+def payload_text(payload: JsonValue) -> str:
+    """Flatten a payload into bounded text without whole-object serialization."""
+    return _bounded_payload_text(payload)[0]
+
+
+def tool_output_text(payload: JsonValue) -> str:
+    """Extract bounded recorded output, excluding tool arguments and metadata."""
+    if isinstance(payload, dict):
+        for key in ("content", "result", "output", "text"):
+            if key in payload:
+                return payload_text(payload[key])
+        return ""
+    if isinstance(payload, (str, list)):
+        return payload_text(payload)
+    return ""
+
+
+def complete_payload_text(payload: JsonValue) -> str | None:
+    """Return text only if all payload text fit within the scan bounds."""
+    text, complete = _bounded_payload_text(payload)
+    return text if complete else None
+
+
+def _bounded_payload_text(payload: JsonValue) -> tuple[str, bool]:
+    pieces: list[str] = []
+    remaining = MAX_TOKEN_TEXT_BYTES
+    nodes = 0
+    complete = True
+
+    def append(text: str) -> None:
+        nonlocal remaining, complete
+        piece, used_bytes, fits = _utf8_prefix(text, remaining)
+        pieces.append(piece)
+        if not fits:
+            complete = False
+        remaining -= used_bytes
+
+    def visit(value: JsonValue, depth: int = 0) -> None:
+        nonlocal nodes, complete
+        if remaining <= 0 or nodes >= MAX_TEXT_NODES or depth > 16:
+            complete = False
+            return
+        nodes += 1
+        if isinstance(value, str):
+            append(value)
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                if remaining <= 0 or nodes >= MAX_TEXT_NODES:
+                    complete = False
+                    break
+                append(key)
+                visit(child, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                if remaining <= 0 or nodes >= MAX_TEXT_NODES:
+                    complete = False
+                    break
+                visit(item, depth + 1)
+
+    visit(payload)
+    return "".join(pieces), complete
+
+
+def tool_definition_entries(payload: JsonValue) -> list[tuple[str, str]] | None:
+    """(tool name, canonical JSON) per entry of a request payload's tools array.
+
+    Returns None when the payload carries no usable non-empty tools array or any
+    entry lacks a usable name; callers abstain rather than guess.
+    """
+    if not isinstance(payload, dict):
+        return None
+    tools = payload.get("tools")
+    if not isinstance(tools, list) or not tools or len(tools) > MAX_DEFINITION_TOOLS:
+        return None
+    entries: list[tuple[str, str]] = []
+    names: set[str] = set()
+    total_bytes = 0
+    for tool in tools:
+        if not isinstance(tool, dict) or not _definition_shape_is_bounded(tool):
+            return None
+        function = tool.get("function")
+        definition = function if isinstance(function, dict) else tool
+        name = definition.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            return None
+        name = name.strip()
+        if name in names:
+            return None
+        names.add(name)
+        canonical = json.dumps(tool, sort_keys=True, ensure_ascii=False, default=str)
+        try:
+            encoded_size = len(canonical.encode())
+        except UnicodeEncodeError:
+            return None
+        total_bytes += encoded_size
+        if encoded_size > MAX_DEFINITION_BYTES or total_bytes > MAX_DEFINITION_SET_BYTES:
+            return None
+        entries.append((name, canonical))
+    return entries
+
+
+def _definition_shape_is_bounded(value: JsonValue) -> bool:
+    """Reject oversized/deep schemas before canonical encoding their content."""
+    nodes = 0
+    text_chars = 0
+    pending: list[tuple[JsonValue, int]] = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        nodes += 1
+        if nodes > MAX_DEFINITION_NODES or depth > 16:
+            return False
+        if isinstance(item, str):
+            text_chars += len(item)
+            if len(item) > MAX_DEFINITION_BYTES or text_chars > MAX_DEFINITION_BYTES:
+                return False
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                text_chars += len(key)
+                if text_chars > MAX_DEFINITION_BYTES:
+                    return False
+                if nodes + len(pending) >= MAX_DEFINITION_NODES:
+                    return False
+                pending.append((child, depth + 1))
+        elif isinstance(item, list):
+            if nodes + len(pending) + len(item) > MAX_DEFINITION_NODES:
+                return False
+            pending.extend((child, depth + 1) for child in item)
+    return True
+
+
+def definition_hash(canonical: str) -> str:
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def tool_definition_drift_finding(
+    tool_name: str, source: str, baseline_event_id: str, baseline_seen: str,
+    baseline_hash: str, current_hash: str,
+) -> Finding:
+    return Finding(
+        "tool-definition-drift", "execution", "medium",
+        "Tool definition changed between recorded requests",
+        f"The recorded definition of tool '{tool_name}' for {source} differs from the "
+        f"earlier baseline recorded at event {baseline_event_id} ({baseline_seen}). "
+        f"Definition hash {baseline_hash[:12]} changed to {current_hash[:12]}. Hashes cover "
+        "full canonical JSON for definitions up to 64 KiB; larger definitions are skipped. "
+        "Legitimate upgrades and reformatted metadata can match; which definition the model "
+        "actually saw, and any behavior change, are not "
+        "proven.",
+    )
+
+
+def unreviewed_shadow_finding(
+    antecedent_event_id: str, antecedent_seen: str, token_count: int,
+) -> Finding:
+    return Finding(
+        "action-after-unreviewed-content", "execution", "medium",
+        "Tool action reused strings from unreviewed recorded content",
+        f"A recorded tool action reuses {token_count} distinctive alphanumeric run(s) of at "
+        f"least {TOKEN_MIN_LENGTH} characters from tool output captured at event "
+        f"{antecedent_event_id} ({antecedent_seen}). Matched text is omitted from this alert. "
+        "No matching run was found in user messages within the inspected 64-event Trail "
+        "window; older events are outside the window. Influence, execution, delivery, and "
+        "malicious intent are not proven; common long words can match, and a window with no "
+        "recorded user messages is evaluated as having none.",
+        confidence="low",
     )

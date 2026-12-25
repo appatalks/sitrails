@@ -291,7 +291,8 @@ class AlertRule(StrictModel):
         r"sensitive-file-access|potential-exfiltration|download-and-execute|"
         r"staged-sensitive-upload|downloaded-persistence-placement|cloud-metadata-access|"
         r"outbound-destination-mismatch|namespace-executable-mount|email-tool-egress|"
-        r"write-outside-workspace|new-destination-egress|secret-to-egress)$"
+        r"write-outside-workspace|new-destination-egress|secret-to-egress|"
+        r"action-after-unreviewed-content|tool-definition-drift)$"
     ))
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=1000)

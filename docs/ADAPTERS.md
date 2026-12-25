@@ -22,9 +22,10 @@ stream forms are forwarded but their body capture is omitted.
 ## Read-only Pi collector
 
 Automatic discovery checks `~/.pi/agent/sessions` for recently active JSONL
-session files. It polls every 60 seconds while idle and imports the complete eligible
-file, including older entries; untouched files older than five minutes at
-startup are skipped. **Observe Pi sessions and live events** controls both
+session files. Discovery polls every 60 seconds initially and backs off up to
+five minutes during sustained idle periods; new activity resets the backoff. It
+imports the complete eligible file, including older entries; untouched files older
+than five minutes at startup are skipped. **Observe Pi sessions and live events** controls both
 saved and live capture. Automatic discovery must also be enabled at startup.
 
 Session versions 2 and 3 supply user and assistant text, system-context
@@ -207,8 +208,9 @@ Verified on 2026-10-04 against local structural metadata and public sources:
 
 By default, discover standard VS Code/Insiders `User/workspaceStorage` and
 `~/.copilot/session-state` stores using filesystem metadata. Recheck for new
-sessions/workspaces every 60 seconds while idle. Known collection and threat-scan
-backlogs use the two-second housekeeping cadence. Only files saved within five minutes
+sessions/workspaces every 60 seconds initially, backing off up to five minutes
+during sustained idle periods; new activity resets the backoff. Known collection
+and threat-scan backlogs use the two-second housekeeping cadence. Only files saved within five minutes
 before startup or changed later are collected; older untouched archives remain
 unread. First capture of an eligible session includes its saved history.
 The modification-time rule identifies recently saved evidence, not proof a

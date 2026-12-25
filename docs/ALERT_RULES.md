@@ -602,6 +602,55 @@ review decisions, and canonical payloads. Captured approval or verification
 claims do not override owner-configured rules. Existing rule conditions,
 ignores, disable controls, review and Trail suppression apply independently.
 
+## Action after unreviewed recorded content
+
+The **Action after unreviewed content** built-in
+(`action-after-unreviewed-content`, revision 1) has Medium severity and **Low**
+confidence, and is enabled by default. It compares a later recorded tool action's
+arguments with earlier `tool.completed` payloads from the same source, within
+ten minutes and the latest 64 preceding events in the Trail. Only supported
+content/result/output/text fields count as tool output; recorded arguments and
+metadata are excluded. A match needs at least one shared alphanumeric run of
+eight or more characters that appears in no recorded user message within those
+64 events. User-message history is bounded to 32 records; if more are present, the
+detector abstains. Text scanning is bounded to 64 KiB, 1,024 values per payload,
+and 512 distinct tokens. Missing or over-limit user-message content or token
+sets also make the detector abstain rather than assume a token was absent. Tool
+payloads or arguments outside the supported shape do not produce a finding.
+
+This is an **injection-shadow review signal**, not evidence that untrusted
+content influenced the model. The alert records the antecedent event ID and a
+match count, not the matched text. Common long words can match; recorded user
+text, source coverage, and tool payloads may be incomplete. Older messages
+outside the 64-event window are not considered; a window without recorded user
+messages is evaluated as having none. The rule does not establish that an
+action executed, was delivered, or was malicious. It retains no extra content
+for the detector; evidence is read from existing event payloads. Behavioral scan
+revision 6 queues a bounded replay of retained evidence. Existing conditions,
+ignores, disable controls, review and Trail suppression apply independently.
+
+## Tool-definition drift
+
+The **Tool definition changed between recorded requests** built-in
+(`tool-definition-drift`, revision 1) has Medium severity/confidence and is
+enabled by default. It compares canonical JSON for each named tool in a recorded
+`model.request` payload's `tools` array, separately per Trail and source. The
+first usable definition is a baseline; a changed definition creates a finding
+and becomes the next baseline. A tool definition over 64 KiB, an aggregate tool set over 1 MiB, requests with
+more than 128 tools, duplicate or missing names, and unsupported payload shapes
+abstain.
+Only the schema hash and first/last event metadata are retained as detector
+state, not a second copy of the schema. That state is cleared when a Trail is
+purged or expires.
+
+This does not prove which definition the model actually received or that a
+schema change altered behavior. Legitimate upgrades and metadata changes can
+match. Adapters that do not record a usable tools array (including reported tool
+calls without a schema) abstain. The detector only compares recorded
+`model.request` snapshots; it does not enforce approval or pin definitions.
+Existing conditions, ignores, disable controls, review and Trail suppression
+apply independently.
+
 ## Upload and execution patterns
 
 Potential sensitive-file uploads include recognized curl upload forms and wget
@@ -1085,7 +1134,7 @@ import without changing the saved library. Existing findings and review decision
 are retained. The API's `PUT /api/alert-rules` performs this replacement;
 `POST /api/alert-rules` still adds new definitions and rejects existing IDs.
 
-All fourteen built-ins are exported with `"detector": "builtin"` and an initially
+All sixteen built-ins are exported with `"detector": "builtin"` and an initially
 empty `conditions` array. Keep their IDs and detector unchanged. Their name,
 description, category, severity setting, and enabled state can be edited. Optional
 tool conditions narrow built-in matches; all must match available tool arguments.
@@ -1143,8 +1192,8 @@ copy these examples into a full export instead of importing this example alone.
 ### Export your library
 
 Select the downward-arrow **Export all rules and ignores** button. The downloaded
-bundle contains all fourteen built-ins, custom definitions, and current ignore
-entries, including disabled entries. A fresh library exports fourteen rules and two
+bundle contains all sixteen built-ins, custom definitions, and current ignore
+entries, including disabled entries. A fresh library exports sixteen rules and two
 default ignores. Runtime-only `builtin` and `version` fields are omitted so the
 document can be edited and reimported directly. Captured events, review decisions,
 and Trail suppressions are not exported. Outbound-origin policy and HTTP-tool
@@ -1157,7 +1206,7 @@ values.
 | Item | Limit |
 | --- | --- |
 | Saved library | 100 custom rules and 100 ignore entries; compact definitions and built-in overrides at most 128 KiB; unchanged built-ins do not consume override storage |
-| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, fourteen built-ins (120 rules total), and 100 ignores; empty bundles reset the library |
+| Import file | 1 MiB to accommodate built-ins and JSON formatting; saved definitions still obey the 128 KiB limit; up to 100 custom rules, all sixteen built-ins (up to 116 entries), and 100 ignores; empty bundles reset the library |
 | Conditions per rule | 1-10 for custom rules; 0-10 additional filters for built-ins |
 | Values per condition | 1-20 |
 | Length per match value | 1-200 characters, not blank |

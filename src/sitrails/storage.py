@@ -71,12 +71,17 @@ from sitrails.threats import (
     KNOWN_SECRET_SIGNAL_CATEGORIES,
     RULE_VERSION,
     Finding,
+    argument_text,
     candidate_ignore_status,
+    complete_payload_text,
     condition_fields,
     configured_finding,
+    definition_hash,
     detect,
     detect_context_secrets,
     detect_custom,
+    distinctive_token_scan,
+    distinctive_tokens,
     ignored_rules,
     is_pi_reported_error,
     is_pi_reported_reasoning,
@@ -85,10 +90,14 @@ from sitrails.threats import (
     new_destination_observations,
     rule_version,
     tool_arguments,
+    tool_definition_drift_finding,
+    tool_definition_entries,
+    tool_output_text,
+    unreviewed_shadow_finding,
 )
 from sitrails.timewindow import time_bound, time_window
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 logger = logging.getLogger("sitrails")
 TRAIL_TYPE = """CASE
  WHEN EXISTS(SELECT 1 FROM events k WHERE k.trail_id=t.trail_id AND k.kind='eva.memory.snapshot')
@@ -99,9 +108,10 @@ TRAIL_TYPE = """CASE
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 EXPERIMENTAL_CAPTURE_ATTRIBUTE = "sitrails_experimental_secret_detection_enabled"
 SECRET_CONTEXT_SCAN_VERSION = "7"
-BEHAVIOR_SEQUENCE_SCAN_VERSION = "5"
+BEHAVIOR_SEQUENCE_SCAN_VERSION = "6"
 ALERT_RESET_BOUNDARY = "sitrails:internal:alert-reset-boundary"
 NOVELTY_HISTORY_LIMIT = 1000
+SHADOW_USER_MESSAGE_LIMIT = 32
 KNOWN_SECRET_RECEIPTS = frozenset(KNOWN_SECRET_SIGNAL_CATEGORIES)
 EXPERIMENTAL_SECRET_RECEIPTS = frozenset(EXPERIMENTAL_SECRET_SIGNAL_CATEGORIES)
 AUXILIARY_SECRET_RECEIPTS = frozenset({
@@ -881,6 +891,10 @@ class Store:
                 "WHERE event_id IN (SELECT event_id FROM expired_events)"
             )
             db.execute("DELETE FROM events WHERE event_id IN (SELECT event_id FROM expired_events)")
+            db.execute(
+                "DELETE FROM tool_definition_state WHERE trail_id IN "
+                "(SELECT trail_id FROM expired_trails)"
+            )
             db.execute("DELETE FROM trails WHERE trail_id IN (SELECT trail_id FROM expired_trails)")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1423,6 +1437,7 @@ class Store:
                     "UPDATE threat_scan SET last_seq=0,checked=0,tool_events=0,"
                     "evaluated=0,unavailable=0"
                 )
+                db.execute("DELETE FROM tool_definition_state")
                 db.execute(
                     "INSERT INTO preferences VALUES ('behavior-sequence-scan-version',?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1508,9 +1523,25 @@ class Store:
                             findings += self._new_destination_findings(
                                 db, target, payload, detection_preferences,
                             )
+                            findings += self._shadow_findings(
+                                db, target, payload, detection_preferences, row["seq"],
+                            )
                             matches = self._sequence_findings(
                                 db, target, payload, recovered=event.kind == "capture.payload",
                             )
+                elif target.kind == "model.request":
+                    try:
+                        request_payload = (
+                            self.objects.get(event.payload_ref) if event.payload_ref else None
+                        )
+                        if request_payload is not None and event.attributes.get(
+                            "local_redaction"
+                        ) == "disabled":
+                            request_payload = sanitize(request_payload).value
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        findings += self._tool_definition_findings(db, target, request_payload)
                 findings += detect_context_secrets(
                     context_target, dict(redactions), ignores, payload, experimental_enabled=True,
                 )
@@ -1627,6 +1658,143 @@ class Store:
             if http_origin(row["url"]) == origin:
                 return "seen"
         return "novel"
+
+    def _shadow_findings(
+        self, db: sqlite3.Connection, event: Event, payload: JsonValue,
+        preferences: UserPreferences, before_seq: int,
+    ) -> list[Finding]:
+        """Correlate a tool action with evidence in the preceding Trail window.
+
+        Inspect at most MAX_HISTORY preceding events. Matching same-source tool
+        output and user messages across the Trail may yield one low-confidence
+        finding. Missing or unsupported user evidence abstains.
+        """
+        arguments = tool_arguments(event, payload, preferences)
+        if arguments is None:
+            return []
+        action_tokens = distinctive_tokens(argument_text(arguments))
+        if not action_tokens:
+            return []
+        history_rows = db.execute(
+            "SELECT envelope FROM events WHERE trail_id=? AND seq<? "
+            "ORDER BY seq DESC LIMIT ?",
+            (str(event.trail_id), before_seq, MAX_HISTORY),
+        ).fetchall()
+        shared: set[str] = set()
+        matched: Event | None = None
+        user_events: list[Event] = []
+        for row in history_rows:
+            candidate = Event.model_validate_json(row["envelope"])
+            if candidate.kind == "user.message":
+                user_events.append(candidate)
+            if (
+                candidate.kind != "tool.completed"
+                or candidate.source.type != event.source.type
+                or candidate.source.instance != event.source.instance
+                or not timedelta(0) < event.timestamp - candidate.timestamp <= WINDOW
+            ):
+                continue
+            candidate_payload = self._threat_payload(db, candidate)
+            if candidate_payload is None:
+                continue
+            overlap = action_tokens & distinctive_tokens(tool_output_text(candidate_payload))
+            if not overlap:
+                continue
+            if matched is None or (
+                candidate.timestamp, str(candidate.event_id)
+            ) > (matched.timestamp, str(matched.event_id)):
+                matched = candidate
+                shared = set(overlap)
+        if not shared or matched is None:
+            return []
+        if len(user_events) > SHADOW_USER_MESSAGE_LIMIT:
+            logger.debug(
+                "Shadow user-message history for %s exceeded %d rows; abstaining",
+                event.trail_id, SHADOW_USER_MESSAGE_LIMIT,
+            )
+            return []
+        reviewed: set[str] = set()
+        for user_event in user_events:
+            user_payload = self._threat_payload(db, user_event)
+            if user_payload is None:
+                return []
+            user_text = complete_payload_text(user_payload)
+            if user_text is None:
+                logger.debug(
+                    "Shadow user-message text for %s exceeded scan bounds; abstaining",
+                    event.trail_id,
+                )
+                return []
+            user_tokens, complete_tokens = distinctive_token_scan(user_text)
+            if not complete_tokens:
+                logger.debug(
+                    "Shadow user-message tokens for %s exceeded scan bounds; abstaining",
+                    event.trail_id,
+                )
+                return []
+            reviewed |= user_tokens
+        shadow = sorted(shared - reviewed)
+        if not shadow:
+            return []
+        return [unreviewed_shadow_finding(
+            str(matched.event_id), matched.timestamp.isoformat(), len(shadow),
+        )]
+
+    def _tool_definition_findings(
+        self, db: sqlite3.Connection, event: Event, payload: JsonValue,
+    ) -> list[Finding]:
+        """Compare recorded tool definitions per Trail and source against stored state.
+
+        The first observed definition establishes a baseline; each later difference
+        yields one finding and re-baselines to the new definition. Payloads without
+        a usable tools array abstain.
+        """
+        entries = tool_definition_entries(payload)
+        if entries is None:
+            return []
+        findings: list[Finding] = []
+        seen: set[str] = set()
+        identity = (str(event.trail_id), event.source.type, event.source.instance)
+        stamp = event.timestamp.isoformat()
+        event_id = str(event.event_id)
+        source = f"{event.source.type}/{event.source.instance}"
+        for name, canonical in entries:
+            if name in seen:
+                continue
+            seen.add(name)
+            digest = definition_hash(canonical)
+            row = db.execute(
+                "SELECT definition_hash, first_event_id, first_seen "
+                "FROM tool_definition_state WHERE trail_id=? AND source_type=? "
+                "AND source_instance=? AND tool_name=?",
+                (*identity, name),
+            ).fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT INTO tool_definition_state "
+                    "(trail_id, source_type, source_instance, tool_name, definition_hash, "
+                    "first_event_id, first_seen, last_event_id, last_seen) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (*identity, name, digest, event_id, stamp, event_id, stamp),
+                )
+            elif row["definition_hash"] == digest:
+                db.execute(
+                    "UPDATE tool_definition_state SET last_event_id=?, last_seen=? "
+                    "WHERE trail_id=? AND source_type=? AND source_instance=? AND tool_name=?",
+                    (event_id, stamp, *identity, name),
+                )
+            else:
+                findings.append(tool_definition_drift_finding(
+                    name, source, str(row["first_event_id"]), str(row["first_seen"]),
+                    str(row["definition_hash"]), digest,
+                ))
+                db.execute(
+                    "UPDATE tool_definition_state SET definition_hash=?, first_event_id=?, "
+                    "first_seen=?, last_event_id=?, last_seen=? WHERE trail_id=? "
+                    "AND source_type=? AND source_instance=? AND tool_name=?",
+                    (digest, event_id, stamp, event_id, stamp, *identity, name),
+                )
+        return findings
 
     def _threat_payload(self, db: sqlite3.Connection, event: Event) -> JsonValue:
         reference = event.payload_ref
@@ -4003,6 +4171,7 @@ class TemporaryStore(Store):
                     "(SELECT event_id FROM events WHERE trail_id=?)", (trail_id,),
                 )
                 db.execute("DELETE FROM events WHERE trail_id=?", (trail_id,))
+                db.execute("DELETE FROM tool_definition_state WHERE trail_id=?", (trail_id,))
                 db.execute("DELETE FROM trails WHERE trail_id=?", (trail_id,))
                 referenced = {
                     row[0] for row in db.execute(
