@@ -9,20 +9,29 @@ export function initializeWorkspace({onError}) {
   };
   let requested = {trails: null, inspector: null};
   let drag = null;
-
+  let storage = null;
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (raw !== null) {
-      const saved = JSON.parse(raw);
-      if (!saved || !Object.keys(minimum).every((side) =>
-        saved[side] === null ||
-        (Number.isInteger(saved[side]) && saved[side] >= minimum[side] && saved[side] <= 1200)
-      )) throw new SyntaxError("Invalid panel widths");
-      requested = {trails: saved.trails, inspector: saved.inspector};
+    storage = window.localStorage;
+  } catch {}
+
+  if (storage) {
+    try {
+      const raw = storage.getItem(storageKey);
+      if (raw !== null) {
+        const saved = JSON.parse(raw);
+        if (!saved || !Object.keys(minimum).every((side) =>
+          saved[side] === null ||
+          (Number.isInteger(saved[side]) && saved[side] >= minimum[side] && saved[side] <= 1200)
+        )) throw new SyntaxError("Invalid panel widths");
+        requested = {trails: saved.trails, inspector: saved.inspector};
+      }
+    } catch (failure) {
+      onError(failure instanceof SyntaxError
+        ? "Saved panel sizes could not be restored. Default widths are being used."
+        : "Browser storage is unavailable. Default panel widths are being used.");
     }
-  } catch (failure) {
-    if (!(failure instanceof DOMException || failure instanceof SyntaxError)) throw failure;
-    onError("Saved panel sizes could not be restored. Default widths are being used.");
+  } else {
+    onError("Browser storage is unavailable. Default panel widths are being used.");
   }
 
   function sizes() {
@@ -62,10 +71,10 @@ export function initializeWorkspace({onError}) {
   }
 
   function save() {
+    if (!storage) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(requested));
-    } catch (failure) {
-      if (!(failure instanceof DOMException)) throw failure;
+      storage.setItem(storageKey, JSON.stringify(requested));
+    } catch {
       onError("Panel sizes changed, but this browser could not save them.");
     }
   }

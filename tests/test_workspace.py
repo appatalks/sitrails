@@ -29,7 +29,7 @@ def test_audit_retention_banner_and_period_settings(settings, request, width):
                 page.goto(base + "/#monitoring")
                 banner = page.locator("#audit-retention-banner")
                 expect(banner).to_be_visible()
-                expect(banner).to_contain_text("Monitoring usage are not retained")
+                expect(banner).to_contain_text("Temporary Trails.")
                 for section in ("trails", "agent-glass", "alerts", "monitoring"):
                     page.locator("#section-select").select_option(section)
                     if section in {"trails", "monitoring"}:
@@ -308,5 +308,38 @@ def test_workspace_reports_invalid_or_unavailable_browser_storage(settings, requ
                 expect(page.locator("#error")).to_contain_text(
                     "Panel sizes changed, but this browser could not save them"
                 )
+            finally:
+                browser.close()
+
+
+def test_navigation_survives_unavailable_local_storage(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    with serve(lambda port: create_app(replace(settings, port=port))) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1540, "height": 1000})
+                errors = []
+                page.on("pageerror", lambda failure: errors.append(str(failure)))
+                page.add_init_script(
+                    "Object.defineProperty(window, 'localStorage', {configurable: true, "
+                    "get() { throw new ReferenceError(\"Can't find variable: localStorag\"); }});"
+                )
+                page.goto(base)
+                expect(page.locator("#error")).to_contain_text("Browser storage is unavailable")
+                expected = {
+                    "monitoring": "#monitoring-section",
+                    "alerts": "#alerts-section",
+                    "agent-glass": "#agent-glass-section",
+                    "settings": "#settings-section",
+                    "trails": "#trail-workspace",
+                }
+                for section, target in expected.items():
+                    page.locator("#section-select").select_option(section)
+                    expect(page.locator(target)).to_be_visible()
+                assert not errors
             finally:
                 browser.close()
