@@ -774,6 +774,7 @@ def test_application_launch_starts_optional_tray_with_saved_configuration(
         start.assert_not_called()
 
 def test_launcher_rotates_oversized_log_before_launch(settings, monkeypatch):
+    import sys
     from unittest.mock import Mock
 
     from sitrails.launcher import LAUNCHER_LOG_ROTATION_BYTES, launch
@@ -805,6 +806,7 @@ def test_launcher_rotates_oversized_log_before_launch(settings, monkeypatch):
     monkeypatch.setattr("sitrails.launcher.find_spec", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.shutil.which", lambda name: None)
     monkeypatch.setattr("sitrails.launcher.webbrowser.open", lambda url: True)
+    monkeypatch.setitem(sys.modules, "webview", None)  # Test rotation, not a real desktop window.
     launch(str(settings.home))
     assert start.called
     assert (settings.home / "launcher.log.1").read_bytes() == oversized
