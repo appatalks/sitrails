@@ -9,6 +9,26 @@ export function createStartupSettings({api, node, showSettingsTab}) {
   let credentialsChanged = false;
   let loginReport = null;
   const purgeOperationKey = "sitrails-purge-operation";
+  function purgeStorage() {
+    try {return window.localStorage;}
+    catch {return null;}
+  }
+  function readPurgeOperationId() {
+    try {return purgeStorage()?.getItem(purgeOperationKey) ?? null;}
+    catch {return null;}
+  }
+  function savePurgeOperationId(operationId) {
+    try {
+      const storage = purgeStorage();
+      if (!storage) return false;
+      storage.setItem(purgeOperationKey, operationId);
+      return true;
+    } catch {return false;}
+  }
+  function removePurgeOperationId() {
+    try {purgeStorage()?.removeItem(purgeOperationKey);}
+    catch {}
+  }
   async function apiWithin(path, options, timeout) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -179,7 +199,7 @@ export function createStartupSettings({api, node, showSettingsTab}) {
     $("purge-result").hidden = !report.purge_result;
     if (report.purge_result) {
       showPurgeResult(report.purge_result);
-      if (["completed", "completed_with_warning", "failed_before_deletion"].includes(report.purge_result.status) && report.purge_result.operation_id === localStorage.getItem(purgeOperationKey)) localStorage.removeItem(purgeOperationKey);
+      if (["completed", "completed_with_warning", "failed_before_deletion"].includes(report.purge_result.status) && report.purge_result.operation_id === readPurgeOperationId()) removePurgeOperationId();
     }
     clearSecrets();
     void loadCredentials();
@@ -239,13 +259,18 @@ export function createStartupSettings({api, node, showSettingsTab}) {
     let operationId = null;
     try {
       if (purge) {
-        operationId = localStorage.getItem(purgeOperationKey) || crypto.randomUUID();
-        localStorage.setItem(purgeOperationKey, operationId);
+        operationId = readPurgeOperationId() || crypto.randomUUID();
+        if (!savePurgeOperationId(operationId)) {
+          throw new Error(
+            "Browser storage is unavailable, so this window cannot safely retry a purge. " +
+            "Use sitrails purge --confirm from a terminal."
+          );
+        }
       }
       const options = {method: "POST", ...(purge ? {headers: {"content-type": "application/json"}, body: JSON.stringify({confirm: "purge-local-events", operation_id: operationId})} : {})};
       const response = purge ? await apiWithin(`/api/${action}`, options, 15000) : await api(`/api/${action}`, options);
       if (purge && ["completed", "completed_with_warning", "failed_before_deletion"].includes(response.status)) {
-        localStorage.removeItem(purgeOperationKey);
+        removePurgeOperationId();
         $(`${action}-confirm-dialog`).close();
         showPurgeResult(response);
         return;
@@ -296,7 +321,7 @@ export function createStartupSettings({api, node, showSettingsTab}) {
         try {
           const result = await apiWithin(`/api/purge/${operationId}`, {}, 2000);
           if (["completed", "completed_with_warning", "failed_before_deletion"].includes(result.status)) {
-            localStorage.removeItem(purgeOperationKey);
+            removePurgeOperationId();
             $(`${action}-confirm-dialog`).close();
             showPurgeResult(result);
             return;

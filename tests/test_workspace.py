@@ -326,8 +326,19 @@ def test_navigation_survives_unavailable_local_storage(settings, request):
                 page.on("pageerror", lambda failure: errors.append(str(failure)))
                 page.add_init_script(
                     "Object.defineProperty(window, 'localStorage', {configurable: true, "
-                    "get() { throw new ReferenceError(\"Can't find variable: localStorag\"); }});"
+                    "get() { throw new ReferenceError(\"Can't find variable: localStorage\"); }});"
                 )
+
+                def completed_purge(route):
+                    response = route.fetch()
+                    report = response.json()
+                    report["startup"]["purge_result"] = {
+                        "status": "completed", "events": 0, "trails": 0,
+                        "objects": 0, "operation_id": "test-operation",
+                    }
+                    route.fulfill(response=response, json=report)
+
+                page.route("**/api/settings", completed_purge)
                 page.goto(base)
                 expect(page.locator("#error")).to_contain_text("Browser storage is unavailable")
                 expected = {
