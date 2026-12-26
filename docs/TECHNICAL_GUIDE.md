@@ -161,8 +161,10 @@ substantial CPU, memory, and disk bandwidth.
 
 For SUSPICIOUS or MALICIOUS results, **Review evidence** shows the recorded
 structural anomalies, overlay information and template findings when available.
-For conditional logic findings it also shows Radar's candidate trigger literals,
-required-absent literals, and reported branch text. These are bounded excerpts,
+Low-severity template findings are retained and shown in the report but do not
+independently change Radar's verdict. For conditional logic findings, it also
+shows Radar's candidate trigger literals, required-absent literals, and reported
+branch text. These are bounded excerpts,
 not the complete condition or proof of a payload or execution.
 The same summary is available in the Trail inspector for historical inspections.
 Metadata-only mode or the payload size limit can prevent detailed evidence from

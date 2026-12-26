@@ -24,7 +24,7 @@ from sitrails.capture import bounded_payload
 from sitrails.models import Actor, Event, Evidence, Relationship, Source, now
 from sitrails.storage import Store
 
-SUPPORTED_RADAR_VERSION = "0.1.7"
+SUPPORTED_RADAR_VERSION = "0.2.8"
 RADAR_DISTRIBUTION = "gguf-radar"
 RADAR_MODULE = "gguf_radar"
 EVENT_KIND = "inspection.model_file"
@@ -38,7 +38,7 @@ MAX_ITEMS = 100
 MAX_FOLDER_MODELS = 10_000
 MAX_FOLDER_DIRECTORIES = 100_000
 VERDICTS = ("CLEAN", "SUSPICIOUS", "MALICIOUS", "ERROR")
-SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "INFO")
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_TOKEN")
 EVIDENCE_RATIONALE = (
     "GGUF Radar heuristic static analysis of local file bytes and chat template text. "
