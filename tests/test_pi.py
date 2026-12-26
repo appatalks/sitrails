@@ -23,7 +23,7 @@ from sitrails.capture import identified
 from sitrails.models import AlertQuery
 from sitrails.pi import PiCollector, normalize, read_session
 from sitrails.pi_stream import PiLiveReceiver, install_extension, preview_text
-from sitrails.storage import Store
+from sitrails.storage import Store, canonical
 
 
 def write_records(path, records):
@@ -768,6 +768,121 @@ def test_pi_live_tool_progress_incomplete_credential_remains_benign(settings, pi
     store.scan_threats()
     alerts = store.threat_alerts(AlertQuery())
     assert not any(item["rule_id"] == "secret-in-output" for item in alerts["items"])
+
+
+def test_pi_live_tool_previews_are_pruned_when_stream_ends(settings, pi_source):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, settings.max_body_bytes, root=root),
+        glass, settings.max_body_bytes,
+    )
+    stream_id = str(uuid4())
+    frame = {
+        "version": 1, "type": "tool_start", "stream_id": stream_id, "sequence": 1,
+        "session_id": header["id"], "session_path": str(path),
+        "session_started_at": header["timestamp"], "message_id": str(uuid4()),
+        "model": "fixture-model", "text": "Checking ", "running": True,
+        "tool_call_id": "call-1", "tool_name": "bash",
+        "tool_arguments": {"command": "echo hello"},
+    }
+    receiver.ingest(frame)
+    assert len(receiver.tools) == 1
+    assert next(iter(receiver.tools))[1] == "call-1"
+    frame.update(type="end", sequence=2, running=False, tool_call_id=None,
+                 tool_name=None, tool_arguments=None)
+    receiver.ingest(frame)
+    assert receiver.tools == {}
+    assert len(receiver.completed) == 1
+    assert str(next(iter(receiver.completed))) == stream_id
+    # The final preview reached the glass view before the receiver pruned it.
+    assert "bash" in json.dumps(glass.snapshot())
+
+
+def test_pi_live_tool_previews_are_pruned_when_a_lost_stream_expires(
+    settings, pi_source, monkeypatch,
+):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    store = Store(settings.home)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, settings.max_body_bytes, root=root),
+        AgentGlass(True, settings.max_body_bytes), settings.max_body_bytes,
+    )
+    frame = {
+        "version": 1, "type": "tool_start", "stream_id": str(uuid4()), "sequence": 1,
+        "session_id": header["id"], "session_path": str(path),
+        "session_started_at": header["timestamp"], "message_id": str(uuid4()),
+        "model": "fixture-model", "text": "", "running": True,
+        "tool_call_id": "call-1", "tool_name": "bash",
+        "tool_arguments": {"command": "echo hello"},
+    }
+    with monkeypatch.context() as scoped:
+        scoped.setattr("sitrails.pi_stream.time.monotonic", lambda: 100.0)
+        receiver.ingest(frame)
+        assert len(receiver.tools) == 1
+        scoped.setattr("sitrails.pi_stream.time.monotonic", lambda: 131.0)
+        receiver.expire()
+    assert receiver.tools == {}
+
+
+def test_pi_live_tool_preview_eviction_burst_records_a_single_gap(settings, pi_source):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    store = Store(settings.home)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, settings.max_body_bytes, root=root),
+        AgentGlass(True, settings.max_body_bytes), 8192,
+    )
+    base = {
+        "version": 1, "type": "tool_start", "stream_id": str(uuid4()),
+        "session_id": header["id"], "session_path": str(path),
+        "session_started_at": header["timestamp"], "message_id": str(uuid4()),
+        "model": "fixture-model", "text": "", "running": True, "tool_name": "bash",
+    }
+    for index in range(20):
+        receiver.ingest({
+            **base, "sequence": index + 1, "tool_call_id": f"call-{index}",
+            "tool_arguments": {"command": f"echo {index}"},
+        })
+    assert receiver.disclosure()["coverage_gaps"] == 0
+    receiver.ingest({
+        **base, "sequence": 21, "tool_call_id": "call-large",
+        "tool_arguments": {"command": "x" * 6000},
+    })
+    disclosure = receiver.disclosure()
+    # One burst evicts many previews but records a single aggregated gap.
+    assert disclosure["coverage_gaps"] == 1
+    assert disclosure["last_error"] == "Pi live tool preview byte limit was reached"
+    assert sum(len(canonical(tool)) for tool in receiver.tools.values()) <= 8192
+    assert list(receiver.tools)[-1][1] == "call-large"
+
+
+def test_pi_live_tool_preview_budget_allows_two_megabytes(settings, pi_source):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    store = Store(settings.home)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, 2 * 1024 * 1024, root=root),
+        AgentGlass(True, 2 * 1024 * 1024), 2 * 1024 * 1024,
+    )
+    base = {
+        "version": 1, "type": "tool_start", "stream_id": str(uuid4()),
+        "session_id": header["id"], "session_path": str(path),
+        "session_started_at": header["timestamp"], "message_id": str(uuid4()),
+        "model": "fixture-model", "text": "", "running": True, "tool_name": "bash",
+    }
+    for index in range(5):
+        receiver.ingest({
+            **base, "sequence": index + 1, "tool_call_id": f"call-{index}",
+            "tool_arguments": {"command": "x" * (300 * 1024)},
+        })
+    disclosure = receiver.disclosure()
+    # Previews totalling ~1.5MB fit the raised budget without any eviction gap.
+    assert disclosure["coverage_gaps"] == 0
+    assert len(receiver.tools) == 5
 
 
 @pytest.mark.parametrize("source_type", ["pi_session", "pi_live"])

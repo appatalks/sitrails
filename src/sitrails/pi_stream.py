@@ -28,7 +28,7 @@ PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----")
 MAX_LIVE_STREAMS = 256
 MAX_CONFIRMED_ENTRIES = 1024
 MAX_LIVE_TOOLS = 256
-MAX_LIVE_TOOL_BYTES = 256 * 1024
+MAX_LIVE_TOOL_BYTES = 2 * 1024 * 1024
 LIVE_TIMEOUT_SECONDS = 30
 
 
@@ -169,6 +169,7 @@ class PiLiveReceiver:
         self.last_capture_content = collector.capture_content
         self.last_audit_enabled = collector.store.audit_trails_enabled
         self.last_capture_reasoning = glass.capture_pi_reasoning
+        self.last_gap_message: str | None = None
 
     def configure(self, collector: PiCollector, capture_reasoning: bool | None = None) -> None:
         reasoning = (
@@ -194,7 +195,9 @@ class PiLiveReceiver:
     def gap(self, message: str) -> None:
         self.coverage_gaps += 1
         self.last_error = message
-        logger.warning("Pi live capture: %s", message)
+        if message != self.last_gap_message:
+            self.last_gap_message = message
+            logger.warning("Pi live capture: %s", message)
 
     def _record_gap(
         self, trail_id: UUID, path: str, created: str, model: str, stream: UUID,
@@ -471,8 +474,11 @@ class PiLiveReceiver:
                 self.gap("Pi live tool preview exceeds its byte limit")
             self.tools.pop(tool_key, None)
             self.tools[tool_key] = tool
+            evicted = 0
             while sum(len(canonical(item)) for item in self.tools.values()) > budget:
                 self.tools.pop(next(iter(self.tools)))
+                evicted += 1
+            if evicted:
                 self.gap("Pi live tool preview byte limit was reached")
         if frame.type == "gap":
             message = "Pi extension reported lost live events"
@@ -505,6 +511,10 @@ class PiLiveReceiver:
                 self.confirmed_entries.pop((frame.stream_id, frame.message_id), None)
                 self.entry_results.pop((frame.stream_id, frame.message_id), None)
             self.completed.add(frame.stream_id)
+            self.tools = {
+                key: value for key, value in self.tools.items()
+                if key[0] != frame.stream_id
+            }
         else:
             self.completed.discard(frame.stream_id)
         self.sequences[frame.stream_id] = frame.sequence
@@ -520,6 +530,9 @@ class PiLiveReceiver:
             trail, _, model = self.active_streams.pop(stream)
             self.glass.interrupt_pi_live(trail, stream)
             self.completed.add(stream)
+            self.tools = {
+                key: value for key, value in self.tools.items() if key[0] != stream
+            }
             message = "Pi live stream stopped without a completion event"
             self.gap(message)
             _, path, created, _ = self.identities[stream]
