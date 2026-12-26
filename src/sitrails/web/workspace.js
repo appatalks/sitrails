@@ -26,12 +26,10 @@ export function initializeWorkspace({onError}) {
         requested = {trails: saved.trails, inspector: saved.inspector};
       }
     } catch (failure) {
-      onError(failure instanceof SyntaxError
-        ? "Saved panel sizes could not be restored. Default widths are being used."
-        : "Browser storage is unavailable. Default panel widths are being used.");
+      if (failure instanceof SyntaxError) {
+        onError("Saved panel sizes could not be restored. Default widths are being used.");
+      }
     }
-  } else {
-    onError("Browser storage is unavailable. Default panel widths are being used.");
   }
 
   function sizes() {
@@ -74,9 +72,7 @@ export function initializeWorkspace({onError}) {
     if (!storage) return;
     try {
       storage.setItem(storageKey, JSON.stringify(requested));
-    } catch {
-      onError("Panel sizes changed, but this browser could not save them.");
-    }
+    } catch {}
   }
 
   function resize(side, width, current) {

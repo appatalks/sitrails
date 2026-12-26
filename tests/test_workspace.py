@@ -275,7 +275,7 @@ def test_resizable_workspace_persists_widths_and_shows_trail_icons(settings, req
                 browser.close()
 
 
-def test_workspace_reports_invalid_or_unavailable_browser_storage(settings, request):
+def test_workspace_reports_invalid_saved_widths(settings, request):
     if not request.config.getoption("--browser-tests"):
         pytest.skip("Use --browser-tests after installing Chromium")
     from playwright.sync_api import expect, sync_playwright
@@ -295,19 +295,6 @@ def test_workspace_reports_invalid_or_unavailable_browser_storage(settings, requ
                 )
                 handle = page.get_by_role("separator", name="Resize Trails panel")
                 expect(handle).to_have_attribute("aria-valuenow", "245")
-                page.evaluate(
-                    """() => {
-                      Storage.prototype.setItem = () => {
-                        throw new DOMException('Storage blocked', 'SecurityError');
-                      };
-                    }"""
-                )
-                handle.focus()
-                page.keyboard.press("ArrowRight")
-                expect(handle).to_have_attribute("aria-valuenow", "255")
-                expect(page.locator("#error")).to_contain_text(
-                    "Panel sizes changed, but this browser could not save them"
-                )
             finally:
                 browser.close()
 
@@ -340,7 +327,7 @@ def test_navigation_survives_unavailable_local_storage(settings, request):
 
                 page.route("**/api/settings", completed_purge)
                 page.goto(base)
-                expect(page.locator("#error")).to_contain_text("Browser storage is unavailable")
+                expect(page.locator("#error")).to_be_hidden()
                 expected = {
                     "monitoring": "#monitoring-section",
                     "alerts": "#alerts-section",
