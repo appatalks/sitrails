@@ -9,9 +9,26 @@ export function createStartupSettings({api, node, showSettingsTab}) {
   let credentialsChanged = false;
   let loginReport = null;
   const purgeOperationKey = "sitrails-purge-operation";
+  // Native window engines can expose sessionStorage while localStorage is
+  // undefined or throws; the purge operation ID only needs to survive
+  // in-page retries, so fall back to any working store.
+  let purgeStore = null;
   function purgeStorage() {
-    try {return window.localStorage;}
-    catch {return null;}
+    if (purgeStore) return purgeStore;
+    const candidates = [];
+    try {candidates.push(window.localStorage);} catch {}
+    try {candidates.push(window.sessionStorage);} catch {}
+    for (const storage of candidates) {
+      try {
+        if (storage && typeof storage.setItem === "function") {
+          storage.setItem(`${purgeOperationKey}-probe`, "1");
+          storage.removeItem(`${purgeOperationKey}-probe`);
+          purgeStore = storage;
+          return storage;
+        }
+      } catch {}
+    }
+    return null;
   }
   function readPurgeOperationId() {
     try {return purgeStorage()?.getItem(purgeOperationKey) ?? null;}

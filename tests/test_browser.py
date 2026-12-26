@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import httpx
@@ -1747,5 +1748,50 @@ def test_model_inspection_continues_when_switching_sections(settings, request, t
                 page.locator("#section-select").select_option("gguf-radar")
                 expect(page.locator("#model-inspection-result")).to_contain_text(
                     "CLEAN", timeout=10000)
+            finally:
+                browser.close()
+
+
+def test_purge_falls_back_to_session_storage_without_browser_storage(settings, request):
+    if not request.config.getoption("--browser-tests"):
+        pytest.skip("Use --browser-tests after installing Chromium")
+    from playwright.sync_api import expect, sync_playwright
+
+    from sitrails.startup import StartupManager
+
+    startup = StartupManager(settings)
+    startup.restart = lambda: None
+    with serve(lambda port: create_app(replace(settings, port=port), startup=startup)) as (_, base):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                # Native window engines can expose sessionStorage while
+                # localStorage is undefined or throws (the 52ca382 guard path).
+                page.add_init_script(
+                    "Object.defineProperty(window, 'localStorage', {"
+                    " get() {throw new DOMException('The operation is insecure.',"
+                    " 'SecurityError');}, configurable: true});"
+                )
+                page.goto(base + "/#settings")
+                page.get_by_role("tablist", name="Settings sections").get_by_role(
+                    "tab", name="Storage", exact=True).click()
+                expect(page.locator("#purge-open")).to_be_enabled()
+                page.locator("#purge-open").click()
+                with page.expect_request(
+                    lambda req: req.method == "POST" and req.url.endswith("/api/purge")
+                ) as sent:
+                    page.locator("#purge-confirm").click()
+                body = json.loads(sent.value.post_data)
+                assert body["confirm"] == "purge-local-events"
+                assert body["operation_id"]
+                # The operation ID must persist through the fallback store so
+                # an interrupted purge can be retried idempotently.
+                assert page.evaluate(
+                    "sessionStorage.getItem('sitrails-purge-operation')"
+                ) == body["operation_id"]
+                purge_error = page.locator("#purge-error")
+                if purge_error.is_visible():
+                    assert "Browser storage is unavailable" not in purge_error.text_content()
             finally:
                 browser.close()
