@@ -119,11 +119,11 @@ def configure(monkeypatch, settings, port):
     return configured, opened
 
 
-def start_launch(home) -> tuple[threading.Thread, dict]:
+def start_launch(home, **options) -> tuple[threading.Thread, dict]:
     result: dict = {}
 
     def run():
-        result["value"] = launch(str(home))
+        result["value"] = launch(str(home), **options)
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -186,6 +186,36 @@ def test_launch_engine_failure_falls_back_to_browser(settings, monkeypatch, fake
     log = (configured.home / "launcher.log").read_text()
     assert "Synthetic engine failure" in log
     assert "sitrails[desktop-qt]" in log and "PyGObject" in log
+
+
+def test_native_only_alert_launch_uses_webview_without_browser(
+    settings, monkeypatch, fake_webview,
+):
+    port = free_port()
+    configured, opened = configure(monkeypatch, settings, port)
+    base = f"http://127.0.0.1:{port}"
+    with serve_on(port, create_app(configured)):
+        worker, result = start_launch(
+            configured.home, section="alerts", native_only=True,
+        )
+        assert fake_webview.started.wait(5), "Desktop window was not created"
+        assert len(fake_webview.windows) == 1
+        window = fake_webview.windows[0]
+        assert window.url == base + "/#alerts"
+        window.destroy()
+        worker.join(10)
+        assert not worker.is_alive()
+        assert result["value"] is None
+    assert opened == []
+
+
+def test_native_only_launch_never_falls_back_to_browser(settings, monkeypatch):
+    port = free_port()
+    configured, opened = configure(monkeypatch, settings, port)
+    monkeypatch.setitem(sys.modules, "webview", None)
+    with serve_on(port, create_app(configured)):
+        launch(str(configured.home), native_only=True)
+    assert opened == []
 
 
 def test_launch_browser_flag_skips_the_window(settings, monkeypatch, fake_webview):

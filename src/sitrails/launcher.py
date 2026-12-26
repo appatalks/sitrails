@@ -371,11 +371,19 @@ def _open_desktop_window(base: str, home: Path) -> bool | None:
         return True
 
 
-def launch(configuration_home: str, *, browser: bool = False) -> None:
+def launch(
+    configuration_home: str, *, browser: bool = False,
+    section: str | None = None, native_only: bool = False,
+) -> None:
     try:
+        if section not in {None, "alerts"}:
+            raise ValueError("Unsupported Sitrails desktop section")
+        if browser and native_only:
+            raise ValueError("Native-only launch cannot request browser mode")
         home = Path(configuration_home)
         settings = load_startup(home / "startup.json", replace(Settings.from_env(), home=home))
         base = f"http://127.0.0.1:{settings.port}"
+        target = base if section is None else f"{base}/#{section}"
 
         def start_background(command: str) -> subprocess.Popen[bytes]:
             private_dir(settings.home)
@@ -439,9 +447,14 @@ def launch(configuration_home: str, *, browser: bool = False) -> None:
         # Prefer a native window; hosted is None when the window is unavailable
         # (browser fallback), False when another window already hosts this data
         # directory (exit quietly), and True while this process hosts the window.
-        hosted = None if browser else _open_desktop_window(base, settings.home)
-        if hosted is None and not webbrowser.open(base):
-            raise RuntimeError(f"Open {base} in your browser")
+        hosted = None if browser else _open_desktop_window(target, settings.home)
+        if hosted is None:
+            if native_only:
+                raise RuntimeError(
+                    "The native Sitrails window is unavailable; install the desktop-qt extra"
+                )
+            if not webbrowser.open(target):
+                raise RuntimeError(f"Open {target} in your browser")
     except (OSError, ValueError, RuntimeError) as exc:
         if sys.platform == "win32":
             ctypes = import_module("ctypes")

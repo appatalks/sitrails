@@ -246,6 +246,11 @@ App, terminal, and login-started trays share one instance per recorder address o
 macOS/Linux. Without tray dependencies, the app still opens the dashboard; install
 `sitrails[tray]` to add the icon. Login startup stays opt-in and unchanged.
 
+The tray menu's **Open Sitrails** and **Open alerts** actions use the native
+window launcher; they do not open an external browser. If the native window is
+unavailable, the tray reports the problem rather than falling back to a browser.
+Use `sitrails open` or `sitrails launch --browser` when browser mode is desired.
+
 In the tray menu, **Quit Sitrails** gracefully stops recording and closes the
 tray and any open window within roughly half a minute. Active proxy calls block full
 shutdown until you retry after they finish. A failed shutdown leaves the tray

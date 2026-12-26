@@ -334,7 +334,7 @@ def main() -> None:
         if args.command == "tray":
             from sitrails.tray import run_tray
 
-            run_tray(base)
+            run_tray(base, state_directory=settings.home)
             return
         if args.command == "open":
             if not webbrowser.open(base):

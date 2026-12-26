@@ -309,10 +309,12 @@ def test_cli_tray_uses_saved_login_configuration(settings, tmp_path, monkeypatch
     save_startup(home / "startup.json", StartupSettings.from_settings(configured), configured)
     calls = []
     monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
-    monkeypatch.setattr("sitrails.tray.run_tray", calls.append)
+    monkeypatch.setattr(
+        "sitrails.tray.run_tray", lambda base, **kwargs: calls.append((base, kwargs))
+    )
     monkeypatch.setattr(sys, "argv", ["sitrails", "tray", "--home", str(home)])
     main()
-    assert calls == ["http://127.0.0.1:8765"]
+    assert calls == [("http://127.0.0.1:8765", {"state_directory": home})]
 
 
 @pytest.mark.parametrize("width", [1440, 390])

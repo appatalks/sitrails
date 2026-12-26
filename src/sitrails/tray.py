@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
 import threading
-import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -52,10 +53,30 @@ def run_tray(base: str, *, state_directory: Path | None = None) -> None:
     except FileLockContentionError:
         return
     with handle:
-        _run_tray(base)
+        _run_tray(base, directory)
 
 
-def _run_tray(base: str) -> None:
+def _open_native_window(home: Path, section: str | None = None) -> None:
+    code = (
+        "from sitrails.launcher import launch; "
+        f"launch({str(home)!r}, section={section!r}, native_only=True)"
+    )
+    executable = Path(sys.executable)
+    options: dict[str, Any] = {}
+    if sys.platform == "win32":
+        windowless = executable.with_name("pythonw.exe")
+        if windowless.is_file():
+            executable = windowless
+        options["creationflags"] = 0x08000000
+    else:
+        options["start_new_session"] = True
+    subprocess.Popen(
+        [str(executable), "-c", code], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options,
+    )
+
+
+def _run_tray(base: str, directory: Path) -> None:
     try:
         import pystray
         from PIL import Image, ImageDraw
@@ -111,10 +132,10 @@ def _run_tray(base: str) -> None:
             display(status)
 
     def open_alerts() -> None:
-        webbrowser.open(base + "/#alerts")
+        _open_native_window(directory, "alerts")
 
     def open_app() -> None:
-        webbrowser.open(base)
+        _open_native_window(directory)
 
     def quit_tray() -> None:
         stopped.set()

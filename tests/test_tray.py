@@ -10,7 +10,7 @@ from network import serve
 
 from sitrails.app import create_app
 from sitrails.models import Actor, Event, Source
-from sitrails.tray import UNAVAILABLE, TrayStatus, alert_status, run_tray
+from sitrails.tray import UNAVAILABLE, TrayStatus, _open_native_window, alert_status, run_tray
 
 
 @pytest.mark.parametrize(
@@ -110,6 +110,24 @@ def test_tray_ignores_low_confidence_legacy_secret_findings(settings):
             assert alert_status(client).color == "yellow"
 
 
+def test_tray_opens_dashboard_through_native_launcher(monkeypatch, tmp_path):
+    import sys
+
+    calls = []
+    monkeypatch.setattr(
+        "sitrails.tray.subprocess.Popen",
+        lambda command, **options: calls.append((command, options)),
+    )
+    _open_native_window(tmp_path, "alerts")
+    command, options = calls[0]
+    assert command[0] == sys.executable
+    assert "launch(" in command[2]
+    assert str(tmp_path) in command[2]
+    assert "section='alerts'" in command[2]
+    assert "native_only=True" in command[2]
+    assert options["stdin"] is not None
+
+
 def test_cli_tray_uses_configured_port(settings, monkeypatch):
     import sys
 
@@ -117,10 +135,12 @@ def test_cli_tray_uses_configured_port(settings, monkeypatch):
 
     calls = []
     monkeypatch.setattr("sitrails.cli.Settings.from_env", lambda: settings)
-    monkeypatch.setattr("sitrails.tray.run_tray", calls.append)
+    monkeypatch.setattr(
+        "sitrails.tray.run_tray", lambda base, **kwargs: calls.append((base, kwargs))
+    )
     monkeypatch.setattr(sys, "argv", ["sitrails", "--port", "8765", "tray"])
     main()
-    assert calls == ["http://127.0.0.1:8765"]
+    assert calls == [("http://127.0.0.1:8765", {"state_directory": settings.home})]
 
 
 @pytest.mark.parametrize("quit_mode", [
@@ -137,7 +157,7 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
     updated = threading.Event()
     quit_result = threading.Event()
     stopped_result = threading.Event()
-    opened = []
+    native_windows = []
     icons = []
     shutdown_requests = []
     original_client = httpx.Client
@@ -267,7 +287,10 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
         MenuItem=lambda text, action, **kwargs: SimpleNamespace(text=text, action=action),
     )
     monkeypatch.setitem(sys.modules, "pystray", backend)
-    monkeypatch.setattr("sitrails.tray.webbrowser.open", opened.append)
+    monkeypatch.setattr(
+        "sitrails.tray._open_native_window",
+        lambda home, section=None: native_windows.append((home, section)),
+    )
 
     def status(client):
         assert str(client.base_url) == "http://127.0.0.1:8765"
@@ -278,7 +301,10 @@ def test_native_tray_menu_polling_and_shutdown(monkeypatch, quit_mode, platform,
     drain_ui()
     if platform == "darwin":
         assert any(identity != main_thread for identity in dispatched_from)
-    assert opened == ["http://127.0.0.1:8765/#alerts", "http://127.0.0.1:8765"]
+    assert native_windows == [
+        (tmp_path / "tray-state", "alerts"),
+        (tmp_path / "tray-state", None),
+    ]
     assert icons[0].stopped
     assert len(shutdown_requests) == (2 if quit_mode.endswith("retry") else 1)
     assert not any(thread.name == "sitrails-tray" for thread in threading.enumerate())
@@ -298,7 +324,7 @@ def test_quit_menu_stays_responsive_during_shutdown_request(monkeypatch, tmp_pat
     shutdown_started = threading.Event()
     stopped = threading.Event()
     shutdown_requests = []
-    opened = []
+    native_windows = []
     main_thread = threading.get_ident()
     helpers = ModuleType("PyObjCTools.AppHelper")
     helpers.callAfter = queued.put
@@ -319,7 +345,10 @@ def test_quit_menu_stays_responsive_during_shutdown_request(monkeypatch, tmp_pat
         transport=httpx.MockTransport(handle), **kwargs,
     ))
     monkeypatch.setattr("sitrails.tray.alert_status", lambda client: TrayStatus("green", "Ready"))
-    monkeypatch.setattr("sitrails.tray.webbrowser.open", opened.append)
+    monkeypatch.setattr(
+        "sitrails.tray._open_native_window",
+        lambda home, section=None: native_windows.append((home, section)),
+    )
 
     class Menu:
         SEPARATOR = object()
@@ -350,7 +379,7 @@ def test_quit_menu_stays_responsive_during_shutdown_request(monkeypatch, tmp_pat
                 self.menu.items[3].action()
                 assert len(shutdown_requests) == 1
                 self.menu.items[1].action()
-                assert opened == ["http://127.0.0.1:8765"]
+                assert native_windows == [(tmp_path / "tray-state", None)]
                 release.set()
                 if platform == "darwin":
                     while not stopped.is_set():
@@ -398,7 +427,7 @@ def test_tray_preserves_lock_preparation_error(monkeypatch, tmp_path):
     def unavailable(path):
         raise failure
 
-    def unexpected_gui(address):
+    def unexpected_gui(address, directory):
         pytest.fail("Tray GUI must not start when lock preparation fails")
 
     monkeypatch.setattr("sitrails.storage.secure_file", unavailable)
@@ -413,7 +442,7 @@ def test_tray_single_instance_reuses_endpoint_and_releases_lock(monkeypatch, tmp
     calls = []
     base = "http://127.0.0.1:8765"
 
-    def first(address):
+    def first(address, directory):
         calls.append(address)
         run_tray(address, state_directory=tmp_path)
 
@@ -428,7 +457,7 @@ def test_tray_single_instance_keeps_separate_recorders_independent(monkeypatch, 
     monkeypatch.setattr("sitrails.tray.sys.platform", "darwin")
     calls = []
 
-    def first(address):
+    def first(address, directory):
         calls.append(address)
         if address.endswith(":8765"):
             run_tray("http://127.0.0.1:8766", state_directory=tmp_path)
