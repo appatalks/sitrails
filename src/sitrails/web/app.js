@@ -132,7 +132,7 @@ function selectSettingsTab(name) {
 for (const tab of settingsTabs) {
   $(`settings-tab-${tab}`).addEventListener("click", () => selectSettingsTab(tab));
 }
-document.querySelector(".settings-tabs").addEventListener("keydown", (event) => {
+$("settings-tabs").addEventListener("keydown", (event) => {
   const index = settingsTabs.findIndex((tab) => document.activeElement === $(`settings-tab-${tab}`));
   if (index < 0) return;
   let next;
