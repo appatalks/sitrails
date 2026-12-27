@@ -14,7 +14,7 @@ from test_copilot import CANARY, record, sdk_records, write_log
 
 from sitrails.agent_glass import AgentGlass
 from sitrails.collector import CopilotCollector
-from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
+from sitrails.copilot import CopilotAdapter
 from sitrails.models import Actor, Event, Source, TrailImport
 from sitrails.sdk_tail import MAX_BATCH_BYTES, checkpoint_key
 from sitrails.storage import Store, canonical
@@ -1161,7 +1161,7 @@ def test_large_archive_uses_bounded_reads_not_whole_file_guard(settings, sdk, mo
             item = record("system.message", {"content": "x" * (512 * 1024)}, 9)
             item["id"] = f"large-{index}"
             handle.write(json.dumps(item) + "\n")
-    assert path.stat().st_size > MAX_SESSION_BYTES
+    assert path.stat().st_size > 64 * 1024 * 1024
     monkeypatch.setattr(
         CopilotAdapter, "load",
         lambda *args: pytest.fail("SDK collector must not call the whole-file adapter"),

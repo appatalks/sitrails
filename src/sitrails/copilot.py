@@ -26,11 +26,18 @@ from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status
 from sitrails.redaction import parse_json
 
 try:
-    MAX_SESSION_BYTES = int(os.getenv("SITRAILS_MAX_SESSION_BYTES", str(128 * 1024 * 1024)))
+    MAX_SESSION_BYTES = int(os.getenv("SITRAILS_MAX_SESSION_BYTES", str(256 * 1024 * 1024)))
 except ValueError:
     raise ValueError("SITRAILS_MAX_SESSION_BYTES must be a positive integer") from None
 if MAX_SESSION_BYTES < 1:
     raise ValueError("SITRAILS_MAX_SESSION_BYTES must be a positive integer")
+try:
+    MAX_SESSION_AGE_DAYS = int(os.getenv("SITRAILS_MAX_SESSION_AGE_DAYS", "5"))
+except ValueError:
+    raise ValueError("SITRAILS_MAX_SESSION_AGE_DAYS must be a positive integer") from None
+if MAX_SESSION_AGE_DAYS < 1:
+    raise ValueError("SITRAILS_MAX_SESSION_AGE_DAYS must be a positive integer")
+MAX_SESSION_AGE_SECONDS = MAX_SESSION_AGE_DAYS * 24 * 60 * 60
 MAX_EVENTS = 10000
 MAX_FILES = 1000
 AGENT = "VS Code / Copilot"

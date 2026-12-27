@@ -15,7 +15,7 @@ from test_s3_forwarding import FakeS3
 
 from sitrails.agent_glass import AgentGlass
 from sitrails.collector import CopilotCollector
-from sitrails.copilot import MAX_SESSION_BYTES, CopilotAdapter
+from sitrails.copilot import CopilotAdapter
 from sitrails.models import AlertQuery
 from sitrails.native_tail import MAX_BATCH_BYTES
 from sitrails.s3_forwarding import S3Forwarder
@@ -490,7 +490,7 @@ def test_large_native_snapshot_streams_without_whole_file_cap(
         for _ in range(66):
             handle.write(b"x" * (1024 * 1024))
         handle.write(b'"}}' + (b"}\n" if suffix == ".jsonl" else b""))
-    assert path.stat().st_size > MAX_SESSION_BYTES
+    assert path.stat().st_size > 64 * 1024 * 1024
     monkeypatch.setattr(
         CopilotAdapter, "load",
         lambda *args: pytest.fail("Native collector must not use whole-file loading"),

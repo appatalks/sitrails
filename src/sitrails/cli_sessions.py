@@ -38,7 +38,15 @@ from sitrails.capture import (
     timestamp,
 )
 from sitrails.collector import IDLE_POLL_SECONDS
-from sitrails.copilot import MAX_EVENTS, MAX_FILES, MAX_SESSION_BYTES, log_entries, read_session
+from sitrails.copilot import (
+    MAX_EVENTS,
+    MAX_FILES,
+    MAX_SESSION_AGE_DAYS,
+    MAX_SESSION_AGE_SECONDS,
+    MAX_SESSION_BYTES,
+    log_entries,
+    read_session,
+)
 from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status, TrailImport, now
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import Store, canonical
@@ -917,9 +925,10 @@ class CliSessionCollector:
             _check_store_overlap(self.store, paths[0].parent)
         context = self.context_store(paths) if self.context_store is not None else None
         eligible = []
+        cutoff = time.time() - MAX_SESSION_AGE_SECONDS
         for path in paths:
             info = path.stat(follow_symlinks=False)
-            if (
+            if info.st_mtime >= cutoff and (
                 info.st_mtime >= self.since or path in self._signatures
                 or path in self._failures
             ):
@@ -1037,6 +1046,7 @@ class CliSessionCollector:
             "partial_files": self.partial_files, "omitted_entries": self.omitted_entries,
             "errors": [error for error in self.errors], "last_scan": self.last_scan,
             "poll_seconds": IDLE_POLL_SECONDS, "recent_seconds": RECENT_SECONDS,
+            "max_session_age_days": MAX_SESSION_AGE_DAYS,
         }).value
         assert isinstance(value, dict)
         return value

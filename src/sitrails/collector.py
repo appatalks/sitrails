@@ -14,7 +14,13 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from sitrails.capture import CaptureFormatError
-from sitrails.copilot import MAX_FILES, CollectorState, CopilotAdapter
+from sitrails.copilot import (
+    MAX_FILES,
+    MAX_SESSION_AGE_DAYS,
+    MAX_SESSION_AGE_SECONDS,
+    CollectorState,
+    CopilotAdapter,
+)
 from sitrails.models import TrailImport, now
 from sitrails.native_tail import NativeTailer
 from sitrails.redaction import sanitize
@@ -139,19 +145,21 @@ class CopilotCollector:
                 # VS Code prefers the mutation log when both formats exist.
                 logged = {path.stem for path in paths if path.suffix == ".jsonl"}
                 paths = [p for p in paths if p.suffix == ".jsonl" or p.stem not in logged]
+            cutoff = time.time() - MAX_SESSION_AGE_SECONDS
+            eligible = []
+            for path in paths:
+                modified = path.stat(follow_symlinks=False).st_mtime
+                if modified < cutoff:
+                    continue
+                if self.since is None or (
+                    modified >= self.since or path in self._signatures
+                    or self.store.source_checkpoint(
+                        checkpoint_key(path), db=checkpoint_db,
+                    ) is not None
+                ):
+                    eligible.append(path)
+            paths = eligible
             self.state.files = len(paths)
-            if self.since is not None:
-                eligible = []
-                for path in paths:
-                    if (
-                        path.stat().st_mtime >= self.since or path in self._signatures
-                        or self.store.source_checkpoint(
-                            checkpoint_key(path), db=checkpoint_db,
-                        ) is not None
-                    ):
-                        eligible.append(path)
-                paths = eligible
-                self.state.files = len(paths)
             current = set(paths)
             for vanished in (
                 set(self._signatures) | set(self._failures) | set(self._coverage_gaps)
@@ -444,6 +452,7 @@ class AutomaticCopilotCollector:
                 "last_scan": self.last_scan,
                 "poll_seconds": IDLE_POLL_SECONDS,
                 "recent_seconds": RECENT_SECONDS,
+                "max_session_age_days": MAX_SESSION_AGE_DAYS,
             }
         ).value
         assert isinstance(value, dict)

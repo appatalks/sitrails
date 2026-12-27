@@ -1681,6 +1681,22 @@ def test_pi_skips_untouched_archives_and_discovers_later_files(settings, pi_sour
     assert store.trails()["total"] == 1
 
 
+def test_pi_drops_previously_seen_sessions_after_age_limit(settings, pi_source):
+    root, path = pi_source
+    store = Store(settings.home)
+    collector = PiCollector(store, True, settings.max_body_bytes, root=root)
+    collector.scan()
+    assert collector.files == 1
+    path.write_bytes(path.read_bytes() + b"changed\n")
+    stale = time.time() - 6 * 24 * 60 * 60
+    os.utime(path, (stale, stale))
+    previous_imports = collector.imported_events
+    collector.scan()
+    assert collector.files == 0
+    assert collector.imported_events == previous_imports
+    assert collector.errors == []
+
+
 def test_pi_temporary_restart_does_not_replay_expired_evidence(settings, pi_source):
     root, path = pi_source
     store = Store(settings.home)
