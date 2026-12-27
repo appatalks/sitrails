@@ -74,7 +74,8 @@ distinct executions. The extension registers tool-event handlers once per
 load; completing more messages does not multiply live tool reports.
 Live-capture warnings distinguish a missing or unreadable connection file from
 an unreachable endpoint or an HTTP rejection, without including the connection
-token.
+token. Set `SITRAILS_PI_LIVE_WARNINGS=false` in Pi's environment to suppress
+these extension warnings; this does not change capture or gap reporting.
 In-memory sessions are supported by the extension even
 though they have no discoverable session file.
 

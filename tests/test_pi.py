@@ -979,6 +979,16 @@ def test_pi_extension_explains_live_capture_failures(tmp_path, failure, expected
     assert "a" * 64 not in result.stderr
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_pi_extension_can_suppress_warnings(tmp_path):
+    result = subprocess.run(
+        ["node", "tests/pi_live_harness.mjs"],
+        env={**node_environment(tmp_path), "SITRAILS_PI_LIVE_WARNINGS": "false"},
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert result.stderr == ""
+
+
 @pytest.mark.parametrize("extra_messages", [0, 70])
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_pi_extension_registers_tool_handlers_once_before_any_message(tmp_path, extra_messages):

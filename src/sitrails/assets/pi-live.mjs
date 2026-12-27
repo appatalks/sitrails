@@ -77,7 +77,7 @@ export default function sitrailsPiLive(pi) {
   const messageStarts = new WeakMap();
 
   function warn(ctx, message) {
-    if (warned) return;
+    if (warned || process.env.SITRAILS_PI_LIVE_WARNINGS === "false") return;
     warned = true;
     try {
       if (ctx?.hasUI && ctx.ui?.notify) ctx.ui.notify(message, "warning");

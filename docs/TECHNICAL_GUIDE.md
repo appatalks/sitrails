@@ -931,6 +931,7 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_MAX_SESSION_BYTES` | `268435456` | Maximum bytes read per Copilot/CLI session file and decompressed Codex rollout |
 | `SITRAILS_MAX_SESSION_AGE_DAYS` | `5` | Maximum last-write age for session files included in ingestion |
 | `SITRAILS_PI_LIVE_CORRELATION_LIMIT` | `1024` | Maximum saved assistant entries retained for Pi live correlation |
+| `SITRAILS_PI_LIVE_WARNINGS` | `true` | Set to `false` in Pi's environment to suppress Sitrails Pi extension warnings; capture behavior is unchanged |
 | `SITRAILS_OTEL_MAX_BODY_BYTES` | `16777216` | OTLP trace/metric export batch limit; 1 KiB to 64 MiB |
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |
 | `SITRAILS_MAX_CONCURRENT` | `16` | Maximum simultaneous proxy calls |
