@@ -26,7 +26,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("sitrails")
 PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----")
 MAX_LIVE_STREAMS = 256
-MAX_CONFIRMED_ENTRIES = 1024
+try:
+    MAX_CONFIRMED_ENTRIES = int(os.getenv("SITRAILS_PI_LIVE_CORRELATION_LIMIT", "1024"))
+except ValueError:
+    raise ValueError("SITRAILS_PI_LIVE_CORRELATION_LIMIT must be a positive integer") from None
+if MAX_CONFIRMED_ENTRIES < 1:
+    raise ValueError("SITRAILS_PI_LIVE_CORRELATION_LIMIT must be a positive integer")
 MAX_LIVE_TOOLS = 256
 MAX_LIVE_TOOL_BYTES = 2 * 1024 * 1024
 LIVE_TIMEOUT_SECONDS = 30

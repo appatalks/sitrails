@@ -38,7 +38,7 @@ from sitrails.capture import (
     timestamp,
 )
 from sitrails.collector import IDLE_POLL_SECONDS
-from sitrails.copilot import MAX_EVENTS, MAX_FILES, log_entries, read_session
+from sitrails.copilot import MAX_EVENTS, MAX_FILES, MAX_SESSION_BYTES, log_entries, read_session
 from sitrails.models import Actor, Event, Evidence, Relationship, Source, Status, TrailImport, now
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import Store, canonical
@@ -402,11 +402,13 @@ def read_cli_source(path: Path) -> bytes:
             "Compressed Codex rollout requires the zstandard reader"
         ) from None
     try:
-        data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=64 * 1024 * 1024)
+        data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=MAX_SESSION_BYTES)
     except (ValueError, zstandard.ZstdError):
         raise CaptureFormatError("Malformed compressed Codex rollout") from None
-    if len(data) > 64 * 1024 * 1024:
-        raise CaptureFormatError("Codex session file exceeds the 64 MiB read limit")
+    if len(data) > MAX_SESSION_BYTES:
+        raise CaptureFormatError(
+            f"Codex session file exceeds the {MAX_SESSION_BYTES // (1024 * 1024)} MiB read limit"
+        )
     return data
 
 

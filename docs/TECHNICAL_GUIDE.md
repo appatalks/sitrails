@@ -928,6 +928,8 @@ from GitHub source archives, avoiding Git object-format compatibility issues.
 | `SITRAILS_PORT` | `8000` | Loopback listener |
 | `SITRAILS_HOME` | `~/.sitrails` | Private database and objects |
 | `SITRAILS_MAX_BODY_BYTES` | `2097152` | Model/proxy request limit and response capture limit |
+| `SITRAILS_MAX_SESSION_BYTES` | `134217728` | Maximum bytes read per Copilot/CLI session file and decompressed Codex rollout |
+| `SITRAILS_PI_LIVE_CORRELATION_LIMIT` | `1024` | Maximum saved assistant entries retained for Pi live correlation |
 | `SITRAILS_OTEL_MAX_BODY_BYTES` | `16777216` | OTLP trace/metric export batch limit; 1 KiB to 64 MiB |
 | `SITRAILS_TIMEOUT_SECONDS` | `120` | Upstream inactivity timeout |
 | `SITRAILS_MAX_CONCURRENT` | `16` | Maximum simultaneous proxy calls |
