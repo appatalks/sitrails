@@ -29,9 +29,11 @@ than five minutes at startup are skipped. **Observe Pi sessions and live events*
 saved and live capture. Automatic discovery must also be enabled at startup.
 
 Session versions 2 and 3 supply user and assistant text, system-context
-sections, tool declarations and results, reported model, and supported usage
-counters. Non-text media and unsupported entry types are omitted; unsupported
-entries are counted in status. Source parent links are recorded only when both
+sections, tool declarations and results, extension context messages, direct
+shell command results, reported model, and supported usage counters. Tool call
+identifiers may carry long provider signatures and are accepted up to 4096
+characters. Non-text media and unsupported entry types are omitted;
+unsupported entries are counted in status. Source parent links are recorded only when both
 supported entries are present. Saved entries are not token-by-token streams and
 do not independently prove execution.
 
@@ -80,8 +82,9 @@ In-memory sessions are supported by the extension even
 though they have no discoverable session file.
 
 Completed messages are correlated only using the exact saved entry returned by
-Pi; Sitrails does not match by timestamp. If that entry cannot be identified,
-the extension reports a gap rather than guessing. Agent Glass uses sanitized
+Pi; extension context messages correlate with their persisted custom-message
+entry by type and exact content. Sitrails does not match by timestamp. If that
+entry cannot be identified, the extension reports a gap rather than guessing. Agent Glass uses sanitized
 snapshots; an unfinished trailing token is held back until a boundary to reduce
 fragmented-secret leakage. Redaction remains best-effort. The extension limits
 each frame to 2 MiB and its pending queue to 6,000 frames and 256 MiB; whichever

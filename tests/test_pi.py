@@ -373,6 +373,166 @@ def test_pi_live_receiver_expires_lost_stream_without_claiming_completion(
     assert any(event["kind"] == "capture.gap" for event in exported["events"])
 
 
+def test_pi_live_end_frame_with_unconfirmed_entry_completes_stream(settings, pi_source):
+    root, path = pi_source
+    header = json.loads(path.read_text().splitlines()[0])
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, settings.max_body_bytes, root=root),
+        glass, settings.max_body_bytes,
+    )
+    base = {
+        "version": 1, "stream_id": str(uuid4()), "session_id": header["id"],
+        "session_path": str(path), "session_started_at": header["timestamp"],
+        "message_id": str(uuid4()), "model": "fixture-model", "text": "Working.",
+        "running": True,
+    }
+    receiver.ingest({**base, "type": "snapshot", "sequence": 1})
+    assert glass.snapshot()["sessions"][0]["active_requests"] == 1
+    receiver.ingest({**base, "type": "end", "sequence": 2, "running": False,
+                     "entry_id": "never-confirmed"})
+    assert receiver.active_streams == {}
+    assert glass.snapshot()["sessions"][0]["active_requests"] == 0
+    assert receiver.disclosure()["coverage_gaps"] == 1
+    assert receiver.disclosure()["last_error"] == "Unconfirmed Pi live saved-entry identity"
+
+
+def test_pi_long_tool_call_identifiers_are_accepted(settings, tmp_path):
+    long_id = "call_" + "a" * 20 + "|" + "z" * 448
+    assert len(long_id) == 474
+    path = tmp_path / "long.jsonl"
+    write_records(path, [
+        {"type": "session", "version": 3, "id": "session-long",
+         "timestamp": "2026-01-01T00:00:00Z", "cwd": "/synthetic"},
+        {"type": "message", "id": "assistant-1", "parentId": None,
+         "timestamp": "2026-01-01T00:00:01Z",
+         "message": {"role": "assistant", "model": "fixture-model", "provider": "fixture",
+                     "content": [{"type": "toolCall", "id": long_id, "name": "bash",
+                                  "arguments": {"command": "echo hello"}}]}},
+        {"type": "message", "id": "tool-1", "parentId": "assistant-1",
+         "timestamp": "2026-01-01T00:00:02Z",
+         "message": {"role": "toolResult", "toolCallId": long_id, "toolName": "bash",
+                     "content": [{"type": "text", "text": "hello"}], "isError": False}},
+    ])
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    batch, omitted = normalize(path, records, True, settings.max_body_bytes)
+    assert omitted == 0
+    events = [event for event, _ in batch.events]
+    assert [event.kind for event in events] == [
+        "assistant.message", "tool.declared", "tool.completed",
+    ]
+    assert events[1].attributes["tool_call_id"] == long_id
+    assert events[2].attributes["tool_call_id"] == long_id
+    assert events[2].status == "ok"
+
+
+def test_pi_live_tool_frames_accept_long_tool_call_identifiers(settings, tmp_path):
+    root = tmp_path / "sessions"
+    directory = root / "--project--"
+    directory.mkdir(parents=True)
+    path = directory / "fixture.jsonl"
+    header = {"type": "session", "version": 3, "id": "session-live",
+              "timestamp": "2026-01-01T00:00:00Z", "cwd": "/synthetic"}
+    write_records(path, [header])
+    store = Store(settings.home)
+    glass = AgentGlass(True, settings.max_body_bytes)
+    receiver = PiLiveReceiver(
+        PiCollector(store, True, settings.max_body_bytes, root=root),
+        glass, settings.max_body_bytes,
+    )
+    long_id = "call_" + "b" * 20 + "|" + "y" * 448
+    base = {
+        "version": 1, "stream_id": str(uuid4()), "session_id": header["id"],
+        "session_path": str(path), "session_started_at": header["timestamp"],
+        "message_id": str(uuid4()), "model": "fixture-model", "text": "", "running": True,
+    }
+    receiver.ingest({**base, "type": "snapshot", "sequence": 1})
+    receiver.ingest({**base, "type": "tool_start", "sequence": 2,
+                     "tool_call_id": long_id, "tool_name": "bash",
+                     "tool_arguments": {"command": "echo hello"}})
+    assert receiver.disclosure()["coverage_gaps"] == 0
+    assert receiver.disclosure()["last_error"] is None
+    exported = store.export(store.trails()["items"][0]["trail_id"])
+    assert any(event["kind"] == "tool.started" for event in exported["events"])
+
+
+def test_pi_records_extension_context_and_shell_commands(settings, tmp_path):
+    path = tmp_path / "roles.jsonl"
+    write_records(path, [
+        {"type": "session", "version": 3, "id": "session-roles",
+         "timestamp": "2026-01-01T00:00:00Z", "cwd": "/synthetic"},
+        {"type": "message", "id": "custom-1", "parentId": None,
+         "timestamp": "2026-01-01T00:00:01Z",
+         "message": {"role": "custom", "customType": "subagents",
+                     "content": [{"type": "text", "text": "Injected context"}],
+                     "display": True}},
+        {"type": "message", "id": "bash-1", "parentId": "custom-1",
+         "timestamp": "2026-01-01T00:00:02Z",
+         "message": {"role": "bashExecution", "command": "echo synthetic",
+                     "output": "synthetic", "exitCode": 0, "cancelled": False,
+                     "truncated": False}},
+        {"type": "message", "id": "bash-2", "parentId": "bash-1",
+         "timestamp": "2026-01-01T00:00:03Z",
+         "message": {"role": "bashExecution", "command": "false",
+                     "output": "", "exitCode": 1, "cancelled": False,
+                     "truncated": False}},
+        {"type": "message", "id": "bash-3", "parentId": "bash-2",
+         "timestamp": "2026-01-01T00:00:04Z",
+         "message": {"role": "bashExecution", "command": "sleep",
+                     "output": "", "exitCode": None, "cancelled": True,
+                     "truncated": False}},
+    ])
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    batch, omitted = normalize(path, records, True, settings.max_body_bytes)
+    assert omitted == 0
+    events = [event for event, _ in batch.events]
+    assert [event.kind for event in events] == [
+        "user.message", "tool.completed", "tool.completed", "tool.completed",
+    ]
+    assert events[0].actor.type == "system" and events[0].actor.name == "subagents"
+    assert events[0].attributes["custom_type"] == "subagents"
+    assert batch.events[0][1]["content"] == ["Injected context"]
+    assert events[1].status == "ok" and events[1].attributes["exit_code"] == 0
+    assert events[2].status == "error" and events[2].attributes["exit_code"] == 1
+    assert events[3].status == "cancelled"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_pi_extension_records_custom_and_shell_messages(tmp_path, settings):
+    connection = {"version": 1, "port": 8000, "token": "a" * 64,
+                  "capture_content": True, "capture_pi_reasoning": False}
+    (tmp_path / "pi-live.json").write_text(json.dumps(connection))
+    result = subprocess.run(
+        ["node", "tests/pi_live_harness.mjs"],
+        env={**node_environment(tmp_path), "TEST_ROLES": "1"},
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    frames = json.loads(result.stdout)
+    entries = [frame for frame in frames if frame["type"] == "entry"]
+    custom = next(frame for frame in entries
+                  if frame["entry"]["message"]["role"] == "custom")
+    bash = next(frame for frame in entries
+                if frame["entry"]["message"]["role"] == "bashExecution")
+    assert custom["entry"]["id"] == "custom-1"
+    assert bash["entry"]["id"] == "bash-1"
+    assert result.stderr == ""
+    path = Path(custom["session_path"])
+    custom_batch, _ = normalize(
+        path, [custom["header"], custom["entry"]], True, settings.max_body_bytes,
+    )
+    event, payload = custom_batch.events[0]
+    assert event.kind == "user.message"
+    assert event.actor.name == "synthetic-extension"
+    assert payload == {"content": ["Synthetic context"]}
+    bash_batch, _ = normalize(
+        path, [bash["header"], bash["entry"]], True, settings.max_body_bytes,
+    )
+    event, payload = bash_batch.events[0]
+    assert event.kind == "tool.completed"
+    assert payload == {"command": "echo synthetic", "content": "Synthetic shell output"}
+
+
 def test_pi_live_temporary_restart_does_not_restore_in_progress_content(settings, pi_source):
     root, path = pi_source
     header = json.loads(path.read_text().splitlines()[0])

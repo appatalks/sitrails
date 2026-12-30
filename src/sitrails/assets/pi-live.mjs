@@ -58,6 +58,15 @@ function savedMessage(message) {
     return {role: "toolResult", toolCallId: message.toolCallId, toolName: message.toolName,
       content: textContent(message.content), isError: message.isError};
   }
+  if (message.role === "custom") {
+    return {role: "custom", customType: message.customType,
+      content: textContent(message.content)};
+  }
+  if (message.role === "bashExecution") {
+    return {role: "bashExecution", command: message.command, output: message.output,
+      exitCode: message.exitCode, cancelled: message.cancelled === true,
+      truncated: message.truncated === true};
+  }
   return null;
 }
 
@@ -164,6 +173,11 @@ export default function sitrailsPiLive(pi) {
           if (!response.ok) {
             const error = new Error("Sitrails rejected a live event");
             error.status = response.status;
+            if (frame.type === "entry" && current && current.id === frame.message_id &&
+                current.entryId === frame.entry?.id) {
+              // The saved entry was not accepted, so later frames cannot reference it.
+              current.entryId = null;
+            }
             throw error;
           }
           warned = false;
@@ -325,7 +339,10 @@ export default function sitrailsPiLive(pi) {
     const pending = new Promise((resolve) => setImmediate(() => {
       try {
         const entries = manager.getEntries();
-        const found = entries.findLast((entry) => entry.type === "message" && entry.message === message);
+        const found = entries.findLast((entry) =>
+          (entry.type === "message" && entry.message === message) ||
+          (entry.type === "custom_message" && entry.customType === message.customType &&
+            entry.content === message.content));
         if (!found) {
           enqueue(ctx, makeFrame(info, item.id, "gap", "", item.run.running, item.startedAt));
           warn(ctx, "Sitrails could not correlate a Pi message with its saved entry.");

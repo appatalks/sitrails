@@ -15,6 +15,11 @@ class CaptureFormatError(ValueError):
     """A payload-free diagnosis safe to show in the local UI."""
 
 
+# Providers may append opaque signatures to tool call identifiers, making them
+# far longer than typical labels; keep a bounded but generous ceiling.
+MAX_TOOL_ID_CHARS = 4096
+
+
 def object_value(value: JsonValue) -> dict[str, JsonValue]:
     if not isinstance(value, dict):
         raise CaptureFormatError("Expected a JSON object")

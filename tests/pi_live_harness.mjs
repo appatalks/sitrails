@@ -88,6 +88,24 @@ await emit("message_end", {message: assistant}, ctx);
 entries.push({type: "message", id: "assistant-1", parentId: "user-1",
   timestamp: "2026-01-01T00:00:02Z", message: assistant});
 await immediate();
+if (process.env.TEST_ROLES === "1") {
+  const custom = {role: "custom", customType: "synthetic-extension",
+    content: [{type: "text", text: "Synthetic context"}], display: true,
+    timestamp: 1798000003000};
+  await emit("message_start", {message: custom}, ctx);
+  await emit("message_end", {message: custom}, ctx);
+  entries.push({type: "custom_message", id: "custom-1", parentId: "assistant-1",
+    timestamp: "2026-01-01T00:00:04Z", customType: "synthetic-extension",
+    content: custom.content, display: true});
+  await immediate();
+  const bash = {role: "bashExecution", command: "echo synthetic",
+    output: "Synthetic shell output", exitCode: 0, cancelled: false, truncated: false,
+    timestamp: 1798000004000};
+  await emit("message_end", {message: bash}, ctx);
+  entries.push({type: "message", id: "bash-1", parentId: "custom-1",
+    timestamp: "2026-01-01T00:00:05Z", message: bash});
+  await immediate();
+}
 for (let index = 0; index < Number(process.env.TEST_EXTRA_MESSAGES || 0); index += 1) {
   const message = {role: "user", content: "Synthetic follow-up"};
   await emit("message_end", {message}, ctx);

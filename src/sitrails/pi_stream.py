@@ -14,7 +14,12 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import Field, JsonValue, ValidationError
 
-from sitrails.capture import CaptureFormatError, bounded_payload, timestamp
+from sitrails.capture import (
+    MAX_TOOL_ID_CHARS,
+    CaptureFormatError,
+    bounded_payload,
+    timestamp,
+)
 from sitrails.models import Actor, Event, Evidence, Source, Status, StrictModel, TrailImport, now
 from sitrails.redaction import parse_json, sanitize
 from sitrails.storage import canonical, is_linked_path, private_dir
@@ -144,9 +149,9 @@ class PiLiveFrame(StrictModel):
     entry_id: str | None = Field(default=None, max_length=200)
     header: dict[str, JsonValue] | None = None
     entry: dict[str, JsonValue] | None = None
-    tool_call_id: str | None = Field(default=None, max_length=200)
+    tool_call_id: str | None = Field(default=None, max_length=MAX_TOOL_ID_CHARS)
     tool_name: str | None = Field(default=None, max_length=200)
-    tool_parent_id: str | None = Field(default=None, max_length=200)
+    tool_parent_id: str | None = Field(default=None, max_length=MAX_TOOL_ID_CHARS)
     tool_arguments: dict[str, JsonValue] | None = None
     tool_result: str | None = None
     tool_error: bool = Field(default=False, strict=True)
@@ -408,11 +413,15 @@ class PiLiveReceiver:
             raise CaptureFormatError("Unexpected Pi live saved-entry data")
         elif frame.entry_id is not None:
             if self.confirmed_entries.get((frame.stream_id, frame.message_id)) != frame.entry_id:
-                raise CaptureFormatError("Unconfirmed Pi live saved-entry identity")
-            entry_id = frame.entry_id
-            result_status, reported_error = self.entry_results.get(
-                (frame.stream_id, frame.message_id), ("ok", None),
-            )
+                # The referenced saved entry was never confirmed (its entry frame may
+                # have been rejected). Keep the frame but drop the unverified link so a
+                # single failed import cannot leave the stream open past its completion.
+                self.gap("Unconfirmed Pi live saved-entry identity")
+            else:
+                entry_id = frame.entry_id
+                result_status, reported_error = self.entry_results.get(
+                    (frame.stream_id, frame.message_id), ("ok", None),
+                )
         if frame.type in {"tool_start", "tool_progress", "tool_end"}:
             if not frame.tool_call_id or not frame.tool_name:
                 raise CaptureFormatError("Pi live tool identity is missing")

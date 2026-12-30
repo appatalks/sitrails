@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from pydantic import JsonValue
 
 from sitrails.capture import (
+    MAX_TOOL_ID_CHARS,
     CaptureFormatError,
     bounded_payload,
     identified,
@@ -245,7 +246,7 @@ def normalize(path: Path, records: list[dict[str, JsonValue]], capture_content: 
             for block in content:
                 if not isinstance(block, dict) or block.get("type") != "toolCall":
                     continue
-                call_id = string_value(block.get("id"))
+                call_id = string_value(block.get("id"), MAX_TOOL_ID_CHARS)
                 name = string_value(block.get("name"))
                 arguments = object_value(block.get("arguments"))
                 tool = add(
@@ -256,7 +257,7 @@ def normalize(path: Path, records: list[dict[str, JsonValue]], capture_content: 
                 edges.append(relation(tool, event, "derived_from"))
                 tool_events[(entry_id, call_id)] = tool
         elif role == "toolResult":
-            call_id = string_value(message.get("toolCallId"))
+            call_id = string_value(message.get("toolCallId"), MAX_TOOL_ID_CHARS)
             name = string_value(message.get("toolName"))
             if type(message.get("isError")) is not bool:
                 raise CaptureFormatError("Invalid Pi tool result status")
@@ -268,6 +269,42 @@ def normalize(path: Path, records: list[dict[str, JsonValue]], capture_content: 
             )
             if isinstance(parent, str) and (parent, call_id) in tool_events:
                 edges.append(relation(event, tool_events[(parent, call_id)], "derived_from"))
+        elif role == "custom":
+            custom_type = message.get("customType")
+            actor_name = (
+                string_value(custom_type)
+                if isinstance(custom_type, str) and custom_type else "Pi extension"
+            )
+            attributes = dict(attrs)
+            if isinstance(custom_type, str) and custom_type:
+                attributes["custom_type"] = custom_type
+            event = add(
+                "user.message", "Extension context message", at,
+                Actor(type="system", name=actor_name), attributes,
+                {"content": _text(message.get("content"))}, f"entry:{entry_id}",
+            )
+        elif role == "bashExecution":
+            command = message.get("command")
+            output = message.get("output")
+            if not isinstance(command, str) or not isinstance(output, str):
+                raise CaptureFormatError("Invalid Pi shell command entry")
+            exit_code = message.get("exitCode")
+            if exit_code is not None and type(exit_code) is not int:
+                raise CaptureFormatError("Invalid Pi shell command exit status")
+            cancelled = message.get("cancelled")
+            if type(cancelled) is not bool:
+                raise CaptureFormatError("Invalid Pi shell command status")
+            command_status: Status = (
+                "cancelled" if cancelled
+                else "error" if exit_code not in (0, None) else "ok"
+            )
+            event = add(
+                "tool.completed", "Reported shell command", at,
+                Actor(type="tool", name="bash"),
+                {**attrs, "exit_code": exit_code, "cancelled": cancelled},
+                {"command": command, "content": output}, f"entry:{entry_id}",
+                command_status,
+            )
         else:
             omitted += 1
         if event is not None:
